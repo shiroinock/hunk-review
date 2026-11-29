@@ -22,6 +22,7 @@
 | 8 | 差分の見せ方 | 1列(ファイル全体に差分を差し込む)と左右(左に base、右に head)を切り替えられる。どちらでも全文を出し、見た印とコメントは同じに使える(「4. 画面」の「差分の見せ方」) |
 | 9 | hunk の頭の帯に出すもの | 範囲(`@@ … @@`)と見た印と操作(`コメント` など)だけ。hunk の中身の説明文(要約)は出さない |
 | 10 | UI の文言 | 短くする。状態は名前と記号(`ruby-lsp ✓`・`ts-ls off`)、ボタンやラベルは短い語(`コメント`・`開く`・`下書き 1`・`PR 外`)。「4. 画面」の「UI の文言の決まり」 |
+| 11 | ライト・ダーク | 既定は OS の外観に従う。設定で paper(明るい)か ink(暗い)に固定できる。外観が変わったら、開いたまま切り替わる。色は lievre の Paper と Ink のトークンをそのまま使い、差分の色も両方で 4.5:1 を守る(「4. 画面」の「外観」) |
 
 ### 全文を出す(要件)
 
@@ -221,6 +222,39 @@ PR のファイルのタブの上(タブの並びの右端)に、`1列|左右` �
 - 詳しいことは、要るときだけツールチップか下の帯に出す(例:`ruby-lsp ✗` に重ねると、落ちた理由の1行)。
 - 2 進のファイルは `2 進` とだけ出す。前に見たあとで中身が変わった hunk は `変更` の印にする。
 
+### 外観(ライト・ダーク)
+
+- 既定は OS の外観(macOS のライト・ダーク、linux はデスクトップのポータルの `color-scheme`)に従う。ライトなら lievre の Paper、ダークなら Ink を使う。
+- 設定で固定もできる:
+
+```toml
+[ui]
+theme = "system"   # "system"(既定)・"paper"・"ink"
+```
+
+- GPUI での受け取り方:
+  - 起動したときは `Window::appearance()`(窓を開く前なら `App::window_appearance()`)を読む。`WindowAppearance` の `Light`・`VibrantLight` を Paper、`Dark`・`VibrantDark` を Ink に写す。
+  - 開いたままの切り替えは、根の view で `cx.observe_window_appearance(window, …)` を登録して受ける。macOS では NSApp の外観の変わり目、linux では xdg-desktop-portal の `color-scheme` の変わり目で呼ばれる(gpui-pre の中で、それぞれつないである)。
+  - 呼ばれたら、設定が `system` のときだけテーマを替え、lievre のテーマ(gpui の global)を差し替えて `cx.refresh_windows()` で描き直す。`paper`・`ink` に固定しているときは何もしない。
+  - 色分け(tree-sitter の capture の色)も、テーマの中のトークンから引くので、同じ差し替えで替わる。色分けをやり直す(パースし直す)必要はない。
+- 色は lievre の Paper と Ink のトークンをそのまま使い、hunk-review の中で色を決めない。
+- 差分の色のコントラスト(lievre の `tokens.json` の値で測った。文字と地の比):
+
+| 文字 | 地 | Paper | Ink |
+|---|---|---|---|
+| `text` | `success-soft`(足した行) | 14.70 | 11.59 |
+| `text` | `danger-soft`(消した行) | 14.33 | 12.18 |
+| `text` | `selected`(選んだ行) | 12.39 | 9.10 |
+| `success`(`+` の印) | `success-soft` | 5.48 | 7.79 |
+| `danger`(`−` の印) | `danger-soft` | 5.42 | 7.05 |
+| `subtle`(行番号) | `success-soft`・`danger-soft` | 5.15・5.02 | 5.75・6.05 |
+| `subtle`(行番号) | `selected` | **4.34** | 4.51 |
+| `muted`(行番号) | `selected` | 5.63 | 5.45 |
+
+  - 今あるトークンで、足した行・消した行・選んだ行の本文と印は、両方のテーマで 4.5:1 を超える。
+  - 選んだ行の行番号は、Paper の `subtle` が 4.34 で届かない。選んだ行では行番号を `muted` にする。
+  - 足りないのは、語の単位の強調の地、空の行(左右の片側に無い行)の地、選択が足した行・消した行に重なったときの地、色分けの字の色。lievre の `tokens.json` に足す案にする(「5. 部品の出どころ」の T1〜T4)。足すときは、上の表と同じく、本文の字(`text`)と色分けの字が、その地の上で両方のテーマとも 4.5:1 を超えることを lievre の試験で確かめる。
+
 ## 5. 部品の出どころ
 
 ユーザーの方針で、hunk-review に要る部品は hunk-review の中で作らず、lievre の部品として作る。lievre はいま React 版と TUI 版があり、GPUI 版はまだ無い(これから試作する)。lievre の GPUI 版は gpui(gpui-pre)だけの上に作り、gpui-kit・gpui-component・gpui-base は使わない(決めたこと #2)。どの部品も、gpui の `div`・`uniform_list`・`StyledText`・入力の口から組む。
@@ -231,8 +265,8 @@ PR のファイルのタブの上(タブの並びの右端)に、`1列|左右` �
 
 | 部品 | 画面での使い道 |
 |---|---|
-| トークン(`@lievre/tokens` の `tokens.json`) | 色・字・余白・角の丸み。GPUI のテーマ(lievre-gpui の中の型)に写す |
-| Provider(テーマ `paper`/`ink`、`typography`・`density`) | 窓の根。テーマを gpui の global に置く |
+| トークン(`@lievre/tokens` の `tokens.json`) | 色・字・余白・角の丸み。Paper と Ink の両方を GPUI のテーマ(lievre-gpui の中の型)に写す |
+| Provider(テーマ `paper`/`ink`、`typography`・`density`) | 窓の根。テーマを gpui の global に置く。OS の外観に従うとき、外観の変わり目でテーマを差し替える |
 | Button | `送る`・`コメント`・`取消`・`下書きへ` |
 | Badge | `下書き 1`・`PR 外`・言語サーバーの状態(`ruby-lsp ✓`) |
 | Checkbox | hunk の「見た」 |
@@ -255,6 +289,15 @@ PR のファイルのタブの上(タブの並びの右端)に、`1列|左右` �
 | L5 | 左の帯のファイルの行(FileListItem) | ファイル名、ディレクトリ、進み、選んでいる状態。グループの見出しと、全体の進みの棒 | `div`、`uniform_list` |
 | L6 | 下の帯(StatusBar) | 名前と記号の状態(`ruby-lsp ✓`・`ts-ls off`)、head、キーの手引きを横に並べる。文は入れない | `div` |
 | L7 | 知らせの帯(Banner) | 短い印と語(`PR 外 · verify! から`)と、`戻る` の口 | `div`、Button |
+
+lievre の `tokens.json` に足すトークン(Paper と Ink の両方に):
+
+| # | トークン(案) | 使い道 | 守ること |
+|---|---|---|---|
+| T1 | `diff-add-emphasis`・`diff-del-emphasis` | 語の単位の強調の地(`success-soft`・`danger-soft` より濃い) | `text` がこの地の上で 4.5:1 を超える |
+| T2 | `diff-filler` | 左右の差分の空の行の地 | 文字は載らない。足した行・消した行・文脈の行と見分けられる明るさの差を持つ |
+| T3 | `diff-add-selected`・`diff-del-selected` | 選択が足した行・消した行に重なったときの地 | `text`・`muted` が 4.5:1 を超える |
+| T4 | `code-keyword`・`code-string`・`code-number`・`code-comment`・`code-function`・`code-type`・`code-constant`・`code-variable`・`code-punctuation` など | 色分けの字の色(L3) | `surface-raised`・`success-soft`・`danger-soft`・`selected`・T1・T3 のどの地の上でも 4.5:1 を超える |
 
 - L0(CodeView)は、差分の表示(1列は L1・L2、左右は L8)と PR の外のファイルの表示の土台になる。PR の外のファイルは、差分の無い L0 で出す。
 - L0〜L2・L8 は、gpui-component の `Diff` のやり方(全文の行の並びを仮想化して描く。`Diff` には1列と左右の両方がある)を手本にする。コードは写さず、lievre の部品として書く。
@@ -478,11 +521,11 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 
 | 段 | 中身 | 終わりの条件 |
 |---|---|---|
-| 0a | lievre の GPUI 版の土台(lievre の側):gpui-pre の上に、トークンをテーマに写す、Provider・Button・Badge・Checkbox・Kbd | lievre の側で、見本の窓が `render_to_image` で書き出せる |
-| 0b | lievre の CodeView(L0)と色分け(L3):9000 行のファイルを全文で、tree-sitter の色付きで描く | 試しと同じ 9000 行が、gpui-kit なしで同じくらい軽く描ける |
+| 0a | lievre の GPUI 版の土台(lievre の側):gpui-pre の上に、Paper と Ink のトークンをテーマに写す、OS の外観に従う切り替え、Provider・Button・Badge・Checkbox・Kbd | lievre の側で、見本の窓が Paper と Ink の両方で `render_to_image` で書き出せる。開いたまま外観を替えると切り替わる |
+| 0b | lievre の CodeView(L0)と色分け(L3)、トークン T4:9000 行のファイルを全文で、tree-sitter の色付きで描く | 試しと同じ 9000 行が、gpui-kit なしで同じくらい軽く描ける |
 | 1(hunk-review の最初の PR) | flake・Cargo の骨組み、`hunk-review <PR>` で PR を開き、キャッシュの clone と worktree を作り、PR のファイルを一覧とタブで開き、ファイルの全文を CodeView で出す。足した行・消した行の地の色までは付ける(DiffLine の最初の形)。gh の包みの設定。linux の `nix build` を CI で確かめる | 公開のリポジトリの PR を開いて、全ファイルを省略なしで見られる。`nix flake check`・`nix build` が通る |
-| 2 | lievre の L1・L2・L4・L5 で画面を組む。hunk の頭の帯(範囲・見た印・操作)と、見た印。印の保存と、push のあとの引き継ぎ | 印を付けて閉じ、開き直しても残る。push のあとに読み込み直すと、中身が変わっていない hunk の印だけが残る |
-| 2b | 左右の見せ方:lievre の L8・L9、1列との切り替えと、その覚え方 | 左右でも全文が最後まで並び、空の行で高さがそろう。切り替えても見た印が変わらない |
+| 2 | lievre の L1・L2・L4・L5 とトークン T1・T3 で画面を組む。hunk の頭の帯(範囲・見た印・操作)と、見た印。印の保存と、push のあとの引き継ぎ | 印を付けて閉じ、開き直しても残る。push のあとに読み込み直すと、中身が変わっていない hunk の印だけが残る |
+| 2b | 左右の見せ方:lievre の L8・L9 とトークン T2、1列との切り替えと、その覚え方 | 左右でも全文が最後まで並び、空の行で高さがそろう。切り替えても見た印が変わらない |
 | 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS と Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリで `bundle install` が流れない |
 | 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
 | 5 | コメント:Textarea(IME)、行の範囲を選んで下書きに置き、まとめて送る | 自分のリポジトリの PR に、日本語のコメントが付く |
