@@ -250,6 +250,12 @@ fn fetches_diffs_and_lays_out_every_line() {
     assert!(wt.join("del.txt").exists());
     // A checkout cut off midway leaves a lock: the worktree is made again, not stuck.
     std::fs::write(path.join("worktrees/pr-1/index.lock"), "").unwrap();
+    repo.worktree(&runner, &git, &f.dirs.worktrees(), &wt, &mb)
+        .unwrap();
+    // So does a first `worktree add` cut off: its registration is left `locked`.
+    std::fs::write(path.join("worktrees/pr-1/locked"), "initializing").unwrap();
+    std::fs::write(path.join("worktrees/pr-1/index.lock"), "").unwrap();
+    std::fs::remove_file(wt.join("added.txt")).ok();
     repo.worktree(
         &runner,
         &git,

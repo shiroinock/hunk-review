@@ -376,7 +376,11 @@ impl Repo {
         runner.run(
             &self
                 .git(git, "git worktree")
-                .args(["worktree", "add", "--quiet", "--detach"])
+                // Twice: also over a registration left locked by an add that was cut off
+                // (prune keeps those), which would refuse this add for good.
+                .args([
+                    "worktree", "add", "--quiet", "--force", "--force", "--detach",
+                ])
                 .arg(path)
                 .arg(head),
         )?;
