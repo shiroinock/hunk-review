@@ -396,8 +396,9 @@ key = sha256( 新しい path + "\0" + 消した行を並べたもの + "\0" + �
 
 - GitHub への読み書きは、すべて `gh` に任せる。アプリは GitHub の API を直接呼ばない。
 - 使うもの:
-  - PR の情報:`gh pr view <番号> -R <owner/repo> --json number,title,url,state,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository`
-  - コメント(後の段):`gh api` で review comment の API を呼ぶ(「9. コメント」)。
+  - PR の情報:`gh pr view <番号> -R <host>/<owner>/<repo> --json number,title,url,state,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository`
+  - コメント(後の段):`gh api --hostname <host>` で review comment の API を呼ぶ(「9. コメント」)。
+- 出し先は、開いた PR の host・owner・repo をアプリが自分で引数に埋める。gh の `{owner}`・`{repo}` の置き換え(いまいるディレクトリの remote で埋まる)は使わない。
 - 包むコマンドを設定で変えられる。`wrapper` を前に付けて起こす:
 
 ```toml
@@ -429,7 +430,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 |---|---|---|---|
 | Ruby | ruby-lsp(推し) | `ruby-lsp` | nixpkgs に 0.26.3 がある。Gemfile があると、`.ruby-lsp/` に bundle を組んで `bundle install` を流す(下の「危うさ」) |
 | Ruby | solargraph(予備) | `solargraph stdio` | nixpkgs に 0.57.0。gem を読まずに動ける範囲が広い |
-| TypeScript | typescript-language-server(推し) | `typescript-language-server --stdio` | nixpkgs に 6.1.0。tsserver は、worktree の `node_modules/typescript` があればそれ、無ければ nix で入れた TypeScript 5(`typescript_5`、5.9.3)を `initializationOptions.tsserver.path` で渡す |
+| TypeScript | typescript-language-server(推し) | `typescript-language-server --stdio` | nixpkgs に 6.1.0。tsserver は、信頼したリポジトリで worktree に `node_modules/typescript` があればそれ、それ以外は nix で入れた TypeScript 5(`typescript_5`、5.9.3)を `initializationOptions.tsserver.path` で渡す |
 | TypeScript | TypeScript 7 の言語サーバー(様子見) | `tsc --lsp --stdio` | nixpkgs の `typescript` は 7.0.2(Go で書き直したもの)で、`--lsp` を持つ。tsserver は持たない |
 
 ### PATH を先に、nix を予備に
@@ -453,8 +454,8 @@ command = ["typescript-language-server", "--stdio"]
 
 - ruby-lsp は、Gemfile を読んで bundle を組み、`bundle install` を流す。Gemfile は Ruby のコードなので、読むだけで中身が動く。
 - typescript-language-server は、`node_modules` があれば、tsconfig に書かれた tsserver のプラグインを読み込む。
-- 既定では依存を入れない(`bundle install`・`npm ci` を流さない)。信頼していないリポジトリでは、ruby-lsp を bundle なしで起こす(`BUNDLE_GEMFILE` を空の Gemfile に向ける)か solargraph を使い、typescript-language-server には worktree の外の tsserver(nix の `typescript_5`)を渡してプラグインを読ませない。リポジトリの中のジャンプは、依存が無くても効く。
-- 設定でリポジトリに「信頼する」を付けたときだけ、ruby-lsp の bundle の組み立てと、worktree の `node_modules` の tsserver を許す:
+- 既定では依存を入れない(`bundle install`・`npm ci` を流さない)。信頼していないリポジトリでは、Ruby の言語サーバーを起こさない(`ruby-lsp off`)。ruby-lsp は bundle が無くても worktree の `**/ruby_lsp/**/addon.rb` を `require` し、solargraph も `.solargraph.yml` の `plugins` を `require` するため、どちらも PR のコードが動く。typescript-language-server には worktree の外の tsserver(nix の `typescript_5`)を渡してプラグインを読ませない。TypeScript のジャンプは、依存が無くても効く。Ruby のジャンプは「信頼する」を付けると効く。
+- 設定でリポジトリに「信頼する」を付けたときだけ、Ruby の言語サーバー(ruby-lsp の bundle の組み立てを含む)と、worktree の `node_modules` の tsserver を許す:
 
 ```toml
 [trust]
@@ -464,7 +465,7 @@ repos = ["github.com/owner/repo"]
 ## 9. コメント(後の段。つなぎ口だけ決める)
 
 - 付け先は、差分の部品の行の範囲(path、`LEFT`/`RIGHT`、始まりと終わりの行)。1列でも左右でも同じ形で、左右では左の欄が `LEFT`、右の欄が `RIGHT`。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` にそのまま写る。
-- 書いたコメントは、まず手元の下書きに置く(`$XDG_STATE_HOME/hunk-review/drafts/…`)。`送る` で、下書きを1つのレビューにして送る:`gh api -X POST repos/{owner}/{repo}/pulls/{n}/reviews --input -`(本文は標準入力で渡し、引数に載せない)。
+- 書いたコメントは、まず手元の下書きに置く(`$XDG_STATE_HOME/hunk-review/drafts/…`)。`送る` で、下書きを1つのレビューにして送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`(host・owner・repo は開いた PR のものを埋める。「7. gh の呼び出し」)(本文は標準入力で渡し、引数に載せない)。
 - 文を書く欄は lievre の Textarea(gpui の `EntityInputHandler` で IME を受ける)。
 - core に次の口だけ先に置く。中身は後の段で作る。
 
@@ -545,18 +546,18 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 | 段 | 中身 | 終わりの条件 |
 |---|---|---|
 | 0a | lievre の GPUI 版の土台(lievre の側):gpui-pre の上に、Paper と Ink のトークンをテーマに写す、OS の外観に従う切り替え、Provider・Button・Badge・Checkbox・Kbd | lievre の側で、見本の窓が Paper と Ink の両方で `render_to_image` で書き出せる。開いたまま外観を替えると切り替わる |
-| 0b | lievre の CodeView(L0)と色分け(L3)、トークン T4:9000 行のファイルを全文で、tree-sitter の色付きで描く | 試しと同じ 9000 行が、gpui-kit なしで同じくらい軽く描ける |
+| 0b | lievre の CodeView(L0)と色分け(L3)、トークン T4:9000 行のファイルを全文で、tree-sitter の色付きで描く。段 1 で使う FileTab(L4)・FileListItem(L5)と、DiffLine(L1)の最初の形(行の地の色と `+`/`−`)も作る | 試しと同じ 9000 行が、gpui-kit なしで同じくらい軽く描ける |
 | 1(hunk-review の最初の PR) | flake・Cargo の骨組み、`hunk-review <PR>` で PR を開き、キャッシュの clone と worktree を作り、PR のファイルを一覧とタブで開き、ファイルの全文を CodeView で出す。足した行・消した行の地の色までは付ける(DiffLine の最初の形)。gh の包みの設定。linux の `nix build` を CI で確かめる | 公開のリポジトリの PR を開いて、全ファイルを省略なしで見られる。`nix flake check`・`nix build` が通る |
-| 2 | lievre の L1・L2・L10・L4・L5 とトークン T1・T3 で画面を組む。hunk の溝(sticky のチェックボックスと `+`)と、見た印。印の保存と、push のあとの引き継ぎ | 印を付けて閉じ、開き直しても残る。push のあとに読み込み直すと、中身が変わっていない hunk の印だけが残る |
+| 2 | lievre の L1(語の単位の強調まで)・L2・L10 とトークン T1・T3 で画面を組む。hunk の溝(sticky のチェックボックスと `+`)と、見た印。印の保存と、push のあとの引き継ぎ | 印を付けて閉じ、開き直しても残る。push のあとに読み込み直すと、中身が変わっていない hunk の印だけが残る |
 | 2b | 左右の見せ方:lievre の L8・L9 とトークン T2、1列との切り替えと、その覚え方 | 左右でも全文が最後まで並び、空の行で高さがそろう。切り替えても見た印が変わらない |
-| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS と Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリで `bundle install` が流れない |
+| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリで `bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
 | 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
 | 5 | コメント:Textarea(IME)、行の範囲を選んで下書きに置き、まとめて送る | 自分のリポジトリの PR に、日本語のコメントが付く |
 
 段 0 のいまの進み(lievre の正式化の段 ① crate と flake、② tokens から Rust、③ Linux の CI、④ 配置の検査、⑤ 字間と `chws`、⑥ hunk-review の段 0 の部品 との対応):
 
 - 0a:おおむね ①②(lievre#77・#78)と試作(#75)で済んだ。残りの Checkbox・溝の GutterCheckbox・Kbd などは ⑥ で作る。
-- 0b(CodeView・tree-sitter の色分け・T4、9000 行):④ のあと ⑥ で作る。
+- 0b(CodeView・tree-sitter の色分け・T4、9000 行と、L4・L5・L1 の最初の形):④ のあと ⑥ で作る。
 - ③④⑤ は進行中。段 1 は ⑥ のマージのあとに始める。
 
 最初の PR(段 1)の範囲の案:
