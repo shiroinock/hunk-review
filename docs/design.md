@@ -1,0 +1,582 @@
+# hunk-review の設計
+
+[README](../README.md) の要件を、どう作るかの設計。まだ実装はない。この文書の OK が出てから作り始める。
+
+- 作り方は GPUI(Zed の UI フレームワーク)にする。見極めの結果は「1. GPUI で作れるか」にある。
+- 画面の部品は、hunk-review の中で作らず、デザイン言語と部品集の [lievre](https://github.com/shiroinock/lievre) の GPUI 版の部品として作る。lievre の GPUI 版は gpui だけの上に作り、gpui-kit(gpui-component)は使わない(「5. 部品の出どころ」)。
+- 定義へのジャンプを最初に効かせる言語は、Ruby と TypeScript。
+
+## 0. 決めたこと
+
+設計の途中で上がった問いに、ユーザーが答えたもの。各項目の詳しい理由は本文にある。
+
+| # | 問い | 決めたこと |
+|---|---|---|
+| 1 | GPUI で進めるか | 進める。版を `=` で固定し、上げるときは手で上げる |
+| 2 | lievre の GPUI 版の土台 | gpui だけの上に作る。gpui-kit(gpui-component・gpui-base)は使わない |
+| 3 | PR のファイルの差分の表示 | lievre に差分の部品(行・hunk の囲み)を作る。gpui-component の `Diff` は包まない |
+| 4 | hunk の単位 | git の既定の `-U3`(前後 3 行の文脈でまとまる単位。GitHub の画面と同じ)。あわせて、ファイルはどの場合も省略せずに全文を出す(下の「全文を出す」) |
+| 5 | push のあとの印の引き継ぎ | 消した行と足した行の中身が同じ hunk にだけ引き継ぐ。中身が変わった hunk は「見ていない」に戻す |
+| 6 | 言語サーバーの入れ方 | PATH を先に探す。nix のパッケージは、見つからないときの予備として後ろに足す(`--suffix PATH`) |
+| 7 | PR の head のコードを言語サーバーに読ませる危うさ | 既定では依存を入れない(`bundle install`・`npm ci` を流さない)。リポジトリごとに「信頼する」を付けたときだけ許す |
+| 8 | 差分の見せ方 | 1列(ファイル全体に差分を差し込む)と左右(左に base、右に head)を切り替えられる。どちらでも全文を出し、見た印とコメントは同じに使える(「4. 画面」の「差分の見せ方」) |
+| 9 | 見た印の置き場所 | hunk の上に行を差し込まず、hunk の左の溝(行番号のさらに左、hunk の高さいっぱいの細い帯)に出す。帯の上端にチェックボックスとコメントの `+` を置き、縦に流しても上端に貼りつく(sticky)。見た hunk は帯の色でも示す。`@@` の範囲の行は無くし、範囲は読み上げとツールチップだけで出す。1列・左右とも同じ(「4. 画面」の「hunk の溝」) |
+| 10 | UI の文言 | 短くする。状態は名前と記号(`ruby-lsp ✓`・`ts-ls off`)、ボタンやラベルは短い語(`コメント`・`開く`・`下書き 1`・`PR 外`)。「4. 画面」の「UI の文言の決まり」 |
+| 11 | ライト・ダーク | 既定は OS の外観に従う。設定で paper(明るい)か ink(暗い)に固定できる。外観が変わったら、開いたまま切り替わる。色は lievre の Paper と Ink のトークンをそのまま使い、差分の色も両方で 4.5:1 を守る(「4. 画面」の「外観」) |
+
+### 全文を出す(要件)
+
+ユーザーが改めて強く求めている要件として、ここに書いておく。
+
+- PR のファイルも、PR の外のファイルも、どの場合もファイルの全文を出す。差分の見せ方が1列でも左右でも同じ。hunk の前後だけに切らない、文脈の行をたたまない、大きいファイルでも途中で打ち切らない。
+- hunk の単位(`-U3`)は「見た」の印を付ける単位で、表示を切る単位ではない。hunk の外の行も、すべて同じ画面に並べる。
+- 中身は手元の git から読む。GitHub の API の差分(大きいと切られる)は使わない。
+- 例外として本文を出せないのは、2 進のファイルだけ(`2 進` とだけ出す)。1 行がとても長いファイル(minify したものなど)も全文を出し、色分けを止める。横も見えている桁だけを組む(CodeView の仕事)。
+- 大きいファイルでも軽く動くように、描くのは見えている行だけにする(仮想化)。データは全文を持つ。
+
+## 1. GPUI で作れるか
+
+### 見立て
+
+**行ける。ただし版の追従に手間がかかる。** 試し(gpui-kit を使ったもの)で、9000 行の TypeScript のファイルを省略せずに全体で描き、差分の行の色・語の単位の強調・色分け(tree-sitter)・行の横の印まで出せた。nix でのビルドも aarch64-darwin で通った(Xcode の Metal のコンパイラを使わずに)。
+
+gpui-kit を使わないと決めたので、試しで gpui-kit が肩代わりしていたもの(コードの表示、色分け、テーマ)は、lievre の GPUI 版で作る。gpui 自身にある仮想化のリスト・文字の組版・入力の口で足りる見込み(下の表)。危ういのは、gpui が 0.x で、週に1度の版で API が変わること。
+
+### 使う crate と版(2026-11-29 時点)
+
+| crate | 版 | 中身 | 使うか |
+|---|---|---|---|
+| `gpui`(crates.io) | 0.2.2(2025-10) | Zed の公式の公開 | 使わない。1年更新が無い |
+| `gpui-pre` ほか `gpui-pre-*` | 0.3.14(毎週) | Zed の main のある時点の写し(`zed@f126950` など)。gpui-component の作者が毎週公開している | **使う**。`gpui-pre` と `gpui-pre-platform`(`runtime_shaders`・`font-kit`・`wayland`・`x11` の feature を自分で付ける) |
+| `gpui-kit` / `gpui-component` / `gpui-base` | 0.11.0(毎週) | 60 以上の部品(エディタ・差分・タブなど) | 使わない(決めたこと #2)。作り方の参考にだけする(Apache-2.0) |
+| `gpui-fast` | 0.1.19 | gpui-pre を速くした別の写し | 使わない |
+
+- `gpui-pre = "=0.3.14"` のように `=` で固定し、`Cargo.lock` をコミットする。`gpui-pre-*` の crate は同じ版でそろえる。
+- gpui-pre は 818 個ほどの依存を、すべて crates.io から取れる(git の依存が無い)ので、nix では `cargoLock.lockFile` だけで済む。
+- gpui-pre が止まったときは、Zed の git の commit を直接指す(`git` の依存。nix では `cargoLock.outputHashes` が要る)。
+
+### どこまで既製で、どこから自前か
+
+| 要るもの | gpui(gpui-pre)にあるもの | 自前で作るもの(どこで) |
+|---|---|---|
+| コードの表示 | 文字の組版(`StyledText`・`TextRun`)、等幅の字、選択の土台 | 読むだけのコードの表示(行番号の溝・選択・コピー・検索)。lievre の CodeView |
+| シンタックスハイライト | なし | `tree-sitter` と `tree-sitter-highlight`、`tree-sitter-ruby`・`tree-sitter-typescript` の文法で、capture ごとの色を付ける。色は lievre のトークン |
+| 大きいファイルを省略せずに描く | `uniform_list`・`list`(見えている行だけを描く仮想化) | 行の高さをそろえ、`uniform_list` に全行を渡す。lievre の CodeView |
+| 差分の行の強調 | なし | 行の地の色・`+`/`−`・語の単位の強調。語の差は `similar` か `imara-diff` で取る。lievre の DiffLine |
+| 行の横の印(hunk の「見た」) | `uniform_list` の `UniformListDecoration`(見えている範囲とスクロール量を毎フレーム受け取って、リストの上に重ねて描く口) | hunk の溝と、そこに貼りつくチェックボックス・`+`。lievre の DiffHunk |
+| 読み上げ | AccessKit の口(`.role()`・`.aria_label()`・`.aria_toggled()`) | 溝のチェックボックスの名前(範囲を含む) |
+| タブ | なし(`div` と入力の口だけ) | ファイルのタブとグループ。lievre の FileTab |
+| LSP のつなぎ込み | なし | LSP のクライアント(hunk-review の core)と、押した位置 → 定義の口(CodeView のイベント) |
+| 日本語入力(コメントの段) | `EntityInputHandler`(IME の口) | 文を書く欄。lievre の Textarea |
+
+gpui-kit の部品(試しで使った `Diff`・`Editor`)は使わないが、作りの手本として読む。とくに `Diff` の、全文の patch を仮想化して1列に描くやり方と、語の単位の強調の付け方は、そのまま DiffLine・DiffHunk の設計の下敷きになる。
+
+### 試しで確かめたこと
+
+試しは決めたこと #2 より前に、gpui-kit 0.11.0 の上で作った(コードは PR に入れていない。手元の作業場所に置いた、170 行ほどの Rust と試しの flake)。
+
+- `gpui-kit = "=0.11.0"`(中の gpui は `gpui-pre =0.3.14`)で、窓を開く hello world が動いた。
+- 9000 行の `.ts` を、2 つのやり方で描いた。
+  - gpui-component の `Diff`:`git diff --no-index -U1000000` の全文の patch を渡した。ファイル全体が1列に出て、消した行が赤、足した行が緑、変わった語が濃く、行の横の溝に hunk の頭の印(ボタン)が出た。
+  - gpui-component の `Editor`(読むだけ):足した行に塗りと溝の線が出た。消した行は出せない。
+  - どちらも tree-sitter の色分けが効いた。窓を開くまで 0.1〜1 秒、メモリはおよそ 70 MB。
+- 画面の証跡は、画面収録の権限を使わず、GPUI の `Window::render_to_image`(test-support の feature)でアプリ自身が窓の中身を PNG に書き出して取った。窓が裏にあると再描画されないので、書き出しの前に `window.draw` で描き直させる必要があった。この書き出しは gpui 自身の機能なので、gpui-kit を外しても見た目の試験に使える。
+- バイナリは 30 MB ほど(リリースビルド)。
+
+そのあと lievre の側で、gpui-kit・gpui-component なしに `gpui-pre` 0.3.14 だけで組んだ(lievre#75 の試作、#77 で `packages/gpui` の crate と直下の flake に、#78 で tokens から Rust の `tokens.rs` を書き出す形に。記録は lievre の `docs/gpui-foundation.md`)。
+
+- トークン・テーマと外観の切り替え(OS に従い、開いたまま替わる)・Button・Badge・Tabs・下の帯・1列と左右の差分・hunk の溝(上端に貼りつくチェックと `+`)まで描けた。
+- 日本語の組版は行ける。折り返しと禁則・和欧の書体の切り替え・行の中央・`palt` は GPUI のままで足りた。字間と約物の詰めは自前(約物は `halt` を当てる)。見出しの字間と、等幅の中の約物の全角化はまだ。Linux は見ていない。
+
+9000 行の CodeView(gpui-pre だけ+自前の tree-sitter)は、まだ試していない。段 0b で確かめる(「11. 作る順番」)。
+
+### nix でのビルド
+
+確かめたこと:
+
+- aarch64-darwin:`rustPlatform.buildRustPackage`(`cargoLock.lockFile` だけ。`outputHashes` は要らない)で `nix build` が通り、`nix flake check` も通った。ビルドは 6〜7 分。
+- Metal のシェーダー:gpui は既定ではビルドの中で Xcode の `metal` コマンドでシェーダーを焼く。`gpui-pre-platform` の `runtime_shaders` を付けると、起動したときに Metal のフレームワークが焼く。試しでは gpui-kit がこの feature を付けていて、ビルドのログに `xcrun`・`metal` の呼び出しは無かった。gpui-kit を外すので、hunk-review(または lievre)の `Cargo.toml` で自分で付ける。nixpkgs の `zed-editor` も同じ理由で `gpui_platform/runtime_shaders` を付けている。
+- 出来たバイナリは `/System/Library/Frameworks` の Metal・AppKit などにだけつながり、`/usr/local` や `/opt/homebrew` を指さない。
+- 手元の nix は sandbox が切ってある。`--option sandbox true` を付けたビルドも最後まで通った(Xcode に手が届かない状態でも焼ける)。ただし `--rebuild` で比べると、出来たバイナリが1回目と同じにならなかった(ビルドの再現性。Rust の darwin のビルドではよくある)。困るのはキャッシュの比較くらいなので、後で見る。
+- x86_64-linux・aarch64-linux:`packages.default` と `devShells.default` の評価が通った(drv が作れた)。
+
+確かめられなかったこと:
+
+- linux のビルドと起動。手元に linux のビルダーが無い。gpui の linux の描画は wgpu(Vulkan)で、`wayland`・`libxkbcommon`・`libxcb`・`libX11`・`vulkan-loader`・`fontconfig`・`freetype` を要る。実行時に `LD_LIBRARY_PATH` で渡す(nixpkgs の zed と同じやり方)。CI(GitHub Actions の ubuntu)で `nix build` を流して確かめる、を最初の PR に入れる。
+
+### API の安定性と、版を固定して付き合う方法
+
+- gpui-pre は毎週版が出て、0.x のうちは壊れる変更が入る。試しでも、手元に取った gpui-kit の main の枝にある API が公開版に無く、書き直しになった。gpui-kit を外すので、追う相手は gpui-pre だけになる(gpui-kit の週ごとの変更には巻き込まれない)。
+- 付き合い方:
+  - `gpui-pre = "=0.3.14"` のように `=` で固定し、`Cargo.lock` をコミットする。
+  - 上げるのは月に1度ほど、まとめて手で上げる。上げる PR では、試験と見た目の書き出し(`render_to_image`)で確かめる。renovate などの自動の上げは、gpui-pre の系統だけ止める。
+  - gpui を直接さわるところを lievre の GPUI 版と hunk-review の画面の層に閉じ込め、データの層(git・gh・hunk・印・LSP)は gpui に依らない crate に分ける。版の変更が画面の層だけで済むようにする。
+  - lievre の GPUI 版と hunk-review で、gpui-pre の版をそろえる(どちらかを上げたら、もう片方も上げる)。
+
+## 2. 比べた案:Tauri 2 + CodeMirror 6
+
+決めたこと #1 で GPUI に決まった。比べた記録として残す。
+
+| 観点 | GPUI(gpui-pre+lievre) | Tauri 2 + CodeMirror 6 |
+|---|---|---|
+| コードの表示 | 自前(lievre の CodeView)。仮想化と組版は gpui にある | CodeMirror 6 がある。成熟している |
+| 差分 | 自前(lievre の DiffLine・DiffHunk)。gpui-kit の `Diff` で全文の1列の表示が出来ることは確かめた | `@codemirror/merge`(6.13)の `unifiedMergeView` で、全文に消した行を差し込んで出せる |
+| 色分け | tree-sitter(自前でつなぐ) | Lezer(TypeScript)。Ruby は `@codemirror/legacy-modes` で、Lezer の文法は無い |
+| 大きいファイル | 仮想化。9000 行で軽い(gpui-kit で確かめた) | CodeMirror は見えている所だけ描くので、数万行でも軽い |
+| タブ・一覧 | 自前(lievre) | Web の部品で作る(lievre の React 版がそのまま使える) |
+| LSP | クライアントは自前 | `codemirror-languageserver` などがある。サーバーは Rust 側で起こし、IPC でつなぐ |
+| 軽さ | 1つのバイナリ(30 MB ほど)。メモリは少ない | バイナリは小さいが、WebView のプロセスが要る。メモリは GPUI より多い |
+| nix | Rust だけ。`buildRustPackage` 1つで済んだ | Rust と npm の2つのロックファイルと2つのビルド(`buildNpmPackage`・`cargo-tauri.hook`)。linux では WebKitGTK(`webkitgtk_4_1`)を要る |
+| API の安定性 | 0.x、毎週変わる | Tauri 2 も CodeMirror 6 も安定版で、壊れる変更は少ない |
+| lievre | GPUI 版をこれから作る | React 版をそのまま使える |
+
+GPUI を選んだことの危うさ:
+
+- **版の追従**:毎週の版で API が変わる。固定して手で上げる(上の「付き合い方」)。
+- **出どころの細さ**:gpui-pre は Zed の公式の公開ではなく、gpui-component の作者が写して公開している。止まったら、Zed の git を直接指すか、写しを自分で公開することになる。
+- **文書の少なさ**:API の説明は、ソースの doc コメントと example が頼り。gpui-kit のソースが一番の手本になる。
+- **自前の量**:gpui-kit を使わないので、コードの表示・色分け・タブ・入力欄まで lievre で作る。段 0 が重くなる(「11. 作る順番」)。
+- **linux の確かめが後になる**:手元でビルドも起動もできていない。Wayland・X11・Vulkan のまわりの不具合は、CI と実機で見るまで分からない。
+- **日本語入力**:コメントを書く段で IME が要る。gpui には `EntityInputHandler` の口があるが、入力欄は自前で作り、試しでは確かめていない。
+
+それでも GPUI を選ぶのは、要件の「軽量」と「大きいファイルを省略しない」に一番まっすぐで、nix のビルドも Rust だけで済み、ユーザーが GPUI で作ることに関心を持っているから。
+
+## 3. 全体の形
+
+```text
+lievre-gpui(lievre の GPUI 版。別の crate)
+└─ トークン → テーマ、Provider、Button・Badge・Checkbox・Kbd・Textarea、
+   CodeView・DiffLine・DiffHunk・FileTab・FileListItem・StatusBar・Banner、
+   色分け(tree-sitter)
+
+hunk-review(バイナリ)
+├─ app        画面の層。gpui-pre と lievre-gpui を使う
+├─ core       gpui に依らない層
+│  ├─ pr      gh を呼んで PR の情報を取る
+│  ├─ repo    git でキャッシュの clone・worktree・差分を扱う
+│  ├─ hunk    hunk を切り出し、識別子を付ける。ファイル全体の行の並びを組む
+│  ├─ marks   見た印を読み書きする(XDG)
+│  └─ lsp     言語サーバーを起こし、JSON-RPC で話す
+└─ config     設定(XDG の toml)
+```
+
+- 起動:`hunk-review <PR>`。PR は `owner/repo#123`・`https://github.com/owner/repo/pull/123`・(手元の clone の中なら)`123` のどれでもよい。
+- 外のコマンド(`git`・`gh`・言語サーバー)は、シェルを通さず、引数の配列で起こす。
+
+## 4. 画面
+
+画面の案(Design の canvas)に沿う。
+
+```text
+┌──────────────┬──────────────────────────────────────────────────────┐
+│ hunk-review  │ #58 PR のタイトル                    [下書き 1] [送る] │
+│              │ owner/repo · head → base · 3f9c2e1                    │
+│ PR (4)       ├──────────────────────────────────────────────────────┤
+│  a.rb    1/3 │ a.rb 1/3 │ b.rb 0/2 │ c.rb 済 ┊ lib/x.rb [PR 外]   [1列|左右] │ ← タブ
+│  b.rb    0/2 ├──────────────────────────────────────────────────────┤
+│  c.rb  済 2/2 │    12  12     def foo                                 │
+│              │ ☑+ 20     −   old                                     │ ← hunk の溝の上端:
+│ PR 外 (1)    │ ┃      20 +   new                                     │   チェックと + が貼りつく
+│  lib/x.rb    │ ┃      21 +   new2                                    │ ← 溝(hunk の高さいっぱい)
+│              │    30  32     end                                     │
+│ 見た 3/11     ├──────────────────────────────────────────────────────┤
+│ ▓▓▓░░░░░░░   │ ruby-lsp ✓ · ts-ls off · 3f9c2e1 · ⌃- 戻る             │ ← 下の帯
+└──────────────┴──────────────────────────────────────────────────────┘
+```
+
+- **左の帯**:開いているタブの一覧を、「PR」と「PR 外」(定義へのジャンプで開いたもの)の2つのグループに分けて出す。PR のファイルは、開いていなくても全部並べ、hunk の進み(`見た数/全体`、全部見たら「済」)を出す。一番下に、PR 全体の進み。
+- **タブ**:ファイルごとに1つ。PR のファイルのタブと PR の外のタブの間に区切りを置き、PR の外のタブには「PR 外」の印を付ける。
+- **PR のファイルのタブ**:ファイルの全文を出し、変わった所を差分で見せる(hunk の外の行もたたまない)。見せ方は1列と左右を切り替えられる(下の「差分の見せ方」)。見た印は、hunk の上に行を差し込まず、hunk の左の溝に出す(下の「hunk の溝」)。`@@` の範囲の行は出さない。lievre の CodeView の上に DiffLine・DiffHunk(左右なら DiffSplit)を載せる。
+- **PR の外のタブ**:言語サーバーが返した path のファイルを、読むだけで開く(worktree の中なら head の版、外なら nix の `lib.es5.d.ts` や入れた gem など)。全文を lievre の CodeView(読むだけ)で出す。上に短い帯(Banner)を置く:`PR 外 · verify! から [戻る]`。見た印は付けない。
+- **定義へのジャンプ**:⌘(linux は Ctrl)を押しながらクリック、または F12。行き先が PR のファイルならそのタブを開いて行へ送り、PR の外なら PR の外のタブを開く。⌃- でジャンプ元へ戻る(戻る先は履歴で持つ)。
+- **下の帯**:言語サーバーの状態(`ruby-lsp ✓`・`ts-ls off`)、いま読んでいる head、キーの手引き。
+- **キー**:j/k で次・前の hunk、Space で見たの切り替え、1列と左右の切り替え(どれも案。lievre の約束に合わせる)。
+
+### 差分の見せ方:1列と左右
+
+PR のファイルのタブの上(タブの並びの右端)に、`1列|左右` の切り替えを置く。選んだ見せ方は、タブをまたいで同じにし、`$XDG_STATE_HOME/hunk-review/ui.json` に覚える。
+
+```text
+1列(ファイル全体に差分を差し込む)        左右(左に base、右に head)
+     12  12     def foo                      12  def foo          │ 12  def foo
+☑+   20     −   old_a                     ☑+ 20 − old_a         │ 20 + new_a
+┃    21     −   old_b                     ┃  21 − old_b         │ 21 + new_b
+┃        20 +   new_a                     ┃                     │ 22 + new_c   ← 片側に無い行は空ける
+┃        21 +   new_b                        30  end            │ 32  end
+┃        22 +   new_c
+     30  32     end
+↑ hunk の溝(行番号のさらに左)。☑ が見た印、+ がコメント。左右では溝は左の欄の左端に1本
+```
+
+- **1列**:head のファイルの全文の流れに、消した行を差し込む(変更の塊ごとに、消した行が先、足した行が後。hunk の中の文脈の行は、そのまま間に置く)。行番号の溝は古い・新しいの2列。
+- **左右**:左に base(merge-base の版)、右に head の全文を並べる。文脈の行は左右の同じ高さに置く。hunk の中の変更の塊ごとに、消した行と足した行を上から順に組にして並べ、数が合わないときは、短い側に空の行を足して高さをそろえる。空の行は行番号も字も持たず、地の色だけを付ける。
+- **全文**:左右でも省略しない。左は base の全文、右は head の全文が、空の行をはさんで最後まで並ぶ。hunk の外の行もたたまない。
+- **1つのスクロール**:左右は1つの仮想リストの1行に、左の欄と右の欄を並べて描く。左右で別々にスクロールしないので、高さがずれない。既定では折り返さない(行の高さをそろえ、`uniform_list` で描く)。横に長い行は、左右の欄ごとに横へスクロールする。
+- **見た印**:hunk の溝は、左右では左の欄のさらに左に1本だけ置き、hunk の行(左右の両方の欄)の高さいっぱいに伸ばす。印の単位も識別子も1列と同じで、切り替えても印は変わらない。
+- **コメント**:左の欄の行は `LEFT`、右の欄の行は `RIGHT` として選べる。1列では、消した行が `LEFT`、文脈の行と足した行が `RIGHT`。どちらでも同じ下書きに入る(「9. コメント」)。
+- **定義へのジャンプ**:head の側(1列では文脈の行と足した行、左右では右の欄)からだけ。左の欄(base)からのジャンプは、base の worktree が要るので後の段。
+- **新しく足したファイル・消したファイル**:左右では、無い側の欄を空にする(全文は片側に出る)。
+
+### hunk の溝(見た印とコメントの口)
+
+1列・左右とも同じ形にする。
+
+- **溝**:行番号のさらに左に、hunk の高さいっぱいの細い帯を置く。hunk の外の行には溝を描かない(場所だけ空ける)。hunk の上に行を差し込まないので、`@@` の範囲の行は無く、ファイルの行の並びは hunk の有無でずれない。
+- **上端の操作**:帯の上端に、ラベルを見せない小さなチェックボックス(見た印)と、コメントの小さなボタン(`+`)を横に並べ、1行の高さに収める(図の `☑+`)。1行だけの hunk でも、操作が hunk の外にはみ出さない。
+- **sticky**:hunk を縦に流して上端が画面の外に出ても、チェックボックスと `+` は画面の上端に貼りつく。hunk の下端が来たら、hunk の中に収まるように一緒に押し上げる(次の hunk の操作と重ならない)。
+- **見た hunk**:チェックが入った hunk は、帯の地を選択の面(`selected`)にし、帯の左端に強調色(`accent`)の線を引く。見ていない hunk の帯は `surface-sunken` の地にする。チェックボックスの枠は、帯の地の上で 3:1(UI の部品の基準)を守る。色だけに頼らず、チェックの有無でも分かる。
+- **範囲**:`@@ -20,4 +20,6 @@` は画面に出さない。チェックボックスの読み上げの名前(例:`見た: 20〜23 行 → 20〜25 行`)と、帯に重ねたときのツールチップ(`@@ -20,4 +20,6 @@`)だけで出す。どちらも hunk の範囲(文脈の行を含む)から作る。
+- **キー**:Space(hunk の中にいるとき)でその hunk の見たを切り替える。Tab で溝のチェックボックスと `+` に移れる。
+
+GPUI での sticky の作り方:
+
+- 差分の行は `uniform_list`(行の高さがそろった仮想リスト)で描く。各行は自分の分の溝の帯(地の色と左端の線)だけを描くので、帯は hunk の行を積み重ねて hunk の高さいっぱいになる。
+- チェックボックスと `+` は行の中に描かず、`uniform_list` の `with_decoration` に渡す `UniformListDecoration` で、リストの上に重ねる層として描く。gpui はこの口に、毎フレーム「見えている行の範囲・リストの枠・スクロール量・行の高さ」を渡す(Zed のファイルの一覧の sticky も同じ口を使っている)。
+- その層では、見えている範囲にかかる hunk ごとに、hunk の上端の y(`hunk の最初の行 × 行の高さ − スクロール量`)を出し、`max(上端の y, 0)` を `hunk の下端の y − 操作の高さ` で頭打ちにした位置に、`absolute` で置く。行の高さがそろっているので、計算は掛け算だけで済み、スクロールのたびに描き直しても軽い。
+- 左右の見せ方でも、溝は左の欄のさらに左の1本なので、同じ層をそのまま使う。
+
+### UI の文言の決まり
+
+- UI に長い日本語の文言を入れない。文で説明しない。
+- 状態は、名前と短い記号・語で出す。例:`ruby-lsp ✓`・`ts-ls off`・`ts-ls …`(起動中)・`ruby-lsp ✗`(落ちた)。
+- ボタンやラベルも短くする。例:`コメント`・`開く`・`送る`・`戻る`・`下書き 1`・`PR 外`・`見た`・`済`・`1列|左右`。
+- 数は `1/3`・`3/11` の形で出し、「〜件」「〜個」を付けない。
+- 詳しいことは、要るときだけツールチップか下の帯に出す(例:`ruby-lsp ✗` に重ねると、落ちた理由の1行)。
+- 2 進のファイルは `2 進` とだけ出す。前に見たあとで中身が変わった hunk は `変更` の印にする。
+
+### 外観(ライト・ダーク)
+
+- 既定は OS の外観(macOS のライト・ダーク、linux はデスクトップのポータルの `color-scheme`)に従う。ライトなら lievre の Paper、ダークなら Ink を使う。
+- 設定で固定もできる:
+
+```toml
+[ui]
+theme = "system"   # "system"(既定)・"paper"・"ink"
+```
+
+- GPUI での受け取り方:
+  - 起動したときは `Window::appearance()`(窓を開く前なら `App::window_appearance()`)を読む。`WindowAppearance` の `Light`・`VibrantLight` を Paper、`Dark`・`VibrantDark` を Ink に写す。
+  - 開いたままの切り替えは、根の view で `cx.observe_window_appearance(window, …)` を登録して受ける。macOS では NSApp の外観の変わり目、linux では xdg-desktop-portal の `color-scheme` の変わり目で呼ばれる(gpui-pre の中で、それぞれつないである)。
+  - 呼ばれたら、設定が `system` のときだけテーマを替え、lievre のテーマ(gpui の global)を差し替えて `cx.refresh_windows()` で描き直す。`paper`・`ink` に固定しているときは何もしない。
+  - 色分け(tree-sitter の capture の色)も、テーマの中のトークンから引くので、同じ差し替えで替わる。色分けをやり直す(パースし直す)必要はない。
+- 色は lievre の Paper と Ink のトークンをそのまま使い、hunk-review の中で色を決めない。
+- 差分の色のコントラスト(lievre の `tokens.json` の値で測った。文字と地の比):
+
+| 文字 | 地 | Paper | Ink |
+|---|---|---|---|
+| `text` | `success-soft`(足した行) | 14.70 | 11.59 |
+| `text` | `danger-soft`(消した行) | 14.33 | 12.18 |
+| `text` | `selected`(選んだ行) | 12.39 | 9.10 |
+| `success`(`+` の印) | `success-soft` | 5.48 | 7.79 |
+| `danger`(`−` の印) | `danger-soft` | 5.42 | 7.05 |
+| `subtle`(行番号) | `success-soft`・`danger-soft` | 5.15・5.02 | 5.75・6.05 |
+| `subtle`(行番号) | `selected` | **4.34** | 4.51 |
+| `muted`(行番号) | `selected` | 5.63 | 5.45 |
+
+  - 今あるトークンで、足した行・消した行・選んだ行の本文と印は、両方のテーマで 4.5:1 を超える。
+  - 選んだ行の行番号は、Paper の `subtle` が 4.34 で届かない。選んだ行では行番号を `muted` にする。
+  - 足りないのは、語の単位の強調の地、空の行(左右の片側に無い行)の地、選択が足した行・消した行に重なったときの地、色分けの字の色。lievre の `tokens.json` に足す案にする(「5. 部品の出どころ」の T1〜T4)。足すときは、上の表と同じく、本文の字(`text`)と色分けの字が、その地の上で両方のテーマとも 4.5:1 を超えることを lievre の試験で確かめる。
+
+## 5. 部品の出どころ
+
+ユーザーの方針で、hunk-review に要る部品は hunk-review の中で作らず、lievre の部品として作る。lievre はいま React 版と TUI 版があり、GPUI 版はまだ無い(これから試作する)。lievre の GPUI 版は gpui(gpui-pre)だけの上に作り、gpui-kit・gpui-component・gpui-base は使わない(決めたこと #2)。どの部品も、gpui の `div`・`uniform_list`・`StyledText`・入力の口から組む。
+
+### lievre から使うもの(GPUI 版にも要るもの)
+
+画面の案で、React 版の部品をそのまま使っているもの。GPUI 版にも同じ部品を作る。
+
+| 部品 | 画面での使い道 |
+|---|---|
+| トークン(`@lievre/tokens` の `tokens.json`) | 色・字・余白・角の丸み。Paper と Ink の両方を GPUI のテーマ(lievre-gpui の中の型)に写す |
+| Provider(テーマ `paper`/`ink`、`typography`・`density`) | 窓の根。テーマを gpui の global に置く。OS の外観に従うとき、外観の変わり目でテーマを差し替える |
+| Button | `送る`・`コメント`・`取消`・`下書きへ` |
+| Badge | `下書き 1`・`PR 外`・言語サーバーの状態(`ruby-lsp ✓`) |
+| Checkbox | (lievre にある、ラベル付きのもの)。溝に置く小さい形は無いので、L10 として足す |
+| Textarea | コメントを書く(後の段)。IME の口(`EntityInputHandler`)を持つ |
+| Kbd | キーの手引き |
+
+### lievre に足すもの(一覧)
+
+画面の案から見えている、lievre に無いもの(左右の差分と切り替えも含む)。lievre の GPUI 版の部品として作り、できれば React 版・TUI 版にも同じ形を足す。下に使うのは gpui のものだけ。
+
+| # | 部品 | 中身 | 下に使う gpui のもの |
+|---|---|---|---|
+| L0 | コードの表示(CodeView) | 読むだけのコードの全文の表示。行番号の溝、等幅の行、選択・コピー・検索、押した位置(行と桁)のイベント、行へ送る。全文を持ち、見えている行だけを描く | `uniform_list`、`StyledText` |
+| L1 | 差分の行(DiffLine) | 行番号の溝(古い・新しいの2列)、足した行・消した行・文脈の行の地の色と `+`/`−` の印、語の単位の強調 | L0 の行 |
+| L2 | hunk の溝(DiffHunk) | 行番号のさらに左の、hunk の高さいっぱいの細い帯。帯の上端に L10 と `+` のボタンを置き、sticky で上端に貼りつける。見た hunk の帯の色(`selected` の面と `accent` の線)。範囲は読み上げとツールチップだけ。hunk の上に行を差し込まない。全文を出す要件があるので、たたみはしない。1列でも左右でも使う | L1、L10、Button、`UniformListDecoration` |
+| L10 | 溝のチェックボックス(GutterCheckbox) | ラベルを見せない小さいチェックボックス。溝に置く大きさで、読み上げの名前(`aria_label`)は必ず付ける。押せる範囲は見た目より広く取る。L2 の一部として作り、lievre の Checkbox と同じ状態(入・切・無効)と色を使う | `div`、AccessKit の口 |
+| L8 | 左右の差分(DiffSplit) | 左に base、右に head の全文を、1つの仮想リストの1行に2つの欄として並べる。片側に無い行の空の行、左右の行番号の溝、欄ごとの横スクロール。行の中身は L1、hunk は L2 を使う | L0 の行、L1、L2、`uniform_list` |
+| L9 | 見せ方の切り替え(SegmentedControl) | 1列/左右のような、2〜3 個から1つを選ぶ切り替え | `div` |
+| L3 | コードの色分けのトークン | tree-sitter の capture(`keyword`・`string`・`function` など)ごとの色。`paper`・`ink` の両方で AA を満たす。tree-sitter で capture を取って L0 の字の色に写すところまでを lievre に置く | `tree-sitter`・`tree-sitter-highlight`(gpui の外) |
+| L4 | 開いたファイルのタブ(FileTab) | ファイル名、進み(`1/3`・済)、PR の外の印、グループの区切り | `div` |
+| L5 | 左の帯のファイルの行(FileListItem) | ファイル名、ディレクトリ、進み、選んでいる状態。グループの見出しと、全体の進みの棒 | `div`、`uniform_list` |
+| L6 | 下の帯(StatusBar) | 名前と記号の状態(`ruby-lsp ✓`・`ts-ls off`)、head、キーの手引きを横に並べる。文は入れない | `div` |
+| L7 | 知らせの帯(Banner) | 短い印と語(`PR 外 · verify! から`)と、`戻る` の口 | `div`、Button |
+
+lievre の `tokens.json` に足すトークン(Paper と Ink の両方に):
+
+| # | トークン(案) | 使い道 | 守ること |
+|---|---|---|---|
+| T1 | `diff-add-emphasis`・`diff-del-emphasis` | 語の単位の強調の地(`success-soft`・`danger-soft` より濃い) | `text` がこの地の上で 4.5:1 を超える |
+| T2 | `diff-filler` | 左右の差分の空の行の地 | 文字は載らない。足した行・消した行・文脈の行と見分けられる明るさの差を持つ |
+| T3 | `diff-add-selected`・`diff-del-selected` | 選択が足した行・消した行に重なったときの地 | `text`・`muted` が 4.5:1 を超える |
+| T4 | `code-keyword`・`code-string`・`code-number`・`code-comment`・`code-function`・`code-type`・`code-constant`・`code-variable`・`code-punctuation` など | 色分けの字の色(L3) | `surface-raised`・`success-soft`・`danger-soft`・`selected`・T1・T3 のどの地の上でも 4.5:1 を超える |
+
+- L0(CodeView)は、差分の表示(1列は L1・L2、左右は L8)と PR の外のファイルの表示の土台になる。PR の外のファイルは、差分の無い L0 で出す。
+- L0〜L2・L8 は、gpui-component の `Diff` のやり方(全文の行の並びを仮想化して描く。`Diff` には1列と左右の両方がある)を手本にする。コードは写さず、lievre の部品として書く。
+- tree-sitter の文法(`tree-sitter-ruby`・`tree-sitter-typescript` など)は、lievre-gpui の feature で選べるようにする。
+
+### hunk-review だけのもの
+
+- PR を開く・読み込み直すの流れ、タブの開け閉めと履歴(ジャンプ元へ戻る)
+- hunk の識別と見た印の引き継ぎ、ファイル全体の行の並び(文脈・消した・足した)を組むところ
+- LSP のクライアントと、ジャンプの行き先をタブに振り分けるところ
+- gh と git の呼び出し、設定
+
+### lievre とのつなぎ方
+
+lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の crate)になると、hunk-review からは git の依存か crates.io の版で使う。git の依存なら、nix では `cargoLock.outputHashes` が要る。crates.io に出すなら、`=` で固定する。どちらにするかは lievre の側で決める。gpui-pre の版は、lievre-gpui と hunk-review でそろえる。
+
+## 6. データ
+
+### PR の head のチェックアウト
+
+- キャッシュの clone を、リポジトリごとに1つ持つ:`$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git`(bare。`--filter=blob:none` の partial clone にはしない。あとの `worktree add`・`cat-file`・`diff` が足りない blob を認証の包みを通らずに取りに行かないよう、fetch の時点で取りきる)。
+- PR ごとに worktree を切る:`$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/pr-<番号>`。head の commit を detached で取り出す。
+- 取り方:`git fetch origin +refs/heads/<base の名前>:refs/hunk-review/base/<base の名前> +refs/pull/<番号>/head:refs/hunk-review/pr/<番号>`。行き先のある refspec で取り、head の commit を ref で残す(gc で消えない)。フォークからの PR でも `refs/pull/<番号>/head` で取れる。
+- merge-base と worktree には、gh から取った `baseRefOid`・`headRefOid` を使う(取った ref がその commit を含むことを確かめる)。
+- push があったら:読み込み直すで fetch し、checkout の前に、新しい head で信頼を決め直す(「8. LSP」の信頼の条件)。当たらなくなったら、Ruby の言語サーバーと worktree の tsserver を止め、信頼していないときの形で起こし直す。そのあと worktree を新しい head に `git checkout --detach` する。言語サーバーには、変わったファイルを `didChangeWatchedFiles` で知らせ、開いている文書のうち中身が変わったものは `didClose`・`didOpen` で送り直す(足りなければ起こし直す)。
+- ユーザーの手元の clone には触らない。手元の clone を使いたいとき(大きいリポジトリで取り直しを省きたいとき)は、設定でその clone を指し、そこから worktree を切る(後の段)。
+- 古い worktree は、PR が閉じたら(または 30 日使わなければ)消す。`git worktree prune` も流す。
+
+### 差分の取り方
+
+- 差分の元は GitHub の画面と同じく、base と head の分かれ目(`git merge-base <base> <head>`)から head まで。
+- git の設定に左右されないよう、fetch のほかの git(`diff`・`cat-file`・`merge-base`・`worktree`・`checkout` など)は、すべて利用者の設定を切って起こす(`GIT_CONFIG_GLOBAL=/dev/null`・`GIT_CONFIG_NOSYSTEM=1`)。`diff.interHunkContext`・`diff.noprefix` なども効かない。そのうえで `-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv -M` を付ける。fetch だけは proxy や CA の設定を使うので、利用者の設定を切らない(credential は `-c credential.helper=` で切る。「7. gh の呼び出し」)。
+- attributes を PR の head から読ませない(`GIT_ATTR_SOURCE` を空の tree にする)。PR の `.gitattributes` の `-diff`・`binary` で、テキストのファイルの変更を `2 進` にして隠せないようにする。2 進かどうかは、blob の中身(NUL の有無)でアプリが決める。
+- ファイルの一覧:`git diff --name-status -z -M <merge-base> <head>`。
+- patch の見出し(`diff --git`)の path は `-z` が効かず C の形で引用される(日本語は 8 進になる)。引用を戻してから一覧の path と突き合わせる。
+- hunk の切り出し:範囲全体に `git diff -M -U3 <merge-base> <head>` を1回流し、ファイルごとに分ける(pathspec で新しい path だけにしぼると、名前を変えたファイルが全行を足した1つの hunk になるため)。これが「見た」の印の単位になる(決めたこと #4)。
+- 表示:hunk の範囲と、両方の版のファイルの全文(`git cat-file blob`)から、ファイル全体の行の並び(文脈・消した・足した)を組む。hunk の外の行も、全部この並びに入れる(「全文を出す」)。全文の patch(`-U<行数>`)を git に作らせてもよい(試しはこちら)。
+- 行の並びは、1列と左右の両方の元になる1つの形で持つ:塊の列。塊は「文脈」((base の行, head の行) の組の列)か「変更」(消した行の列と足した行の列)。`-U3` の1つの hunk の中にも、変更の間に文脈の塊が入りうる(6 行以内の2つの変更は1つの hunk にまとまる)。hunk は、この塊の列の中の範囲として持つ。1列は塊を順に縦に流し、変更の塊では消した行が先、足した行が後。左右は変更の塊ごとに2つの列を上から組にして、短い側を空の行で埋める。どちらの見せ方でも、hunk の識別子と行番号は同じものを指す。
+- 中身はすべて手元の git から読み、GitHub の API の差分(大きいと切られる)は使わない。2 進のファイルは `2 進` とだけ出す。1 行がとても長いファイル(minify したものなど)も全文を出し、色分けを止め、横も見えている桁だけを組む。
+
+### hunk の識別と、印の引き継ぎ
+
+hunk の識別子は、行番号を入れず、中身だけから作る。
+
+```text
+key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行を並べたもの )
+```
+
+- path は新しい path(消したファイルは古い path)。行は、元のバイト列のまま(行の終わりの改行も含めて)並べる。空の行を1つ消した hunk と何も消していない hunk が同じ key にならず、終わりの改行の有無の変更も key に出る。
+
+- 文脈の行(前後 3 行)は入れない。近くの行が変わっても、その hunk の印は消えない。
+- 同じファイルに中身が同じ hunk が2つ以上あるときは、上から何番目か(`occurrence`)で分ける。
+- push のあと:新しい hunk の key が印の中にあれば、見たとして引き継ぐ。無ければ見ていないにする(中身が変わった hunk は見直す)。決めたこと #5。
+- 近くに新しい変更が入って2つの hunk が1つにまとまったとき(`-U3` で文脈が重なったとき)は、中身が変わるので「見ていない」に戻る。
+- 引き継げなかった印は消さずに残す。前に見た hunk と行が重なる新しい hunk には`変更` の印を出す(後の段)。
+- ファイルの名前が変わったとき(`-M`)は、新しい path で key を作るので、印は引き継がれない。名前の変更を追うのは後の段。
+
+### 見た印の保存先
+
+- `$XDG_STATE_HOME/hunk-review/marks/<host>/<owner>/<repo>/pr-<番号>.json`(既定は `~/.local/state`。macOS でも `~/Library` ではなく XDG に置く)。
+- 中身の案:
+
+```json
+{
+  "version": 1,
+  "pr": { "host": "github.com", "owner": "o", "repo": "r", "number": 58 },
+  "marks": [
+    { "path": "app/models/a.rb", "key": "sha256:…", "occurrence": 0,
+      "viewedAt": "2026-11-29T10:00:00Z", "head": "3f9c2e1…" }
+  ]
+}
+```
+
+- 書くときは、同じディレクトリの一時ファイルに書いてから名前を替える(途中で落ちても壊れない)。
+- 設定は `$XDG_CONFIG_HOME/hunk-review/config.toml`、キャッシュ(clone・worktree)は `$XDG_CACHE_HOME/hunk-review/`。パッケージのディレクトリ(Nix store)には書かない。
+
+## 7. gh の呼び出し
+
+- GitHub への読み書きは、すべて `gh` に任せる。アプリは GitHub の API を直接呼ばない。
+- 使うもの:
+  - PR の情報:`gh pr view <番号> -R <host>/<owner>/<repo> --json number,title,url,state,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository`
+  - コメント(後の段):`gh api --hostname <host>` で review comment の API を呼ぶ(「9. コメント」)。
+- 出し先は、開いた PR の host・owner・repo をアプリが自分で引数に埋める。gh の `{owner}`・`{repo}` の置き換え(いまいるディレクトリの remote で埋まる)は使わない。
+- 包むコマンドを設定で変えられる。`wrapper` を前に付けて起こす:
+
+```toml
+# $XDG_CONFIG_HOME/hunk-review/config.toml
+[gh]
+# 起こすのは wrapper + ["gh", 引数…]。省くと ["gh", 引数…]
+wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
+```
+
+- 非公開のリポジトリの `git fetch` も同じ包みを通す:`wrapper + ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential", "fetch", …]`。トークンは包みのコマンドが子プロセスの環境にだけ渡し、gh が git に渡す。公開のリポジトリなら包みを通さずに取る(設定で選べる)。
+- トークンを持たない・出さない:
+  - アプリはトークンを読まず、`gh auth token` も呼ばない。引数にもトークンを入れない。
+  - 子プロセスの環境を画面やログに出さない。
+  - gh・git のエラーの文を画面に出すときは、念のため `gh[pousr]_…`・`github_pat_…` の形を伏せ字にする。
+  - ログは `$XDG_STATE_HOME/hunk-review/log/` に置き、起こしたコマンドの名前と終わりのコードだけを残す。
+
+## 8. LSP
+
+### クライアント
+
+- gpui には LSP のクライアントが無いので、自前で作る(hunk-review の core)。`lsp-types` と、標準入出力の `Content-Length` の枠を読み書きする小さな層で足りる。要る要求は `initialize`・`initialized`・`textDocument/didOpen`・`textDocument/didClose`・`workspace/didChangeWatchedFiles`・`textDocument/definition`・`textDocument/hover`・`shutdown`・`exit` から始める。
+- 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。`rootUri` は worktree。プロセスの cwd は worktree の外(空のディレクトリ)にする。asdf・mise などの shim が、PR の `.tool-versions` を読んで PR の `node` を起こさないように。
+- lievre の CodeView は、押した位置(行と字の位置)のイベントを出すだけにし、LSP を知らない。hunk-review が位置を UTF-16 の桁に直して `textDocument/definition` を投げ、行き先のタブを開く。hover も同じく、CodeView の「位置の上に止まった」イベントから hunk-review が投げ、結果を lievre の浮き出し(後の段で足す)に渡す。
+- 差分の表示では、head の側の行(1列では文脈の行と足した行、左右では右の欄)だけをジャンプの元にする(消した行と左の欄は base の版なので、ジャンプしない)。
+
+### 言語サーバーの起こし方
+
+| 言語 | サーバー | 起こし方 | メモ |
+|---|---|---|---|
+| Ruby | ruby-lsp(推し) | `ruby-lsp` | nixpkgs に 0.26.3 がある。Gemfile があると、`.ruby-lsp/` に bundle を組んで `bundle install` を流す(下の「危うさ」) |
+| Ruby | solargraph(予備) | `solargraph stdio` | nixpkgs に 0.57.0。gem を読まずに動ける範囲が広い |
+| TypeScript | typescript-language-server(推し) | `typescript-language-server --stdio` | nixpkgs に 6.1.0。tsserver は、信頼したリポジトリ(言語サーバーの前に `npm ci` を流す)で worktree に `node_modules/typescript` があればそれ、それ以外は nix で入れた TypeScript 5(`typescript_5`、5.9.3)を `initializationOptions.tsserver.path` で渡す |
+| TypeScript | TypeScript 7 の言語サーバー(様子見) | `tsc --lsp --stdio` | nixpkgs の `typescript` は 7.0.2(Go で書き直したもの)で、`--lsp` を持つ。tsserver は持たない |
+
+### PATH を先に、nix を予備に
+
+決めたこと #6。
+
+- 探す順:設定の `[lsp.<言語>] command` → `PATH` → パッケージが後ろに足した nix のもの。
+- 子プロセス(言語サーバー・`npm`・`git`・`gh`)に渡す `PATH` からは、相対の項目・空の項目・worktree とキャッシュの置き場の中の項目を除く(`#!/usr/bin/env node` が worktree の `bin/node` を引かないように)。コマンドを探すのも、この `PATH` から。
+- 見つけたものは絶対の path にしてから起こす。その path が worktree かキャッシュの置き場の中なら断る。設定の `command` も同じに解決する。
+- nix のパッケージは `wrapProgram --suffix PATH` で、`ruby-lsp`・`typescript-language-server`・`typescript_5`(予備)を足す。`--suffix` なので、プロジェクトに合わせた版(rbenv・asdf・プロジェクトの devShell など)が PATH にあれば、そちらが先に当たる。`git`・`gh` は要るものなので `--prefix` で足す。
+- Ruby の言語サーバーは、プロジェクトの Ruby の版と合わないと gem を読めない。nix の ruby-lsp は予備として、PATH の ruby-lsp を先にする。
+
+```toml
+[lsp.ruby]
+command = ["ruby-lsp"]          # 省くと PATH から探す
+[lsp.typescript]
+command = ["typescript-language-server", "--stdio"]
+```
+
+### 危うさ:PR の head のコードを読ませること
+
+決めたこと #7。PR の head は、他人が書いたコードのこともある。
+
+- ruby-lsp は、Gemfile を読んで bundle を組み、`bundle install` を流す。Gemfile は Ruby のコードなので、読むだけで中身が動く。
+- typescript-language-server は、`node_modules` があれば、tsconfig に書かれた tsserver のプラグインを読み込む。
+- 既定では依存を入れない(`bundle install`・`npm ci` を流さない)。信頼していないリポジトリでは、Ruby の言語サーバーを起こさない(`ruby-lsp off`)。ruby-lsp は bundle が無くても worktree の `**/ruby_lsp/**/addon.rb` を `require` し、solargraph も `.solargraph.yml` の `plugins` を `require` するため、どちらも PR のコードが動く。typescript-language-server には worktree の外の tsserver(nix の `typescript_5`)を渡してプラグインを読ませず、`initializationOptions.disableAutomaticTypingAcquisition: true` で型の自動の取得(`@types/*` の `npm install`)も止める。TypeScript のジャンプは、依存が無くても効く。Ruby のジャンプは「信頼する」を付けると効く。
+- 設定でリポジトリに「信頼する」を付けたときだけ、Ruby の言語サーバー(ruby-lsp の bundle の組み立てを含む)と、worktree の `node_modules` の tsserver を許す:
+
+```toml
+[trust]
+repos = ["github.com/owner/repo"]
+```
+
+- 信頼は base のリポジトリに付くが、読むのは head のコードなので、フォークからの PR(`isCrossRepository` が true)には信頼を当てない。信頼したリポジトリでも、フォークの PR は信頼していないときと同じに扱う。
+- 依存の定義のファイル(`Gemfile`・`Gemfile.lock`・`*.gemspec`・`package.json`・`package-lock.json` など)を変える PR(renovate・dependabot など)にも、信頼を当てない。新しい版の第三者のコードが、レビューの前に動くため。
+- 信頼したときは、言語サーバーを起こす前に依存を入れる(`npm ci --ignore-scripts`。ジャンプに要るのは `node_modules` の中のファイルだけ。Ruby は ruby-lsp が `bundle install` を流す)。
+
+## 9. コメント(後の段。つなぎ口だけ決める)
+
+- 付け先は、差分の部品の行の範囲(path、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。hunk の中の行に限る(GitHub は差分の外の行を受け付けず、レビューごと 422 で断るため。`+` も hunk の溝にだけある)。1列でも左右でも同じ形で、左右では左の欄が `LEFT`、右の欄が `RIGHT`。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写る(1行だけのときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる)。
+- 書いたコメントは、まず手元の下書きに置く(`$XDG_STATE_HOME/hunk-review/drafts/…`)。`送る` で、下書きを1つのレビューにして送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。host・owner・repo は開いた PR のものを埋め(「7. gh の呼び出し」)、本文は標準入力で渡して引数に載せない。`event`(既定は `COMMENT`)を必ず入れる(省くとレビューは `PENDING` のまま残り、届かない)。
+- 文を書く欄は lievre の Textarea(gpui の `EntityInputHandler` で IME を受ける)。
+- core に次の口だけ先に置く。中身は後の段で作る。
+
+```rust
+// start は1行だけのとき None
+pub struct CommentAnchor { pub path: String, pub start: Option<(Side, u32)>, pub side: Side, pub end: u32 }
+pub struct DraftComment { pub anchor: CommentAnchor, pub body: String }
+// commit はコメントごとでなく、レビュー(下書きの束)に1つ。API の commit_id に写る
+pub struct DraftReview { pub commit: String, pub event: ReviewEvent, pub comments: Vec<DraftComment>, pub body: String }
+pub enum ReviewEvent { Comment, Approve, RequestChanges }
+
+pub trait ReviewSink {
+    fn submit(&self, pr: &PrRef, review: &DraftReview) -> anyhow::Result<()>;
+}
+```
+
+- 送ったあとの push で行がずれたときの扱い(GitHub の outdated の扱いに任せる)と、他の人のコメントを読んで出すのは、そのあとの段。
+
+## 10. nix(flake の案)
+
+flake.nix はまだ入れない。試しで通った形をもとにした案:
+
+```nix
+{
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
+  };
+  outputs = { self, nixpkgs, flake-utils }:
+    flake-utils.lib.eachSystem [ "aarch64-darwin" "x86_64-linux" "aarch64-linux" ] (system:
+      let
+        pkgs = nixpkgs.legacyPackages.${system};
+        lib = pkgs.lib;
+        linuxLibs = with pkgs; [ wayland libxkbcommon libxcb libx11 vulkan-loader fontconfig freetype ];
+        runtime = with pkgs; [ git gh ];
+        fallback = with pkgs; [ ruby-lsp typescript-language-server typescript_5 ];
+        hunk-review = pkgs.rustPlatform.buildRustPackage {
+          pname = "hunk-review";
+          version = "0.1.0";
+          src = lib.cleanSource ./.;
+          cargoLock.lockFile = ./Cargo.lock;
+          nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ]
+            ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [ pkgs.rustPlatform.bindgenHook ];
+          buildInputs = lib.optionals pkgs.stdenv.hostPlatform.isLinux linuxLibs;
+          # macOS:Cargo.toml で gpui-pre-platform に runtime_shaders を付けるので、Xcode の metal は要らない
+          postFixup = ''
+            wrapProgram $out/bin/hunk-review \
+              --prefix PATH : ${lib.makeBinPath runtime} \
+              --suffix PATH : ${lib.makeBinPath fallback} \
+              ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux
+                "--suffix LD_LIBRARY_PATH : ${lib.makeLibraryPath linuxLibs}"}
+          '';
+          meta.mainProgram = "hunk-review";
+        };
+      in {
+        packages.default = hunk-review;
+        apps.default = { type = "app"; program = lib.getExe hunk-review; };
+        devShells.default = pkgs.mkShell {
+          inputsFrom = [ hunk-review ];
+          packages = with pkgs; [ cargo rustc rust-analyzer clippy rustfmt ];
+        };
+        formatter = pkgs.nixfmt;
+      });
+}
+```
+
+```toml
+# Cargo.toml(抜き出し)
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+```
+
+- `git`・`gh` は要るものなので `--prefix`、言語サーバーは予備なので `--suffix`(決めたこと #6)。
+- lievre-gpui を git の依存で使うなら、`cargoLock.outputHashes` にその分のハッシュを書く。
+- macOS では `.app` にまとめずに CLI として起こす(試しはそれで窓が開いた)。`.app` にするのは後の段。
+- ビルドに 6〜7 分かかるので、CI では Nix のキャッシュ(magic-nix-cache など)を使う。
+- README に `nix run github:shiroinock/hunk-review -- owner/repo#123` を書く。
+
+## 11. 作る順番
+
+| 段 | 中身 | 終わりの条件 |
+|---|---|---|
+| 0a | lievre の GPUI 版の土台(lievre の側):gpui-pre の上に、Paper と Ink のトークンをテーマに写す、OS の外観に従う切り替え、Provider・Button・Badge・Checkbox・Kbd | lievre の側で、見本の窓が Paper と Ink の両方で `render_to_image` で書き出せる。開いたまま外観を替えると切り替わる |
+| 0b | lievre の CodeView(L0)と色分け(L3)、トークン T4:9000 行のファイルを全文で、tree-sitter の色付きで描く。段 1 で使う FileTab(L4)・FileListItem(L5)と、DiffLine(L1)の最初の形(行の地の色と `+`/`−`)も作る | 試しと同じ 9000 行が、gpui-kit なしで同じくらい軽く描ける |
+| 1(hunk-review の最初の PR) | flake・Cargo の骨組み、`hunk-review <PR>` で PR を開き、キャッシュの clone と worktree を作り、PR のファイルを一覧とタブで開き、ファイルの全文を CodeView で出す。足した行・消した行の地の色までは付ける(DiffLine の最初の形)。gh の包みの設定。linux の `nix build` を CI で確かめる | 公開のリポジトリの PR を開いて、全ファイルを省略なしで見られる。`nix flake check`・`nix build` が通る |
+| 2 | lievre の L1(語の単位の強調まで)・L2・L10 とトークン T1・T3 で画面を組む。hunk の溝(sticky のチェックボックスと `+`)と、見た印。印の保存と、push のあとの引き継ぎ | 印を付けて閉じ、開き直しても残る。push のあとに読み込み直すと、中身が変わっていない hunk の印だけが残る |
+| 2b | 左右の見せ方:lievre の L8・L9 とトークン T2、1列との切り替えと、その覚え方 | 左右でも全文が最後まで並び、空の行で高さがそろう。切り替えても見た印が変わらない |
+| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリと、信頼したリポジトリへのフォークの PR・依存の定義を変える PR(push で変えたときも)で、`bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
+| 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
+| 5 | コメント:Textarea(IME)、行の範囲を選んで下書きに置き、まとめて送る | 自分のリポジトリの PR に、日本語のコメントが付く |
+
+段 0 のいまの進み(lievre の正式化の段 ① crate と flake、② tokens から Rust、③ Linux の CI、④ 配置の検査、⑤ 字間と `chws`、⑥ hunk-review の段 0 の部品 との対応):
+
+- 0a:おおむね ①②(lievre#77・#78)と試作(#75)で済んだ。残りの Checkbox・溝の GutterCheckbox・Kbd などは ⑥ で作る。
+- 0b(CodeView・tree-sitter の色分け・T4、9000 行と、L4・L5・L1 の最初の形):④ のあと ⑥ で作る。
+- ③④⑤ は進行中。段 1 は ⑥ のマージのあとに始める。
+
+最初の PR(段 1)の範囲の案:
+
+- 入れる:`flake.nix`・`flake.lock`・`Cargo.toml`・`Cargo.lock`、`core`(pr・repo・hunk の切り出しとファイル全体の行の並び)と `app`(一覧・タブ・全文の表示。段 0 の lievre の部品を使う)、設定の読み込みと gh の包み、`core` の試験(差分と hunk の切り出し、全文の行の並びに hunk の外の行が全部入ること)、README の使い方、CI での `nix build`(darwin と linux)。
+- 入れない:見た印、LSP、コメント、hunk の溝、左右の見せ方(段 2 以降)。段 1 の見せ方は1列だけ。
+- 段 0 が lievre の側で済んでいることが前提になる。lievre-gpui がまだ出ていなければ、段 1 は lievre-gpui の git の commit を指して進める。
