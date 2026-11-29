@@ -345,15 +345,17 @@ lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の 
 - PR ごとに worktree を切る:`$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/pr-<番号>`。head の commit を detached で取り出す。
 - 取り方:`git fetch origin +refs/heads/<base の名前>:refs/hunk-review/base/<base の名前> +refs/pull/<番号>/head:refs/hunk-review/pr/<番号>`。行き先のある refspec で取り、head の commit を ref で残す(gc で消えない)。フォークからの PR でも `refs/pull/<番号>/head` で取れる。
 - merge-base と worktree には、gh から取った `baseRefOid`・`headRefOid` を使う(取った ref がその commit を含むことを確かめる)。
-- push があったら:読み込み直すで fetch し、worktree を新しい head に `git checkout --detach` する。言語サーバーには、変わったファイルを `didChangeWatchedFiles` で知らせる(足りなければ起こし直す)。
+- push があったら:読み込み直すで fetch し、checkout の前に、新しい head で信頼を決め直す(「8. LSP」の信頼の条件)。当たらなくなったら、Ruby の言語サーバーと worktree の tsserver を止め、信頼していないときの形で起こし直す。そのあと worktree を新しい head に `git checkout --detach` する。言語サーバーには、変わったファイルを `didChangeWatchedFiles` で知らせ、開いている文書のうち中身が変わったものは `didClose`・`didOpen` で送り直す(足りなければ起こし直す)。
 - ユーザーの手元の clone には触らない。手元の clone を使いたいとき(大きいリポジトリで取り直しを省きたいとき)は、設定でその clone を指し、そこから worktree を切る(後の段)。
 - 古い worktree は、PR が閉じたら(または 30 日使わなければ)消す。`git worktree prune` も流す。
 
 ### 差分の取り方
 
 - 差分の元は GitHub の画面と同じく、base と head の分かれ目(`git merge-base <base> <head>`)から head まで。
-- git の設定に左右されないよう、手元だけで済む `diff`・`cat-file`・`worktree` は、利用者の設定を切って起こす(`GIT_CONFIG_GLOBAL=/dev/null`・`GIT_CONFIG_NOSYSTEM=1`)。`diff.interHunkContext`・`diff.noprefix` なども効かない。そのうえで `-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv -M` を付ける。fetch は proxy や CA の設定を使うので、利用者の設定を切らない(credential は `-c credential.helper=` で切る。「7. gh の呼び出し」)。
+- git の設定に左右されないよう、fetch のほかの git(`diff`・`cat-file`・`merge-base`・`worktree`・`checkout` など)は、すべて利用者の設定を切って起こす(`GIT_CONFIG_GLOBAL=/dev/null`・`GIT_CONFIG_NOSYSTEM=1`)。`diff.interHunkContext`・`diff.noprefix` なども効かない。そのうえで `-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv -M` を付ける。fetch だけは proxy や CA の設定を使うので、利用者の設定を切らない(credential は `-c credential.helper=` で切る。「7. gh の呼び出し」)。
+- attributes を PR の head から読ませない(`GIT_ATTR_SOURCE` を空の tree にする)。PR の `.gitattributes` の `-diff`・`binary` で、テキストのファイルの変更を `2 進` にして隠せないようにする。2 進かどうかは、blob の中身(NUL の有無)でアプリが決める。
 - ファイルの一覧:`git diff --name-status -z -M <merge-base> <head>`。
+- patch の見出し(`diff --git`)の path は `-z` が効かず C の形で引用される(日本語は 8 進になる)。引用を戻してから一覧の path と突き合わせる。
 - hunk の切り出し:範囲全体に `git diff -M -U3 <merge-base> <head>` を1回流し、ファイルごとに分ける(pathspec で新しい path だけにしぼると、名前を変えたファイルが全行を足した1つの hunk になるため)。これが「見た」の印の単位になる(決めたこと #4)。
 - 表示:hunk の範囲と、両方の版のファイルの全文(`git cat-file blob`)から、ファイル全体の行の並び(文脈・消した・足した)を組む。hunk の外の行も、全部この並びに入れる(「全文を出す」)。全文の patch(`-U<行数>`)を git に作らせてもよい(試しはこちら)。
 - 行の並びは、1列と左右の両方の元になる1つの形で持つ:塊の列。塊は「文脈」((base の行, head の行) の組の列)か「変更」(消した行の列と足した行の列)。`-U3` の1つの hunk の中にも、変更の間に文脈の塊が入りうる(6 行以内の2つの変更は1つの hunk にまとまる)。hunk は、この塊の列の中の範囲として持つ。1列は塊を順に縦に流し、変更の塊では消した行が先、足した行が後。左右は変更の塊ごとに2つの列を上から組にして、短い側を空の行で埋める。どちらの見せ方でも、hunk の識別子と行番号は同じものを指す。
@@ -422,7 +424,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 
 ### クライアント
 
-- gpui には LSP のクライアントが無いので、自前で作る(hunk-review の core)。`lsp-types` と、標準入出力の `Content-Length` の枠を読み書きする小さな層で足りる。要る要求は `initialize`・`initialized`・`textDocument/didOpen`・`textDocument/definition`・`textDocument/hover`・`shutdown`・`exit` から始める。
+- gpui には LSP のクライアントが無いので、自前で作る(hunk-review の core)。`lsp-types` と、標準入出力の `Content-Length` の枠を読み書きする小さな層で足りる。要る要求は `initialize`・`initialized`・`textDocument/didOpen`・`textDocument/didClose`・`textDocument/definition`・`textDocument/hover`・`shutdown`・`exit` から始める。
 - 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。`rootUri` は worktree。
 - lievre の CodeView は、押した位置(行と字の位置)のイベントを出すだけにし、LSP を知らない。hunk-review が位置を UTF-16 の桁に直して `textDocument/definition` を投げ、行き先のタブを開く。hover も同じく、CodeView の「位置の上に止まった」イベントから hunk-review が投げ、結果を lievre の浮き出し(後の段で足す)に渡す。
 - 差分の表示では、head の側の行(1列では文脈の行と足した行、左右では右の欄)だけをジャンプの元にする(消した行と左の欄は base の版なので、ジャンプしない)。
@@ -441,7 +443,8 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 決めたこと #6。
 
 - 探す順:設定の `[lsp.<言語>] command` → `PATH` → パッケージが後ろに足した nix のもの。
-- PATH は絶対の項目だけを見て、見つけたものを絶対の path にしてから起こす(言語サーバーの cwd は worktree なので、`./bin` などの相対の項目を引くと PR の実行ファイルが起きる)。その path が worktree かキャッシュの置き場の中なら断る。設定の `command` も同じに解決する。
+- 子プロセス(言語サーバー・`npm`・`git`・`gh`)に渡す `PATH` からは、相対の項目・空の項目・worktree とキャッシュの置き場の中の項目を除く(`#!/usr/bin/env node` が worktree の `bin/node` を引かないように)。コマンドを探すのも、この `PATH` から。
+- 見つけたものは絶対の path にしてから起こす(言語サーバーの cwd は worktree なので、`./bin` などの相対の項目を引くと PR の実行ファイルが起きる)。その path が worktree かキャッシュの置き場の中なら断る。設定の `command` も同じに解決する。
 - nix のパッケージは `wrapProgram --suffix PATH` で、`ruby-lsp`・`typescript-language-server`・`typescript_5`(予備)を足す。`--suffix` なので、プロジェクトに合わせた版(rbenv・asdf・プロジェクトの devShell など)が PATH にあれば、そちらが先に当たる。`git`・`gh` は要るものなので `--prefix` で足す。
 - Ruby の言語サーバーは、プロジェクトの Ruby の版と合わないと gem を読めない。nix の ruby-lsp は予備として、PATH の ruby-lsp を先にする。
 
@@ -562,7 +565,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 | 1(hunk-review の最初の PR) | flake・Cargo の骨組み、`hunk-review <PR>` で PR を開き、キャッシュの clone と worktree を作り、PR のファイルを一覧とタブで開き、ファイルの全文を CodeView で出す。足した行・消した行の地の色までは付ける(DiffLine の最初の形)。gh の包みの設定。linux の `nix build` を CI で確かめる | 公開のリポジトリの PR を開いて、全ファイルを省略なしで見られる。`nix flake check`・`nix build` が通る |
 | 2 | lievre の L1(語の単位の強調まで)・L2・L10 とトークン T1・T3 で画面を組む。hunk の溝(sticky のチェックボックスと `+`)と、見た印。印の保存と、push のあとの引き継ぎ | 印を付けて閉じ、開き直しても残る。push のあとに読み込み直すと、中身が変わっていない hunk の印だけが残る |
 | 2b | 左右の見せ方:lievre の L8・L9 とトークン T2、1列との切り替えと、その覚え方 | 左右でも全文が最後まで並び、空の行で高さがそろう。切り替えても見た印が変わらない |
-| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリと、信頼したリポジトリへのフォークの PR・依存の定義を変える PR で、`bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
+| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリと、信頼したリポジトリへのフォークの PR・依存の定義を変える PR(push で変えたときも)で、`bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
 | 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
 | 5 | コメント:Textarea(IME)、行の範囲を選んで下書きに置き、まとめて送る | 自分のリポジトリの PR に、日本語のコメントが付く |
 
