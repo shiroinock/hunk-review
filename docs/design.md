@@ -31,7 +31,7 @@
 - PR のファイルも、PR の外のファイルも、どの場合もファイルの全文を出す。差分の見せ方が1列でも左右でも同じ。hunk の前後だけに切らない、文脈の行をたたまない、大きいファイルでも途中で打ち切らない。
 - hunk の単位(`-U3`)は「見た」の印を付ける単位で、表示を切る単位ではない。hunk の外の行も、すべて同じ画面に並べる。
 - 中身は手元の git から読む。GitHub の API の差分(大きいと切られる)は使わない。
-- 例外として本文を出せないのは、2 進のファイルだけ(`2 進` とだけ出す)。1 行がとても長いファイル(minify したものなど)も全文を出し、色分けだけを止める。
+- 例外として本文を出せないのは、2 進のファイルだけ(`2 進` とだけ出す)。1 行がとても長いファイル(minify したものなど)も全文を出し、色分けを止める。横も見えている桁だけを組む(CodeView の仕事)。
 - 大きいファイルでも軽く動くように、描くのは見えている行だけにする(仮想化)。データは全文を持つ。
 
 ## 1. GPUI で作れるか
@@ -359,7 +359,7 @@ lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の 
 - hunk の切り出し:範囲全体に `git diff -M -U3 <merge-base> <head>` を1回流し、ファイルごとに分ける(pathspec で新しい path だけにしぼると、名前を変えたファイルが全行を足した1つの hunk になるため)。これが「見た」の印の単位になる(決めたこと #4)。
 - 表示:hunk の範囲と、両方の版のファイルの全文(`git cat-file blob`)から、ファイル全体の行の並び(文脈・消した・足した)を組む。hunk の外の行も、全部この並びに入れる(「全文を出す」)。全文の patch(`-U<行数>`)を git に作らせてもよい(試しはこちら)。
 - 行の並びは、1列と左右の両方の元になる1つの形で持つ:塊の列。塊は「文脈」((base の行, head の行) の組の列)か「変更」(消した行の列と足した行の列)。`-U3` の1つの hunk の中にも、変更の間に文脈の塊が入りうる(6 行以内の2つの変更は1つの hunk にまとまる)。hunk は、この塊の列の中の範囲として持つ。1列は塊を順に縦に流し、変更の塊では消した行が先、足した行が後。左右は変更の塊ごとに2つの列を上から組にして、短い側を空の行で埋める。どちらの見せ方でも、hunk の識別子と行番号は同じものを指す。
-- 中身はすべて手元の git から読み、GitHub の API の差分(大きいと切られる)は使わない。2 進のファイルは `2 進` とだけ出す。1 行がとても長いファイル(minify したものなど)も全文を出し、色分けだけを止める。
+- 中身はすべて手元の git から読み、GitHub の API の差分(大きいと切られる)は使わない。2 進のファイルは `2 進` とだけ出す。1 行がとても長いファイル(minify したものなど)も全文を出し、色分けを止め、横も見えている桁だけを組む。
 
 ### hunk の識別と、印の引き継ぎ
 
@@ -369,7 +369,7 @@ hunk の識別子は、行番号を入れず、中身だけから作る。
 key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行を並べたもの )
 ```
 
-- path は新しい path(消したファイルは古い path)。行は、各行の後ろに `\n` を付けて並べる(空の行を1つ消した hunk と、何も消していない hunk が同じ key にならない)。
+- path は新しい path(消したファイルは古い path)。行は、元のバイト列のまま(行の終わりの改行も含めて)並べる。空の行を1つ消した hunk と何も消していない hunk が同じ key にならず、終わりの改行の有無の変更も key に出る。
 
 - 文脈の行(前後 3 行)は入れない。近くの行が変わっても、その hunk の印は消えない。
 - 同じファイルに中身が同じ hunk が2つ以上あるときは、上から何番目か(`occurrence`)で分ける。
@@ -424,8 +424,8 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 
 ### クライアント
 
-- gpui には LSP のクライアントが無いので、自前で作る(hunk-review の core)。`lsp-types` と、標準入出力の `Content-Length` の枠を読み書きする小さな層で足りる。要る要求は `initialize`・`initialized`・`textDocument/didOpen`・`textDocument/didClose`・`textDocument/definition`・`textDocument/hover`・`shutdown`・`exit` から始める。
-- 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。`rootUri` は worktree。
+- gpui には LSP のクライアントが無いので、自前で作る(hunk-review の core)。`lsp-types` と、標準入出力の `Content-Length` の枠を読み書きする小さな層で足りる。要る要求は `initialize`・`initialized`・`textDocument/didOpen`・`textDocument/didClose`・`workspace/didChangeWatchedFiles`・`textDocument/definition`・`textDocument/hover`・`shutdown`・`exit` から始める。
+- 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。`rootUri` は worktree。プロセスの cwd は worktree の外(空のディレクトリ)にする。asdf・mise などの shim が、PR の `.tool-versions` を読んで PR の `node` を起こさないように。
 - lievre の CodeView は、押した位置(行と字の位置)のイベントを出すだけにし、LSP を知らない。hunk-review が位置を UTF-16 の桁に直して `textDocument/definition` を投げ、行き先のタブを開く。hover も同じく、CodeView の「位置の上に止まった」イベントから hunk-review が投げ、結果を lievre の浮き出し(後の段で足す)に渡す。
 - 差分の表示では、head の側の行(1列では文脈の行と足した行、左右では右の欄)だけをジャンプの元にする(消した行と左の欄は base の版なので、ジャンプしない)。
 
@@ -444,7 +444,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 
 - 探す順:設定の `[lsp.<言語>] command` → `PATH` → パッケージが後ろに足した nix のもの。
 - 子プロセス(言語サーバー・`npm`・`git`・`gh`)に渡す `PATH` からは、相対の項目・空の項目・worktree とキャッシュの置き場の中の項目を除く(`#!/usr/bin/env node` が worktree の `bin/node` を引かないように)。コマンドを探すのも、この `PATH` から。
-- 見つけたものは絶対の path にしてから起こす(言語サーバーの cwd は worktree なので、`./bin` などの相対の項目を引くと PR の実行ファイルが起きる)。その path が worktree かキャッシュの置き場の中なら断る。設定の `command` も同じに解決する。
+- 見つけたものは絶対の path にしてから起こす。その path が worktree かキャッシュの置き場の中なら断る。設定の `command` も同じに解決する。
 - nix のパッケージは `wrapProgram --suffix PATH` で、`ruby-lsp`・`typescript-language-server`・`typescript_5`(予備)を足す。`--suffix` なので、プロジェクトに合わせた版(rbenv・asdf・プロジェクトの devShell など)が PATH にあれば、そちらが先に当たる。`git`・`gh` は要るものなので `--prefix` で足す。
 - Ruby の言語サーバーは、プロジェクトの Ruby の版と合わないと gem を読めない。nix の ruby-lsp は予備として、PATH の ruby-lsp を先にする。
 
