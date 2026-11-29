@@ -1,0 +1,15 @@
+//! hunk-review's layer that does not touch gpui (docs/design.md「3. 全体の形」).
+//!
+//! - [`config`]: `$XDG_CONFIG_HOME/hunk-review/config.toml` and the XDG places.
+//! - [`proc`]: how every child process (git, gh) is started: an argument array, a cleaned `PATH`,
+//!   an absolute program, a fixed working directory, and nothing secret in the log.
+//! - [`pr`]: which PR to open, and its facts from `gh pr view`.
+//! - [`repo`]: the cache clone, the fetch, the worktree and the diff, all from local git.
+//! - [`hunk`]: the `-U3` hunks, their keys, and the rows of the whole file around them.
+//! - [`session`]: opening a PR from end to end, and loading one file.
+pub mod config;
+pub mod hunk;
+pub mod pr;
+pub mod proc;
+pub mod repo;
+pub mod session;

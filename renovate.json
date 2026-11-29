@@ -1,4 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["github>shiroinock/workflows//renovate/default"]
+  "extends": ["github>shiroinock/workflows//renovate/default"],
+  "packageRules": [
+    {
+      "description": "gpui-pre は月に1度ほど手で上げる。lievre-gpui と同じ版にそろえる(docs/design.md「API の安定性」)",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["gpui-pre", "gpui-pre-platform", "lievre-gpui"],
+      "enabled": false
+    }
+  ]
 }

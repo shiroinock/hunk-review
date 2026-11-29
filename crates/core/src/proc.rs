@@ -1,0 +1,472 @@
+//! How every child process is started (docs/design.md「3. 全体の形」「7. gh の呼び出し」「8. LSP」の
+//! PATH の決まり).
+//!
+//! - Never through a shell: the program and an array of arguments.
+//! - The `PATH` the children get (and the one programs are looked up in) has no empty or
+//!   relative entries and nothing inside the cache, where the PR's code is checked out, so a
+//!   `#!/usr/bin/env node` cannot pick a `bin/node` from the PR.
+//! - A program is found once and started by its absolute path; one that resolves into the
+//!   cache is refused.
+//! - The working directory is fixed (an empty directory unless the caller names one).
+//! - The log keeps only the command's name and its exit code; error text shown to the user has
+//!   anything shaped like a GitHub token masked.
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::Dirs;
+
+/// What a child's environment starts from, and what is taken out or put in.
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    /// Names taken out of the inherited environment.
+    pub remove: Vec<String>,
+    /// Name prefixes taken out, except names starting with one of `keep_prefixes`.
+    pub remove_prefixes: Vec<String>,
+    pub keep_prefixes: Vec<String>,
+    /// Put in last (wins over the inherited value).
+    pub set: Vec<(String, OsString)>,
+}
+
+/// One command to run.
+#[derive(Clone, Debug)]
+pub struct Command {
+    /// What the log calls it (`git fetch`, `gh pr view`): never an argument that could hold a
+    /// secret.
+    pub label: String,
+    /// `argv[0]` is an absolute path (from [`Runner::resolve`]).
+    pub argv: Vec<OsString>,
+    /// Where it runs. `None`: the runner's empty directory.
+    pub cwd: Option<PathBuf>,
+    pub env: Env,
+    pub stdin: Option<Vec<u8>>,
+}
+
+impl Command {
+    pub fn new(label: impl Into<String>, program: PathBuf) -> Self {
+        Self {
+            label: label.into(),
+            argv: vec![program.into_os_string()],
+            cwd: None,
+            env: Env::default(),
+            stdin: None,
+        }
+    }
+
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.argv.push(arg.as_ref().to_os_string());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.argv
+            .extend(args.into_iter().map(|a| a.as_ref().to_os_string()));
+        self
+    }
+
+    pub fn cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
+        self.cwd = Some(cwd.into());
+        self
+    }
+
+    pub fn env(mut self, env: Env) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Puts `prefix` (a wrapper such as `ghtkn exec … --`, already resolved) in front.
+    pub fn wrapped(mut self, prefix: &[OsString]) -> Self {
+        if !prefix.is_empty() {
+            let mut argv = prefix.to_vec();
+            argv.append(&mut self.argv);
+            self.argv = argv;
+        }
+        self
+    }
+}
+
+/// Starts the child processes. Built once at startup from the user's `PATH`.
+#[derive(Clone, Debug)]
+pub struct Runner {
+    path: Vec<PathBuf>,
+    /// Canonical directories nothing may be started from (the cache).
+    forbidden: Vec<PathBuf>,
+    empty: PathBuf,
+    log: Option<PathBuf>,
+}
+
+impl Runner {
+    /// For the app: `PATH` from the environment, the cache forbidden, the log in the state
+    /// directory. Makes the cache's empty directory.
+    pub fn new(dirs: &Dirs) -> Result<Self> {
+        std::fs::create_dir_all(dirs.empty())
+            .with_context(|| format!("{} を作れない", dirs.empty().display()))?;
+        let _ = std::fs::create_dir_all(dirs.log());
+        Ok(Self::with(
+            std::env::var_os("PATH").as_deref(),
+            std::slice::from_ref(&dirs.cache),
+            dirs.empty(),
+            Some(dirs.log().join("hunk-review.log")),
+        ))
+    }
+
+    pub fn with(
+        path: Option<&OsStr>,
+        forbidden: &[PathBuf],
+        empty: PathBuf,
+        log: Option<PathBuf>,
+    ) -> Self {
+        let forbidden: Vec<PathBuf> = forbidden.iter().map(|p| canonical(p)).collect();
+        let path = clean_path(path, &forbidden);
+        Self {
+            path,
+            forbidden,
+            empty,
+            log,
+        }
+    }
+
+    /// The cleaned `PATH` the children get.
+    pub fn path_var(&self) -> OsString {
+        std::env::join_paths(&self.path).unwrap_or_default()
+    }
+
+    pub fn empty_dir(&self) -> &Path {
+        &self.empty
+    }
+
+    /// `program` as an absolute path: a name is looked up in the cleaned `PATH`, a path must
+    /// already be absolute. Refused when it is (or links to) something inside the cache.
+    pub fn resolve(&self, program: &str) -> Result<PathBuf> {
+        let found = if program.contains('/') {
+            let path = PathBuf::from(program);
+            if !path.is_absolute() {
+                bail!("{program}: 相対の path は使えない");
+            }
+            is_executable(&path).then_some(path)
+        } else {
+            self.path
+                .iter()
+                .map(|dir| dir.join(program))
+                .find(|p| is_executable(p))
+        };
+        let Some(found) = found else {
+            bail!("{program} が見つからない");
+        };
+        let real = canonical(&found);
+        if self.forbidden.iter().any(|f| real.starts_with(f)) {
+            bail!("{program}: キャッシュの中のものは起こさない");
+        }
+        Ok(found)
+    }
+
+    /// Resolves a wrapper (`["ghtkn", "exec", …]`): its program like [`Self::resolve`], the rest
+    /// as given.
+    pub fn resolve_wrapper(&self, wrapper: &[String]) -> Result<Vec<OsString>> {
+        let Some((program, rest)) = wrapper.split_first() else {
+            return Ok(Vec::new());
+        };
+        let mut out = vec![self.resolve(program)?.into_os_string()];
+        out.extend(rest.iter().map(OsString::from));
+        Ok(out)
+    }
+
+    /// Runs `command` and returns its standard output. A failure carries the label, the exit
+    /// code and the end of standard error, with tokens masked.
+    pub fn run(&self, command: &Command) -> Result<Vec<u8>> {
+        let (program, args) = command.argv.split_first().context("空のコマンド")?;
+        let mut child = std::process::Command::new(program);
+        child
+            .args(args)
+            .current_dir(command.cwd.as_deref().unwrap_or(&self.empty))
+            .env_clear()
+            .envs(self.environment(&command.env))
+            .stdin(if command.stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = child
+            .spawn()
+            .with_context(|| format!("{} を起こせない", command.label))?;
+        let writer = command.stdin.clone().and_then(|input| {
+            child.stdin.take().map(|mut stdin| {
+                std::thread::spawn(move || {
+                    let _ = stdin.write_all(&input);
+                })
+            })
+        });
+        let output = child
+            .wait_with_output()
+            .with_context(|| format!("{} が終わらない", command.label))?;
+        if let Some(writer) = writer {
+            let _ = writer.join();
+        }
+        self.log(&command.label, output.status.code());
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: Vec<&str> = stderr.trim_end().lines().rev().take(6).collect();
+            let tail: Vec<&str> = tail.into_iter().rev().collect();
+            bail!(
+                "{} が失敗した(終わりのコード {}){}{}",
+                command.label,
+                output
+                    .status
+                    .code()
+                    .map_or_else(|| "なし".to_string(), |c| c.to_string()),
+                if tail.is_empty() { "" } else { ": " },
+                redact(&tail.join("\n"))
+            );
+        }
+        Ok(output.stdout)
+    }
+
+    /// The child's environment: the inherited one with `PATH` replaced and `env` applied.
+    pub fn environment(&self, env: &Env) -> BTreeMap<OsString, OsString> {
+        self.environment_from(std::env::vars_os(), env)
+    }
+
+    /// [`Self::environment`] from the variables `vars` instead of this process's.
+    pub fn environment_from(
+        &self,
+        vars: impl Iterator<Item = (OsString, OsString)>,
+        env: &Env,
+    ) -> BTreeMap<OsString, OsString> {
+        let mut out: BTreeMap<OsString, OsString> = vars
+            .filter(|(name, _)| {
+                let name = name.to_string_lossy();
+                if env.remove.iter().any(|r| *r == name) {
+                    return false;
+                }
+                let removed = env
+                    .remove_prefixes
+                    .iter()
+                    .any(|p| name.starts_with(p.as_str()));
+                let kept = env
+                    .keep_prefixes
+                    .iter()
+                    .any(|p| name.starts_with(p.as_str()));
+                !removed || kept
+            })
+            .collect();
+        out.insert("PATH".into(), self.path_var());
+        for (name, value) in &env.set {
+            out.insert(name.into(), value.clone());
+        }
+        out
+    }
+
+    fn log(&self, label: &str, code: Option<i32>) {
+        let Some(path) = &self.log else { return };
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        else {
+            return;
+        };
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let code = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+        let _ = writeln!(file, "{time} {label} {code}");
+    }
+}
+
+/// The entries of `path` that are absolute and not inside `forbidden` (canonical paths).
+pub fn clean_path(path: Option<&OsStr>, forbidden: &[PathBuf]) -> Vec<PathBuf> {
+    let Some(path) = path else { return Vec::new() };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for entry in std::env::split_paths(path) {
+        if entry.as_os_str().is_empty() || !entry.is_absolute() {
+            continue;
+        }
+        let real = canonical(&entry);
+        if forbidden
+            .iter()
+            .any(|f| real.starts_with(f) || entry.starts_with(f))
+        {
+            continue;
+        }
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+/// The canonical form of `path`, or of its nearest existing parent with the rest joined back
+/// (a directory that is not made yet still compares with `starts_with`).
+pub fn canonical(path: &Path) -> PathBuf {
+    if let Ok(real) = path.canonicalize() {
+        return real;
+    }
+    let mut rest = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            rest.push(name.to_os_string());
+        }
+        if let Ok(real) = parent.canonicalize() {
+            let mut out = real;
+            for name in rest.iter().rev() {
+                out.push(name);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+/// Masks anything shaped like a GitHub token (`ghp_…`, `gho_…`, `ghu_…`, `ghs_…`, `ghr_…`,
+/// `github_pat_…`) in text about to be shown.
+pub fn redact(text: &str) -> String {
+    const PREFIXES: [&str; 6] = ["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    while i < bytes.len() {
+        let at_start = i == 0 || !word(bytes[i - 1]);
+        let prefix = at_start
+            .then(|| PREFIXES.iter().find(|p| text[i..].starts_with(**p)))
+            .flatten();
+        if let Some(prefix) = prefix {
+            let mut end = i + prefix.len();
+            while end < bytes.len() && word(bytes[end]) {
+                end += 1;
+            }
+            if end > i + prefix.len() {
+                out.push_str(prefix);
+                out.push('…');
+                i = end;
+                continue;
+            }
+        }
+        let c = text[i..].chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_are_masked() {
+        assert_eq!(
+            redact("bad credentials ghp_abcDEF123 for github_pat_11AA_x"),
+            "bad credentials ghp_… for github_pat_…"
+        );
+        assert_eq!(redact("ghs_"), "ghs_");
+        assert_eq!(redact("xghp_abc 日本 gho_Z9"), "xghp_abc 日本 gho_…");
+    }
+
+    #[test]
+    fn the_path_keeps_only_absolute_entries_outside_the_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let inside = cache.join("worktrees/pr-1/bin");
+        std::fs::create_dir_all(&inside).unwrap();
+        let path = std::env::join_paths([
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("relative/bin"),
+            PathBuf::from(""),
+            inside.clone(),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ])
+        .unwrap();
+        let cleaned = clean_path(Some(&path), &[canonical(&cache)]);
+        assert_eq!(cleaned, [PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+    }
+
+    #[test]
+    fn programs_are_absolute_and_never_from_the_cache() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache");
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        // A program in the cache, and a link to it from a directory on PATH.
+        let evil = cache.join("node");
+        std::fs::write(&evil, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&evil, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink(&evil, bin.join("node")).unwrap();
+        let good = bin.join("tool");
+        std::fs::write(&good, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::join_paths([&bin]).unwrap();
+        let runner = Runner::with(
+            Some(&path),
+            std::slice::from_ref(&cache),
+            tmp.path().into(),
+            None,
+        );
+        assert_eq!(runner.resolve("tool").unwrap(), good);
+        assert!(runner.resolve("node").is_err());
+        assert!(runner.resolve(evil.to_str().unwrap()).is_err());
+        assert!(runner.resolve("bin/tool").is_err());
+        assert!(runner.resolve("missing").is_err());
+    }
+
+    #[test]
+    fn the_environment_is_cleaned() {
+        let runner = Runner::with(Some(OsStr::new("/usr/bin")), &[], PathBuf::from("/"), None);
+        let vars = [
+            ("GIT_DIR", "/elsewhere"),
+            ("GIT_SSL_CAINFO", "/ca.pem"),
+            ("HOME", "/h"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let env = runner.environment_from(
+            vars,
+            &Env {
+                remove_prefixes: vec!["GIT_".into()],
+                keep_prefixes: vec!["GIT_SSL_".into()],
+                set: vec![("GIT_CONFIG_NOSYSTEM".into(), "1".into())],
+                ..Default::default()
+            },
+        );
+        assert!(!env.contains_key(OsStr::new("GIT_DIR")));
+        assert_eq!(env[OsStr::new("GIT_SSL_CAINFO")], "/ca.pem");
+        assert_eq!(env[OsStr::new("GIT_CONFIG_NOSYSTEM")], "1");
+        assert_eq!(env[OsStr::new("PATH")], "/usr/bin");
+    }
+
+    #[test]
+    fn a_failure_names_the_command_and_masks_tokens() {
+        let path = std::env::var_os("PATH");
+        let runner = Runner::with(path.as_deref(), &[], std::env::temp_dir(), None);
+        let sh = runner.resolve("sh").unwrap();
+        let out = runner
+            .run(&Command::new("sh", sh.clone()).args(["-c", "printf hi"]))
+            .unwrap();
+        assert_eq!(out, b"hi");
+        let err = runner
+            .run(&Command::new("sh", sh).args(["-c", "echo token ghp_secret1 >&2; exit 3"]))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "sh が失敗した(終わりのコード 3): token ghp_…");
+    }
+}

@@ -1,8 +1,54 @@
-# PR を自分でレビューするための軽量な GUI（要件）
+# hunk-review
 
-GitHub の Pull Request を、手元で自分がレビューするための軽量なデスクトップアプリの要件。まだ実装はなく、要件だけを置いている。
+GitHub の Pull Request を、手元で自分がレビューするための軽量なデスクトップアプリ。GPUI と [lievre](https://github.com/shiroinock/lievre) の部品で作る。設計は [docs/design.md](docs/design.md)。
 
-## 背景
+いまは段 1(PR を開いて、全ファイルを省略せずに1列の差分で読む)まで。見た印・定義へのジャンプ・コメント・左右の見せ方は、これからの段で足す。
+
+## 使い方
+
+```sh
+nix run github:shiroinock/hunk-review -- owner/repo#123
+nix run github:shiroinock/hunk-review -- https://github.com/owner/repo/pull/123
+nix run github:shiroinock/hunk-review -- 123            # 手元の clone の中で(origin の PR)
+```
+
+- `--theme system|paper|ink`:外観。既定は OS に従う(開いたまま切り替わる)。
+- PR の情報は `gh pr view` で取る。gh にログインしておく(`gh auth login`)。
+- 中身は手元の git で読む。キャッシュの clone と PR ごとの worktree を `$XDG_CACHE_HOME/hunk-review/` に作る。手元の clone には触らない。
+
+## 設定
+
+`$XDG_CONFIG_HOME/hunk-review/config.toml`(無ければ既定)。
+
+```toml
+[ui]
+theme = "system"     # "system"・"paper"・"ink"
+
+[gh]
+# gh をこのコマンドで包む(wrapper + ["gh", 引数…])。省くと gh をそのまま起こす
+wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
+
+[git]
+# git fetch の認証。"auto"(非公開のリポジトリだけ gh の包みと credential を通す)・"gh"・"none"
+fetch_auth = "auto"
+```
+
+- アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、起こしたコマンドの名前と終わりのコードだけを残す。
+- git・gh は、シェルを通さず、掃除した `PATH`(相対・空の項目と、キャッシュの中を除く)から探した絶対の path で起こす。fetch のほかの git は利用者の設定を切り、PR の `.gitattributes` を読まない。
+
+## 作る
+
+```sh
+nix build                 # 中で cargo test --workspace も流れる
+nix develop -c cargo run -p hunk-review -- owner/repo#123
+nix develop -c cargo run -p hunk-review --features capture -- owner/repo#123 --capture out/   # 画面を PNG に(画面収録の権限は要らない)
+```
+
+## 要件
+
+GitHub の Pull Request を、手元で自分がレビューするための軽量なデスクトップアプリの要件。
+
+### 背景
 
 GitHub の Web 画面や既存のエディタの PR レビュー機能では、次の要件を同時に満たせなかった。
 
@@ -11,27 +57,27 @@ GitHub の Web 画面や既存のエディタの PR レビュー機能では、�
 - ファイル全体を出す画面と、hunk ごとに印を付けられる画面が別になっている
 - Web 画面では、定義へのジャンプが手元でチェックアウトしたコードほど正確に効かない
 
-## 要件
+### 求めること
 
-### 表示
+#### 表示
 
 - ファイルを省略（truncate）せず、全体で描画する
 - 差分は、ファイルごとにタブで開く
 - タブの中で、ファイル全体を出しつつ、変わった箇所を差分として見せる
 
-### 見た印
+#### 見た印
 
 - hunk 単位で「見た（viewed）」の印を付けられる
 - 印はファイル全体を出しているタブの中で付けられる
 
-### コードの読み方
+#### コードの読み方
 
 - 定義へのジャンプが、アプリの中で効く
   - PR の head を手元にチェックアウトし、言語サーバー（LSP）につなぐ
 - 開いているタブを一覧できる
   - PR に含まれるファイルのタブと、定義へのジャンプで開いた PR に含まれないファイルのタブを、グループに分けて区別して見られる
 
-### コメント
+#### コメント
 
 - レビューしながら、PR の行にコメントを付けられる（GitHub に書き込む）
 - GitHub への読み書きは `gh` コマンドに任せる
@@ -39,6 +85,6 @@ GitHub の Web 画面や既存のエディタの PR レビュー機能では、�
   - アプリは GitHub のトークンを持たず、画面にもログにも出さない
   - 包み方は設定で変えられる
 
-### その他
+#### その他
 
 - 軽量であること

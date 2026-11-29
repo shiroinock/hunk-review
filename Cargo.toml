@@ -1,0 +1,19 @@
+[workspace]
+members = ["crates/core", "crates/app"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# gpui-pre is pinned with `=` and raised by hand (docs/design.md「API の安定性」), at the same
+# version as lievre-gpui. lievre-gpui is not on crates.io: it is a git dependency on a commit.
+[workspace.dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.14" }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+lievre-gpui = { git = "https://github.com/shiroinock/lievre", rev = "d5f2369614bbcababe2cd65ccc8c2f9956e144a0", features = ["lang-typescript", "lang-ruby"] }
+hunk-review-core = { path = "crates/core" }
+
+[profile.release]
+debug = false
