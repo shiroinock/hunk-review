@@ -80,11 +80,29 @@ pub fn run(dir: PathBuf, session: Arc<Context>, pr: PrRef, cx: &mut App) {
                     shot(format!("{i:02}-{}.png", mode.name()), cx);
                 });
             }
+            // The end of a long file too: nothing is cut after the last hunk.
+            let long = cx.update(|cx| {
+                let view = handle.entity(cx).ok()?.read(cx).shown()?;
+                (view.read(cx).row_count() > 40).then_some(view)
+            });
+            if let Some(view) = long {
+                cx.update(|cx| {
+                    view.update(cx, |v, cx| v.scroll_to_line(usize::MAX, cx));
+                    shot(format!("{i:02}-end-{}.png", Mode::Ink.name()), cx);
+                });
+            }
         }
         if count == 0 {
             cx.update(|cx| shot("empty.png".into(), cx));
         }
-        cx.update(|cx| cx.quit());
+        cx.update(|cx| {
+            if let Ok(review) = handle.entity(cx) {
+                for (what, time) in &review.read(cx).timings {
+                    println!("{:>7.0} ms  {what}", time.as_secs_f64() * 1000.0);
+                }
+            }
+            cx.quit()
+        });
     })
     .detach();
 }

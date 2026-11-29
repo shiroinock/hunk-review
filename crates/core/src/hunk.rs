@@ -471,6 +471,11 @@ pub enum Block {
 pub struct HunkSpan {
     /// The blocks of the hunk, its `-U3` context included.
     pub blocks: Range<usize>,
+    /// The `@@ -a,b +c,d @@` numbers.
+    pub old_start: u32,
+    pub old_len: u32,
+    pub new_start: u32,
+    pub new_len: u32,
     pub header: String,
     /// `sha256:` of the path and the deleted and added lines (not their line numbers).
     pub key: String,
@@ -601,6 +606,10 @@ impl Layout {
             let occurrence = spans.iter().filter(|s| s.key == key).count() as u32;
             spans.push(HunkSpan {
                 blocks: first..blocks.len(),
+                old_start: hunk.old_start,
+                old_len: hunk.old_len,
+                new_start: hunk.new_start,
+                new_len: hunk.new_len,
                 header: hunk.header(),
                 key,
                 occurrence,
@@ -634,6 +643,10 @@ impl Layout {
             }],
             hunks: vec![HunkSpan {
                 blocks: 0..1,
+                old_start: o.min(1),
+                old_len: o,
+                new_start: n.min(1),
+                new_len: n,
                 header: format!("@@ -{},{o} +{},{n} @@", o.min(1), n.min(1)),
                 key: hunk_key(path, &dels, &adds),
                 occurrence: 0,

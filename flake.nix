@@ -5,9 +5,9 @@
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
     # Only for lievre's fonts (fetched by hash from lievre-fonts' release). The Rust crate
-    # lievre-gpui comes from Cargo.lock, at the commit Cargo.toml names.
+    # lievre-gpui comes from Cargo.lock; keep this at the same commit as Cargo.toml.
     lievre = {
-      url = "github:shiroinock/lievre";
+      url = "github:shiroinock/lievre/d5f2369614bbcababe2cd65ccc8c2f9956e144a0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
