@@ -187,7 +187,7 @@ hunk-review(バイナリ)
 - **左の帯**:開いているタブの一覧を、「PR」と「PR 外」(定義へのジャンプで開いたもの)の2つのグループに分けて出す。PR のファイルは、開いていなくても全部並べ、hunk の進み(`見た数/全体`、全部見たら「済」)を出す。一番下に、PR 全体の進み。
 - **タブ**:ファイルごとに1つ。PR のファイルのタブと PR の外のタブの間に区切りを置き、PR の外のタブには「PR 外」の印を付ける。
 - **PR のファイルのタブ**:ファイルの全文を出し、変わった所を差分で見せる(hunk の外の行もたたまない)。見せ方は1列と左右を切り替えられる(下の「差分の見せ方」)。見た印は、hunk の上に行を差し込まず、hunk の左の溝に出す(下の「hunk の溝」)。`@@` の範囲の行は出さない。lievre の CodeView の上に DiffLine・DiffHunk(左右なら DiffSplit)を載せる。
-- **PR の外のタブ**:head のチェックアウトからファイルの全文を読み、lievre の CodeView(読むだけ)で出す。上に短い帯(Banner)を置く:`PR 外 · verify! から [戻る]`。見た印は付けない。
+- **PR の外のタブ**:言語サーバーが返した path のファイルを、読むだけで開く(worktree の中なら head の版、外なら nix の `lib.es5.d.ts` や入れた gem など)。全文を lievre の CodeView(読むだけ)で出す。上に短い帯(Banner)を置く:`PR 外 · verify! から [戻る]`。見た印は付けない。
 - **定義へのジャンプ**:⌘(linux は Ctrl)を押しながらクリック、または F12。行き先が PR のファイルならそのタブを開いて行へ送り、PR の外なら PR の外のタブを開く。⌃- でジャンプ元へ戻る(戻る先は履歴で持つ)。
 - **下の帯**:言語サーバーの状態(`ruby-lsp ✓`・`ts-ls off`)、いま読んでいる head、キーの手引き。
 - **キー**:j/k で次・前の hunk、Space で見たの切り替え、1列と左右の切り替え(どれも案。lievre の約束に合わせる)。
@@ -225,7 +225,7 @@ PR のファイルのタブの上(タブの並びの右端)に、`1列|左右` �
 - **上端の操作**:帯の上端に、ラベルを見せない小さなチェックボックス(見た印)と、コメントの小さなボタン(`+`)を横に並べ、1行の高さに収める(図の `☑+`)。1行だけの hunk でも、操作が hunk の外にはみ出さない。
 - **sticky**:hunk を縦に流して上端が画面の外に出ても、チェックボックスと `+` は画面の上端に貼りつく。hunk の下端が来たら、hunk の中に収まるように一緒に押し上げる(次の hunk の操作と重ならない)。
 - **見た hunk**:チェックが入った hunk は、帯の地を選択の面(`selected`)にし、帯の左端に強調色(`accent`)の線を引く。見ていない hunk の帯は `surface-sunken` の地にする。チェックボックスの枠は、帯の地の上で 3:1(UI の部品の基準)を守る。色だけに頼らず、チェックの有無でも分かる。
-- **範囲**:`@@ -20,4 +20,6 @@` は画面に出さない。チェックボックスの読み上げの名前(例:`見た: 20〜21 行 → 20〜22 行`)と、帯に重ねたときのツールチップ(`@@ -20,4 +20,6 @@`)だけで出す。
+- **範囲**:`@@ -20,4 +20,6 @@` は画面に出さない。チェックボックスの読み上げの名前(例:`見た: 20〜23 行 → 20〜25 行`)と、帯に重ねたときのツールチップ(`@@ -20,4 +20,6 @@`)だけで出す。どちらも hunk の範囲(文脈の行を含む)から作る。
 - **キー**:Space(hunk の中にいるとき)でその hunk の見たを切り替える。Tab で溝のチェックボックスと `+` に移れる。
 
 GPUI での sticky の作り方:
@@ -352,7 +352,7 @@ lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の 
 ### 差分の取り方
 
 - 差分の元は GitHub の画面と同じく、base と head の分かれ目(`git merge-base <base> <head>`)から head まで。
-- git の設定に左右されないよう、利用者の設定を切って起こす(`GIT_CONFIG_GLOBAL=/dev/null`・`GIT_CONFIG_NOSYSTEM=1`)。`diff.interHunkContext`・`diff.noprefix` なども効かない。そのうえで `-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv -M` を付ける。fetch の credential は `-c` で渡す(「7. gh の呼び出し」)。
+- git の設定に左右されないよう、手元だけで済む `diff`・`cat-file`・`worktree` は、利用者の設定を切って起こす(`GIT_CONFIG_GLOBAL=/dev/null`・`GIT_CONFIG_NOSYSTEM=1`)。`diff.interHunkContext`・`diff.noprefix` なども効かない。そのうえで `-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv -M` を付ける。fetch は proxy や CA の設定を使うので、利用者の設定を切らない(credential は `-c credential.helper=` で切る。「7. gh の呼び出し」)。
 - ファイルの一覧:`git diff --name-status -z -M <merge-base> <head>`。
 - hunk の切り出し:範囲全体に `git diff -M -U3 <merge-base> <head>` を1回流し、ファイルごとに分ける(pathspec で新しい path だけにしぼると、名前を変えたファイルが全行を足した1つの hunk になるため)。これが「見た」の印の単位になる(決めたこと #4)。
 - 表示:hunk の範囲と、両方の版のファイルの全文(`git cat-file blob`)から、ファイル全体の行の並び(文脈・消した・足した)を組む。hunk の外の行も、全部この並びに入れる(「全文を出す」)。全文の patch(`-U<行数>`)を git に作らせてもよい(試しはこちら)。
@@ -364,8 +364,10 @@ lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の 
 hunk の識別子は、行番号を入れず、中身だけから作る。
 
 ```text
-key = sha256( 新しい path + "\0" + 消した行を並べたもの + "\0" + 足した行を並べたもの )
+key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行を並べたもの )
 ```
+
+- path は新しい path(消したファイルは古い path)。行は、各行の後ろに `\n` を付けて並べる(空の行を1つ消した hunk と、何も消していない hunk が同じ key にならない)。
 
 - 文脈の行(前後 3 行)は入れない。近くの行が変わっても、その hunk の印は消えない。
 - 同じファイルに中身が同じ hunk が2つ以上あるときは、上から何番目か(`occurrence`)で分ける。
@@ -439,6 +441,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 決めたこと #6。
 
 - 探す順:設定の `[lsp.<言語>] command` → `PATH` → パッケージが後ろに足した nix のもの。
+- PATH は絶対の項目だけを見て、見つけたものを絶対の path にしてから起こす(言語サーバーの cwd は worktree なので、`./bin` などの相対の項目を引くと PR の実行ファイルが起きる)。その path が worktree かキャッシュの置き場の中なら断る。設定の `command` も同じに解決する。
 - nix のパッケージは `wrapProgram --suffix PATH` で、`ruby-lsp`・`typescript-language-server`・`typescript_5`(予備)を足す。`--suffix` なので、プロジェクトに合わせた版(rbenv・asdf・プロジェクトの devShell など)が PATH にあれば、そちらが先に当たる。`git`・`gh` は要るものなので `--prefix` で足す。
 - Ruby の言語サーバーは、プロジェクトの Ruby の版と合わないと gem を読めない。nix の ruby-lsp は予備として、PATH の ruby-lsp を先にする。
 
@@ -464,20 +467,23 @@ repos = ["github.com/owner/repo"]
 ```
 
 - 信頼は base のリポジトリに付くが、読むのは head のコードなので、フォークからの PR(`isCrossRepository` が true)には信頼を当てない。信頼したリポジトリでも、フォークの PR は信頼していないときと同じに扱う。
-- 信頼したときは、言語サーバーを起こす前に依存を入れる(`npm ci`。Ruby は ruby-lsp が `bundle install` を流す)。
+- 依存の定義のファイル(`Gemfile`・`Gemfile.lock`・`*.gemspec`・`package.json`・`package-lock.json` など)を変える PR(renovate・dependabot など)にも、信頼を当てない。新しい版の第三者のコードが、レビューの前に動くため。
+- 信頼したときは、言語サーバーを起こす前に依存を入れる(`npm ci --ignore-scripts`。ジャンプに要るのは `node_modules` の中のファイルだけ。Ruby は ruby-lsp が `bundle install` を流す)。
 
 ## 9. コメント(後の段。つなぎ口だけ決める)
 
-- 付け先は、差分の部品の行の範囲(path、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。hunk の中の行に限る(GitHub は差分の外の行を受け付けず、レビューごと 422 で断るため。`+` も hunk の溝にだけある)。1列でも左右でも同じ形で、左右では左の欄が `LEFT`、右の欄が `RIGHT`。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` にそのまま写る。
-- 書いたコメントは、まず手元の下書きに置く(`$XDG_STATE_HOME/hunk-review/drafts/…`)。`送る` で、下書きを1つのレビューにして送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。host・owner・repo は開いた PR のものを埋め(「7. gh の呼び出し」)、本文は標準入力で渡して引数に載せない。
+- 付け先は、差分の部品の行の範囲(path、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。hunk の中の行に限る(GitHub は差分の外の行を受け付けず、レビューごと 422 で断るため。`+` も hunk の溝にだけある)。1列でも左右でも同じ形で、左右では左の欄が `LEFT`、右の欄が `RIGHT`。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写る(1行だけのときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる)。
+- 書いたコメントは、まず手元の下書きに置く(`$XDG_STATE_HOME/hunk-review/drafts/…`)。`送る` で、下書きを1つのレビューにして送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。host・owner・repo は開いた PR のものを埋め(「7. gh の呼び出し」)、本文は標準入力で渡して引数に載せない。`event`(既定は `COMMENT`)を必ず入れる(省くとレビューは `PENDING` のまま残り、届かない)。
 - 文を書く欄は lievre の Textarea(gpui の `EntityInputHandler` で IME を受ける)。
 - core に次の口だけ先に置く。中身は後の段で作る。
 
 ```rust
-pub struct CommentAnchor { pub path: String, pub start_side: Side, pub start: u32, pub side: Side, pub end: u32 }
+// start は1行だけのとき None
+pub struct CommentAnchor { pub path: String, pub start: Option<(Side, u32)>, pub side: Side, pub end: u32 }
 pub struct DraftComment { pub anchor: CommentAnchor, pub body: String }
 // commit はコメントごとでなく、レビュー(下書きの束)に1つ。API の commit_id に写る
-pub struct DraftReview { pub commit: String, pub comments: Vec<DraftComment>, pub body: String }
+pub struct DraftReview { pub commit: String, pub event: ReviewEvent, pub comments: Vec<DraftComment>, pub body: String }
+pub enum ReviewEvent { Comment, Approve, RequestChanges }
 
 pub trait ReviewSink {
     fn submit(&self, pr: &PrRef, review: &DraftReview) -> anyhow::Result<()>;
@@ -556,7 +562,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 | 1(hunk-review の最初の PR) | flake・Cargo の骨組み、`hunk-review <PR>` で PR を開き、キャッシュの clone と worktree を作り、PR のファイルを一覧とタブで開き、ファイルの全文を CodeView で出す。足した行・消した行の地の色までは付ける(DiffLine の最初の形)。gh の包みの設定。linux の `nix build` を CI で確かめる | 公開のリポジトリの PR を開いて、全ファイルを省略なしで見られる。`nix flake check`・`nix build` が通る |
 | 2 | lievre の L1(語の単位の強調まで)・L2・L10 とトークン T1・T3 で画面を組む。hunk の溝(sticky のチェックボックスと `+`)と、見た印。印の保存と、push のあとの引き継ぎ | 印を付けて閉じ、開き直しても残る。push のあとに読み込み直すと、中身が変わっていない hunk の印だけが残る |
 | 2b | 左右の見せ方:lievre の L8・L9 とトークン T2、1列との切り替えと、その覚え方 | 左右でも全文が最後まで並び、空の行で高さがそろう。切り替えても見た印が変わらない |
-| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリと、信頼したリポジトリへのフォークの PR で、`bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
+| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリと、信頼したリポジトリへのフォークの PR・依存の定義を変える PR で、`bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
 | 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
 | 5 | コメント:Textarea(IME)、行の範囲を選んで下書きに置き、まとめて送る | 自分のリポジトリの PR に、日本語のコメントが付く |
 
