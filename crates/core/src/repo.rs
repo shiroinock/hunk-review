@@ -123,8 +123,13 @@ pub struct Repo {
 
 /// Where the PR's base and head are kept, so gc never drops them.
 pub fn base_ref(branch: &str) -> String {
-    // In hex, so two branches never nest (`release` and `release/1.2` cannot both be refs).
-    let hex: String = branch.bytes().map(|b| format!("{b:02x}")).collect();
+    // A digest of the name: two branches never nest (`release` and `release/1.2` cannot both
+    // be refs), and the ref is 64 characters however long the name (a file name is 255 bytes).
+    use sha2::{Digest, Sha256};
+    let hex: String = Sha256::digest(branch.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
     format!("refs/hunk-review/base/{hex}")
 }
 
@@ -358,11 +363,13 @@ impl Repo {
         {
             return Ok(());
         }
-        runner.run(&self.git(git, "git worktree").args(["worktree", "prune"]))?;
+        // The directory goes first, so prune drops its registration (with a lock left by a
+        // checkout that was cut off) and `worktree add` is not refused.
         if path.exists() {
             std::fs::remove_dir_all(path)
                 .with_context(|| format!("古い worktree を消せない: {}", path.display()))?;
         }
+        runner.run(&self.git(git, "git worktree").args(["worktree", "prune"]))?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -380,6 +387,13 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_refs_never_nest_and_stay_short() {
+        let long = "日本語".repeat(30);
+        assert_eq!(base_ref(&long).len(), base_ref("main").len());
+        assert!(!base_ref("release/1.2").starts_with(&base_ref("release")));
+    }
 
     #[test]
     fn versions() {

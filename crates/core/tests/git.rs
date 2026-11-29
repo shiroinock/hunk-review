@@ -248,6 +248,17 @@ fn fetches_diffs_and_lays_out_every_line() {
     repo.worktree(&runner, &git, &f.dirs.worktrees(), &wt, &mb)
         .unwrap();
     assert!(wt.join("del.txt").exists());
+    // A checkout cut off midway leaves a lock: the worktree is made again, not stuck.
+    std::fs::write(path.join("worktrees/pr-1/index.lock"), "").unwrap();
+    repo.worktree(
+        &runner,
+        &git,
+        &f.dirs.worktrees(),
+        &wt,
+        &f.info.head_ref_oid,
+    )
+    .unwrap();
+    assert!(!wt.join("del.txt").exists());
     // The clone is cleared but the worktree is left: it is made again, not stuck.
     std::fs::remove_dir_all(f.dirs.repos()).unwrap();
     let repo = Repo::ensure(&runner, &git, &path).unwrap();
