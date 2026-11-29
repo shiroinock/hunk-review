@@ -49,8 +49,9 @@ impl PrRef {
             .with_context(|| format!("PR の番号が読めない: {number}"))?;
         Ok(Self {
             host: host.to_ascii_lowercase(),
-            owner: owner.to_string(),
-            repo: repo.to_string(),
+            // GitHub's names are not case-sensitive: one PR, one place in the cache.
+            owner: owner.to_ascii_lowercase(),
+            repo: repo.to_ascii_lowercase(),
             number,
         })
     }
@@ -296,6 +297,8 @@ mod tests {
         assert_eq!(parse("12", local).unwrap(), want);
         assert_eq!(parse("#12", local).unwrap(), want);
         assert!(parse("12", no_local).is_err());
+        // One PR, whatever the case it is typed in.
+        assert_eq!(parse("O/R.js#12", no_local).unwrap(), want);
     }
 
     #[test]

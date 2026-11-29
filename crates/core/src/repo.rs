@@ -123,7 +123,9 @@ pub struct Repo {
 
 /// Where the PR's base and head are kept, so gc never drops them.
 pub fn base_ref(branch: &str) -> String {
-    format!("refs/hunk-review/base/{branch}")
+    // In hex, so two branches never nest (`release` and `release/1.2` cannot both be refs).
+    let hex: String = branch.bytes().map(|b| format!("{b:02x}")).collect();
+    format!("refs/hunk-review/base/{hex}")
 }
 
 pub fn head_ref(number: u64) -> String {
@@ -235,11 +237,29 @@ impl Repo {
             .is_ok()
     }
 
+    /// The commit `reference` points at.
+    pub fn rev_parse(&self, runner: &Runner, git: &Git, reference: &str) -> Option<String> {
+        let out = runner
+            .run(&self.git(git, "git rev-parse").args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{reference}^{{commit}}"),
+            ]))
+            .ok()?;
+        Some(String::from_utf8_lossy(&out).trim().to_string())
+    }
+
     /// Checks the fetched refs hold the commits gh named.
     pub fn check_fetched(&self, runner: &Runner, git: &Git, info: &PrInfo) -> Result<()> {
+        // The head must be exactly gh's: a push after gh answered (even a fast-forward) means
+        // the facts are stale, and the caller asks gh again.
         ensure!(
-            self.contains(runner, git, &info.head_ref_oid, &head_ref(info.number)),
-            "取った head に {} が無い(push された?)",
+            self.rev_parse(runner, git, &head_ref(info.number))
+                .as_deref()
+                == Some(&info.head_ref_oid[..]),
+            "取った head が {} でない(push された?)",
             &info.head_ref_oid[..7]
         );
         ensure!(
@@ -326,12 +346,16 @@ impl Repo {
         head: &str,
     ) -> Result<()> {
         ensure!(path.starts_with(root), "worktree の場所がキャッシュの外");
-        if path.join(".git").exists() {
-            runner.run(
-                &git.local("git checkout", None)
-                    .cwd(path)
-                    .args(["checkout", "--quiet", "--force", "--detach", head]),
-            )?;
+        // A worktree whose clone is gone (the cache cleared in part) is made again.
+        if path.join(".git").exists()
+            && runner
+                .run(
+                    &git.local("git checkout", None)
+                        .cwd(path)
+                        .args(["checkout", "--quiet", "--force", "--detach", head]),
+                )
+                .is_ok()
+        {
             return Ok(());
         }
         runner.run(&self.git(git, "git worktree").args(["worktree", "prune"]))?;

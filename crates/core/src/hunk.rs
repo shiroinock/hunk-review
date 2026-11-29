@@ -199,8 +199,8 @@ pub fn parse_patch(out: &[u8]) -> Result<Vec<PatchFile>> {
                 Some(b'-') => LineKind::Del,
                 Some(b'+') => LineKind::Add,
                 Some(b'\\') => continue,
-                // git writes an empty context line as " ", but be lenient with "".
-                None => LineKind::Context,
+                // git writes an empty context line as " "; "" is a cut-off patch.
+                None => bail!("patch が途中で切れている"),
                 _ => bail!("hunk の行が読めない: {}", String::from_utf8_lossy(line)),
             };
             match kind {

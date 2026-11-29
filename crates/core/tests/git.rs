@@ -11,7 +11,7 @@ use hunk_review_core::repo::{FetchVia, Git, Repo, base_ref, head_ref};
 use hunk_review_core::session::{FileView, load_file};
 
 /// git for making the fixture (not the code under test): no user settings, a fixed author.
-fn git(dir: &Path, args: &[&str]) -> String {
+fn fixture_git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args([
             "-c",
@@ -59,7 +59,7 @@ fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin");
     std::fs::create_dir_all(&origin).unwrap();
-    git(&origin, &["init", "--quiet"]);
+    fixture_git(&origin, &["init", "--quiet"]);
     write(&origin, "src/a.ts", numbered(60, |_| None));
     write(&origin, "old.rb", "def a\n  1\nend\n\ndef b\n  2\nend\n");
     write(&origin, "del.txt", "gone\n");
@@ -68,11 +68,11 @@ fn fixture() -> Fixture {
     write(&origin, "crlf.txt", "a\r\nb\r\nc\r\n");
     write(&origin, "no-eol.txt", "x\ny");
     std::os::unix::fs::symlink("src/a.ts", origin.join("link")).unwrap();
-    git(&origin, &["add", "-A"]);
-    git(&origin, &["commit", "--quiet", "-m", "base"]);
-    let fork = git(&origin, &["rev-parse", "HEAD"]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "--quiet", "-m", "base"]);
+    let fork = fixture_git(&origin, &["rev-parse", "HEAD"]);
 
-    git(&origin, &["switch", "--quiet", "-c", "feat"]);
+    fixture_git(&origin, &["switch", "--quiet", "-c", "feat"]);
     write(
         &origin,
         "src/a.ts",
@@ -94,17 +94,17 @@ fn fixture() -> Fixture {
     write(&origin, "no-eol.txt", "x\ny\nz");
     std::fs::remove_file(origin.join("link")).unwrap();
     write(&origin, "link", "now a file\n");
-    git(&origin, &["add", "-A"]);
-    git(&origin, &["commit", "--quiet", "-m", "feat"]);
-    let head = git(&origin, &["rev-parse", "HEAD"]);
-    git(&origin, &["update-ref", "refs/pull/1/head", &head]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "--quiet", "-m", "feat"]);
+    let head = fixture_git(&origin, &["rev-parse", "HEAD"]);
+    fixture_git(&origin, &["update-ref", "refs/pull/1/head", &head]);
 
     // main moves on after the fork: its change is not part of the PR.
-    git(&origin, &["switch", "--quiet", "main"]);
+    fixture_git(&origin, &["switch", "--quiet", "main"]);
     write(&origin, "main-only.txt", "later\n");
-    git(&origin, &["add", "-A"]);
-    git(&origin, &["commit", "--quiet", "-m", "later on main"]);
-    let base = git(&origin, &["rev-parse", "HEAD"]);
+    fixture_git(&origin, &["add", "-A"]);
+    fixture_git(&origin, &["commit", "--quiet", "-m", "later on main"]);
+    let base = fixture_git(&origin, &["rev-parse", "HEAD"]);
     assert_ne!(base, fork);
 
     let dirs = Dirs {
@@ -248,6 +248,28 @@ fn fetches_diffs_and_lays_out_every_line() {
     repo.worktree(&runner, &git, &f.dirs.worktrees(), &wt, &mb)
         .unwrap();
     assert!(wt.join("del.txt").exists());
+    // The clone is cleared but the worktree is left: it is made again, not stuck.
+    std::fs::remove_dir_all(f.dirs.repos()).unwrap();
+    let repo = Repo::ensure(&runner, &git, &path).unwrap();
+    repo.fetch(&runner, &git, &url, 1, "main", FetchVia::Anonymous)
+        .unwrap();
+    repo.worktree(
+        &runner,
+        &git,
+        &f.dirs.worktrees(),
+        &wt,
+        &f.info.head_ref_oid,
+    )
+    .unwrap();
+    assert!(!wt.join("del.txt").exists());
+    // Bases that would nest as refs (`rel`, and later `rel/x` once `rel` is gone) both fetch.
+    fixture_git(&f.origin, &["branch", "rel", "main"]);
+    repo.fetch(&runner, &git, &url, 1, "rel", FetchVia::Anonymous)
+        .unwrap();
+    fixture_git(&f.origin, &["branch", "-D", "rel"]);
+    fixture_git(&f.origin, &["branch", "rel/x", "main"]);
+    repo.fetch(&runner, &git, &url, 1, "rel/x", FetchVia::Anonymous)
+        .unwrap();
     assert!(
         repo.worktree(
             &runner,
@@ -275,7 +297,25 @@ fn a_moved_head_is_noticed() {
 }
 
 fn git_update(origin: &Path, oid: &str) {
-    git(origin, &["update-ref", "refs/pull/1/head", oid]);
+    fixture_git(origin, &["update-ref", "refs/pull/1/head", oid]);
+}
+
+#[test]
+fn a_fast_forward_push_is_noticed_too() {
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let repo = Repo::ensure(&runner, &git, &f.dirs.repos().join("example.com/o/r.git")).unwrap();
+    let url = format!("file://{}", f.origin.display());
+    fixture_git(&f.origin, &["switch", "--quiet", "feat"]);
+    write(&f.origin, "more.txt", "pushed later\n");
+    fixture_git(&f.origin, &["add", "-A"]);
+    fixture_git(&f.origin, &["commit", "--quiet", "-m", "later"]);
+    let later = fixture_git(&f.origin, &["rev-parse", "HEAD"]);
+    git_update(&f.origin, &later);
+    repo.fetch(&runner, &git, &url, 1, "main", FetchVia::Anonymous)
+        .unwrap();
+    assert!(repo.check_fetched(&runner, &git, &f.info).is_err());
 }
 
 #[test]

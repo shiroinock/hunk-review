@@ -233,7 +233,16 @@ impl Runner {
 
     /// The child's environment: the inherited one with `PATH` replaced and `env` applied.
     pub fn environment(&self, env: &Env) -> BTreeMap<OsString, OsString> {
-        let mut out: BTreeMap<OsString, OsString> = std::env::vars_os()
+        self.environment_from(std::env::vars_os(), env)
+    }
+
+    /// [`Self::environment`] from the variables `vars` instead of this process's.
+    pub fn environment_from(
+        &self,
+        vars: impl Iterator<Item = (OsString, OsString)>,
+        env: &Env,
+    ) -> BTreeMap<OsString, OsString> {
+        let mut out: BTreeMap<OsString, OsString> = vars
             .filter(|(name, _)| {
                 let name = name.to_string_lossy();
                 if env.remove.iter().any(|r| *r == name) {
@@ -423,17 +432,22 @@ mod tests {
     #[test]
     fn the_environment_is_cleaned() {
         let runner = Runner::with(Some(OsStr::new("/usr/bin")), &[], PathBuf::from("/"), None);
-        // SAFETY: tests in this module do not read these names concurrently.
-        unsafe {
-            std::env::set_var("GIT_DIR", "/elsewhere");
-            std::env::set_var("GIT_SSL_CAINFO", "/ca.pem");
-        }
-        let env = runner.environment(&Env {
-            remove_prefixes: vec!["GIT_".into()],
-            keep_prefixes: vec!["GIT_SSL_".into()],
-            set: vec![("GIT_CONFIG_NOSYSTEM".into(), "1".into())],
-            ..Default::default()
-        });
+        let vars = [
+            ("GIT_DIR", "/elsewhere"),
+            ("GIT_SSL_CAINFO", "/ca.pem"),
+            ("HOME", "/h"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)));
+        let env = runner.environment_from(
+            vars,
+            &Env {
+                remove_prefixes: vec!["GIT_".into()],
+                keep_prefixes: vec!["GIT_SSL_".into()],
+                set: vec![("GIT_CONFIG_NOSYSTEM".into(), "1".into())],
+                ..Default::default()
+            },
+        );
         assert!(!env.contains_key(OsStr::new("GIT_DIR")));
         assert_eq!(env[OsStr::new("GIT_SSL_CAINFO")], "/ca.pem");
         assert_eq!(env[OsStr::new("GIT_CONFIG_NOSYSTEM")], "1");

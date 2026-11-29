@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result};
 use crate::config::{Config, Dirs, FetchAuth};
 use crate::hunk::{FileChange, Layout, Text};
 use crate::pr::{self, Gh, PrInfo, PrRef};
-use crate::proc::Runner;
+use crate::proc::{Command, Runner};
 use crate::repo::{FetchVia, Git, Repo};
 
 /// Lines longer than this are not colored (minified code); they are still shown in full.
@@ -40,10 +40,11 @@ impl Context {
     /// is in (its `origin`).
     pub fn target(&self, target: &str, cwd: &Path) -> Result<PrRef> {
         pr::parse(target, || {
+            // The user's own clone, read with the user's settings (`url.*.insteadOf`,
+            // `safe.directory`): it is theirs, not a PR's.
             let out = self.runner.run(
-                &self
-                    .git
-                    .local("git remote", None)
+                &Command::new("git remote", self.git.program.clone())
+                    .env(Git::fetch_env())
                     .cwd(cwd)
                     .args(["remote", "get-url", "origin"]),
             )?;
