@@ -1,0 +1,184 @@
+//! The settings file and the XDG places (docs/design.md「6. データ」「7. gh の呼び出し」).
+//!
+//! Nothing is written next to the program (the Nix store is read-only), and macOS uses the XDG
+//! places too, not `~/Library`.
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+/// Where hunk-review keeps its files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dirs {
+    /// `$XDG_CONFIG_HOME/hunk-review` (`config.toml`).
+    pub config: PathBuf,
+    /// `$XDG_CACHE_HOME/hunk-review` (the clones and worktrees).
+    pub cache: PathBuf,
+    /// `$XDG_STATE_HOME/hunk-review` (the log; the marks come later).
+    pub state: PathBuf,
+}
+
+impl Dirs {
+    /// From `XDG_CONFIG_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME` and `HOME`. A relative XDG value
+    /// is ignored, as the XDG spec says.
+    pub fn from_env() -> Result<Self> {
+        Self::from_vars(|name| std::env::var_os(name).map(PathBuf::from))
+    }
+
+    pub fn from_vars(var: impl Fn(&str) -> Option<PathBuf>) -> Result<Self> {
+        let home = var("HOME").filter(|h| h.is_absolute());
+        let place = |name: &str, fallback: &str| -> Result<PathBuf> {
+            match var(name).filter(|p| p.is_absolute()) {
+                Some(p) => Ok(p.join("hunk-review")),
+                None => match &home {
+                    Some(h) => Ok(h.join(fallback).join("hunk-review")),
+                    None => bail!("HOME も {name} も無い"),
+                },
+            }
+        };
+        Ok(Self {
+            config: place("XDG_CONFIG_HOME", ".config")?,
+            cache: place("XDG_CACHE_HOME", ".cache")?,
+            state: place("XDG_STATE_HOME", ".local/state")?,
+        })
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config.join("config.toml")
+    }
+
+    /// The bare clones, one per repository.
+    pub fn repos(&self) -> PathBuf {
+        self.cache.join("repos")
+    }
+
+    /// The worktrees, one per PR.
+    pub fn worktrees(&self) -> PathBuf {
+        self.cache.join("worktrees")
+    }
+
+    /// An empty directory the child processes run in, so nothing in the user's working
+    /// directory (a `.git`, a `.tool-versions`) is read by them.
+    pub fn empty(&self) -> PathBuf {
+        self.cache.join("empty")
+    }
+
+    pub fn log(&self) -> PathBuf {
+        self.state.join("log")
+    }
+}
+
+/// `[ui] theme`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// Follow the OS appearance, and switch while open.
+    #[default]
+    System,
+    Paper,
+    Ink,
+}
+
+/// `[git] fetch_auth`: whether `git fetch` goes through the gh wrapper and gh's credential.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchAuth {
+    /// Through gh only for a private repository (asked with `gh repo view`).
+    #[default]
+    Auto,
+    /// Always through gh.
+    Gh,
+    /// Never: anonymous HTTPS.
+    None,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Ui {
+    pub theme: Theme,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Gh {
+    /// Put in front of `gh …` (and of `git fetch` through gh), such as
+    /// `["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]`. Empty: gh is started on its own.
+    pub wrapper: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Git {
+    pub fetch_auth: FetchAuth,
+}
+
+/// `config.toml`. Tables for later stages (`[lsp]`, `[trust]`) are read without complaint.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub ui: Ui,
+    pub gh: Gh,
+    pub git: Git,
+}
+
+impl Config {
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+
+    /// Reads `path`; a missing file is the defaults.
+    pub fn load(path: &Path) -> Result<Self> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                Self::parse(&text).with_context(|| format!("{} を読めない", path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e).with_context(|| format!("{} を読めない", path.display())),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xdg_places_and_their_fallbacks() {
+        let dirs = Dirs::from_vars(|name| match name {
+            "HOME" => Some("/home/u".into()),
+            "XDG_CACHE_HOME" => Some("/var/c".into()),
+            "XDG_STATE_HOME" => Some("relative/is/ignored".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(dirs.config, PathBuf::from("/home/u/.config/hunk-review"));
+        assert_eq!(dirs.cache, PathBuf::from("/var/c/hunk-review"));
+        assert_eq!(
+            dirs.state,
+            PathBuf::from("/home/u/.local/state/hunk-review")
+        );
+        assert!(Dirs::from_vars(|_| None).is_err());
+    }
+
+    #[test]
+    fn reads_the_settings() {
+        let config = Config::parse(
+            r#"
+            [ui]
+            theme = "ink"
+            [gh]
+            wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:app", "--"]
+            [git]
+            fetch_auth = "gh"
+            [trust]
+            repos = ["github.com/o/r"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.ui.theme, Theme::Ink);
+        assert_eq!(config.gh.wrapper[0], "ghtkn");
+        assert_eq!(config.git.fetch_auth, FetchAuth::Gh);
+        assert_eq!(Config::parse("").unwrap(), Config::default());
+        assert!(Config::parse("[ui]\ntheme = \"dark\"").is_err());
+    }
+}

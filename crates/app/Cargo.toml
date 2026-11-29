@@ -1,0 +1,23 @@
+[package]
+name = "hunk-review"
+description = "GitHub の PR を、ファイルの全文と hunk の単位で読む"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "hunk-review"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+gpui.workspace = true
+gpui_platform.workspace = true
+hunk-review-core.workspace = true
+lievre-gpui.workspace = true
+
+[features]
+default = []
+# --capture: writes the window to PNG with Window::render_to_image (gpui's test-support).
+# No screen recording permission is needed.
+capture = ["gpui/test-support", "gpui_platform/test-support"]
