@@ -112,7 +112,7 @@ impl Runner {
         let _ = std::fs::create_dir_all(dirs.log());
         Ok(Self::with(
             std::env::var_os("PATH").as_deref(),
-            &[dirs.cache.clone()],
+            std::slice::from_ref(&dirs.cache),
             dirs.empty(),
             Some(dirs.log().join("hunk-review.log")),
         ))
@@ -407,7 +407,12 @@ mod tests {
         std::fs::write(&good, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path = std::env::join_paths([&bin]).unwrap();
-        let runner = Runner::with(Some(&path), &[cache.clone()], tmp.path().into(), None);
+        let runner = Runner::with(
+            Some(&path),
+            std::slice::from_ref(&cache),
+            tmp.path().into(),
+            None,
+        );
         assert_eq!(runner.resolve("tool").unwrap(), good);
         assert!(runner.resolve("node").is_err());
         assert!(runner.resolve(evil.to_str().unwrap()).is_err());
