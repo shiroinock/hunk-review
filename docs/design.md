@@ -208,8 +208,8 @@ PR のファイルのタブの上(タブの並びの右端)に、`1列|左右` �
 ↑ hunk の溝(行番号のさらに左)。☑ が見た印、+ がコメント。左右では溝は左の欄の左端に1本
 ```
 
-- **1列**:head のファイルの全文の流れに、消した行を差し込む(消した行が先、足した行が後)。行番号の溝は古い・新しいの2列。
-- **左右**:左に base(merge-base の版)、右に head の全文を並べる。文脈の行は左右の同じ高さに置く。hunk の中では、消した行と足した行を上から順に組にして並べ、数が合わないときは、短い側に空の行を足して高さをそろえる。空の行は行番号も字も持たず、地の色だけを付ける。
+- **1列**:head のファイルの全文の流れに、消した行を差し込む(変更の塊ごとに、消した行が先、足した行が後。hunk の中の文脈の行は、そのまま間に置く)。行番号の溝は古い・新しいの2列。
+- **左右**:左に base(merge-base の版)、右に head の全文を並べる。文脈の行は左右の同じ高さに置く。hunk の中の変更の塊ごとに、消した行と足した行を上から順に組にして並べ、数が合わないときは、短い側に空の行を足して高さをそろえる。空の行は行番号も字も持たず、地の色だけを付ける。
 - **全文**:左右でも省略しない。左は base の全文、右は head の全文が、空の行をはさんで最後まで並ぶ。hunk の外の行もたたまない。
 - **1つのスクロール**:左右は1つの仮想リストの1行に、左の欄と右の欄を並べて描く。左右で別々にスクロールしないので、高さがずれない。既定では折り返さない(行の高さをそろえ、`uniform_list` で描く)。横に長い行は、左右の欄ごとに横へスクロールする。
 - **見た印**:hunk の溝は、左右では左の欄のさらに左に1本だけ置き、hunk の行(左右の両方の欄)の高さいっぱいに伸ばす。印の単位も識別子も1列と同じで、切り替えても印は変わらない。
@@ -222,7 +222,7 @@ PR のファイルのタブの上(タブの並びの右端)に、`1列|左右` �
 1列・左右とも同じ形にする。
 
 - **溝**:行番号のさらに左に、hunk の高さいっぱいの細い帯を置く。hunk の外の行には溝を描かない(場所だけ空ける)。hunk の上に行を差し込まないので、`@@` の範囲の行は無く、ファイルの行の並びは hunk の有無でずれない。
-- **上端の操作**:帯の上端に、ラベルを見せない小さなチェックボックス(見た印)と、コメントの小さなボタン(`+`)を縦に置く。
+- **上端の操作**:帯の上端に、ラベルを見せない小さなチェックボックス(見た印)と、コメントの小さなボタン(`+`)を横に並べ、1行の高さに収める(図の `☑+`)。1行だけの hunk でも、操作が hunk の外にはみ出さない。
 - **sticky**:hunk を縦に流して上端が画面の外に出ても、チェックボックスと `+` は画面の上端に貼りつく。hunk の下端が来たら、hunk の中に収まるように一緒に押し上げる(次の hunk の操作と重ならない)。
 - **見た hunk**:チェックが入った hunk は、帯の地を選択の面(`selected`)にし、帯の左端に強調色(`accent`)の線を引く。見ていない hunk の帯は `surface-sunken` の地にする。チェックボックスの枠は、帯の地の上で 3:1(UI の部品の基準)を守る。色だけに頼らず、チェックの有無でも分かる。
 - **範囲**:`@@ -20,4 +20,6 @@` は画面に出さない。チェックボックスの読み上げの名前(例:`見た: 20〜21 行 → 20〜22 行`)と、帯に重ねたときのツールチップ(`@@ -20,4 +20,6 @@`)だけで出す。
@@ -341,9 +341,10 @@ lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の 
 
 ### PR の head のチェックアウト
 
-- キャッシュの clone を、リポジトリごとに1つ持つ:`$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git`(bare、`--filter=blob:none`)。
+- キャッシュの clone を、リポジトリごとに1つ持つ:`$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git`(bare。`--filter=blob:none` の partial clone にはしない。あとの `worktree add`・`cat-file`・`diff` が足りない blob を認証の包みを通らずに取りに行かないよう、fetch の時点で取りきる)。
 - PR ごとに worktree を切る:`$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/pr-<番号>`。head の commit を detached で取り出す。
-- 取り方:`git fetch origin <base の名前> refs/pull/<番号>/head`。フォークからの PR でも `refs/pull/<番号>/head` で取れる。
+- 取り方:`git fetch origin +refs/heads/<base の名前>:refs/hunk-review/base/<base の名前> +refs/pull/<番号>/head:refs/hunk-review/pr/<番号>`。行き先のある refspec で取り、head の commit を ref で残す(gc で消えない)。フォークからの PR でも `refs/pull/<番号>/head` で取れる。
+- merge-base と worktree には、gh から取った `baseRefOid`・`headRefOid` を使う(取った ref がその commit を含むことを確かめる)。
 - push があったら:読み込み直すで fetch し、worktree を新しい head に `git checkout --detach` する。言語サーバーには、変わったファイルを `didChangeWatchedFiles` で知らせる(足りなければ起こし直す)。
 - ユーザーの手元の clone には触らない。手元の clone を使いたいとき(大きいリポジトリで取り直しを省きたいとき)は、設定でその clone を指し、そこから worktree を切る(後の段)。
 - 古い worktree は、PR が閉じたら(または 30 日使わなければ)消す。`git worktree prune` も流す。
@@ -351,11 +352,11 @@ lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の 
 ### 差分の取り方
 
 - 差分の元は GitHub の画面と同じく、base と head の分かれ目(`git merge-base <base> <head>`)から head まで。
-- git の設定に左右されないよう、`-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv -M` を付ける。
+- git の設定に左右されないよう、利用者の設定を切って起こす(`GIT_CONFIG_GLOBAL=/dev/null`・`GIT_CONFIG_NOSYSTEM=1`)。`diff.interHunkContext`・`diff.noprefix` なども効かない。そのうえで `-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv -M` を付ける。fetch の credential は `-c` で渡す(「7. gh の呼び出し」)。
 - ファイルの一覧:`git diff --name-status -z -M <merge-base> <head>`。
-- hunk の切り出し:`git diff -U3 <merge-base> <head> -- <path>`。これが「見た」の印の単位になる(決めたこと #4)。
+- hunk の切り出し:範囲全体に `git diff -M -U3 <merge-base> <head>` を1回流し、ファイルごとに分ける(pathspec で新しい path だけにしぼると、名前を変えたファイルが全行を足した1つの hunk になるため)。これが「見た」の印の単位になる(決めたこと #4)。
 - 表示:hunk の範囲と、両方の版のファイルの全文(`git cat-file blob`)から、ファイル全体の行の並び(文脈・消した・足した)を組む。hunk の外の行も、全部この並びに入れる(「全文を出す」)。全文の patch(`-U<行数>`)を git に作らせてもよい(試しはこちら)。
-- 行の並びは、1列と左右の両方の元になる1つの形で持つ:文脈の行は (base の行, head の行) の組、hunk の中は消した行の列と足した行の列。1列はこれを縦に流し、左右は hunk の中の2つの列を上から組にして、短い側を空の行で埋める。どちらの見せ方でも、hunk の識別子と行番号は同じものを指す。
+- 行の並びは、1列と左右の両方の元になる1つの形で持つ:塊の列。塊は「文脈」((base の行, head の行) の組の列)か「変更」(消した行の列と足した行の列)。`-U3` の1つの hunk の中にも、変更の間に文脈の塊が入りうる(6 行以内の2つの変更は1つの hunk にまとまる)。hunk は、この塊の列の中の範囲として持つ。1列は塊を順に縦に流し、変更の塊では消した行が先、足した行が後。左右は変更の塊ごとに2つの列を上から組にして、短い側を空の行で埋める。どちらの見せ方でも、hunk の識別子と行番号は同じものを指す。
 - 中身はすべて手元の git から読み、GitHub の API の差分(大きいと切られる)は使わない。2 進のファイルは `2 進` とだけ出す。1 行がとても長いファイル(minify したものなど)も全文を出し、色分けだけを止める。
 
 ### hunk の識別と、印の引き継ぎ
@@ -430,7 +431,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 |---|---|---|---|
 | Ruby | ruby-lsp(推し) | `ruby-lsp` | nixpkgs に 0.26.3 がある。Gemfile があると、`.ruby-lsp/` に bundle を組んで `bundle install` を流す(下の「危うさ」) |
 | Ruby | solargraph(予備) | `solargraph stdio` | nixpkgs に 0.57.0。gem を読まずに動ける範囲が広い |
-| TypeScript | typescript-language-server(推し) | `typescript-language-server --stdio` | nixpkgs に 6.1.0。tsserver は、信頼したリポジトリで worktree に `node_modules/typescript` があればそれ、それ以外は nix で入れた TypeScript 5(`typescript_5`、5.9.3)を `initializationOptions.tsserver.path` で渡す |
+| TypeScript | typescript-language-server(推し) | `typescript-language-server --stdio` | nixpkgs に 6.1.0。tsserver は、信頼したリポジトリ(言語サーバーの前に `npm ci` を流す)で worktree に `node_modules/typescript` があればそれ、それ以外は nix で入れた TypeScript 5(`typescript_5`、5.9.3)を `initializationOptions.tsserver.path` で渡す |
 | TypeScript | TypeScript 7 の言語サーバー(様子見) | `tsc --lsp --stdio` | nixpkgs の `typescript` は 7.0.2(Go で書き直したもの)で、`--lsp` を持つ。tsserver は持たない |
 
 ### PATH を先に、nix を予備に
@@ -454,7 +455,7 @@ command = ["typescript-language-server", "--stdio"]
 
 - ruby-lsp は、Gemfile を読んで bundle を組み、`bundle install` を流す。Gemfile は Ruby のコードなので、読むだけで中身が動く。
 - typescript-language-server は、`node_modules` があれば、tsconfig に書かれた tsserver のプラグインを読み込む。
-- 既定では依存を入れない(`bundle install`・`npm ci` を流さない)。信頼していないリポジトリでは、Ruby の言語サーバーを起こさない(`ruby-lsp off`)。ruby-lsp は bundle が無くても worktree の `**/ruby_lsp/**/addon.rb` を `require` し、solargraph も `.solargraph.yml` の `plugins` を `require` するため、どちらも PR のコードが動く。typescript-language-server には worktree の外の tsserver(nix の `typescript_5`)を渡してプラグインを読ませない。TypeScript のジャンプは、依存が無くても効く。Ruby のジャンプは「信頼する」を付けると効く。
+- 既定では依存を入れない(`bundle install`・`npm ci` を流さない)。信頼していないリポジトリでは、Ruby の言語サーバーを起こさない(`ruby-lsp off`)。ruby-lsp は bundle が無くても worktree の `**/ruby_lsp/**/addon.rb` を `require` し、solargraph も `.solargraph.yml` の `plugins` を `require` するため、どちらも PR のコードが動く。typescript-language-server には worktree の外の tsserver(nix の `typescript_5`)を渡してプラグインを読ませず、`initializationOptions.disableAutomaticTypingAcquisition: true` で型の自動の取得(`@types/*` の `npm install`)も止める。TypeScript のジャンプは、依存が無くても効く。Ruby のジャンプは「信頼する」を付けると効く。
 - 設定でリポジトリに「信頼する」を付けたときだけ、Ruby の言語サーバー(ruby-lsp の bundle の組み立てを含む)と、worktree の `node_modules` の tsserver を許す:
 
 ```toml
@@ -462,19 +463,24 @@ command = ["typescript-language-server", "--stdio"]
 repos = ["github.com/owner/repo"]
 ```
 
+- 信頼は base のリポジトリに付くが、読むのは head のコードなので、フォークからの PR(`isCrossRepository` が true)には信頼を当てない。信頼したリポジトリでも、フォークの PR は信頼していないときと同じに扱う。
+- 信頼したときは、言語サーバーを起こす前に依存を入れる(`npm ci`。Ruby は ruby-lsp が `bundle install` を流す)。
+
 ## 9. コメント(後の段。つなぎ口だけ決める)
 
-- 付け先は、差分の部品の行の範囲(path、`LEFT`/`RIGHT`、始まりと終わりの行)。1列でも左右でも同じ形で、左右では左の欄が `LEFT`、右の欄が `RIGHT`。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` にそのまま写る。
-- 書いたコメントは、まず手元の下書きに置く(`$XDG_STATE_HOME/hunk-review/drafts/…`)。`送る` で、下書きを1つのレビューにして送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`(host・owner・repo は開いた PR のものを埋める。「7. gh の呼び出し」)(本文は標準入力で渡し、引数に載せない)。
+- 付け先は、差分の部品の行の範囲(path、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。hunk の中の行に限る(GitHub は差分の外の行を受け付けず、レビューごと 422 で断るため。`+` も hunk の溝にだけある)。1列でも左右でも同じ形で、左右では左の欄が `LEFT`、右の欄が `RIGHT`。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` にそのまま写る。
+- 書いたコメントは、まず手元の下書きに置く(`$XDG_STATE_HOME/hunk-review/drafts/…`)。`送る` で、下書きを1つのレビューにして送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。host・owner・repo は開いた PR のものを埋め(「7. gh の呼び出し」)、本文は標準入力で渡して引数に載せない。
 - 文を書く欄は lievre の Textarea(gpui の `EntityInputHandler` で IME を受ける)。
 - core に次の口だけ先に置く。中身は後の段で作る。
 
 ```rust
-pub struct CommentAnchor { pub path: String, pub side: Side, pub start: u32, pub end: u32, pub commit: String }
+pub struct CommentAnchor { pub path: String, pub start_side: Side, pub start: u32, pub side: Side, pub end: u32 }
 pub struct DraftComment { pub anchor: CommentAnchor, pub body: String }
+// commit はコメントごとでなく、レビュー(下書きの束)に1つ。API の commit_id に写る
+pub struct DraftReview { pub commit: String, pub comments: Vec<DraftComment>, pub body: String }
 
 pub trait ReviewSink {
-    fn submit(&self, pr: &PrRef, comments: &[DraftComment], body: &str) -> anyhow::Result<()>;
+    fn submit(&self, pr: &PrRef, review: &DraftReview) -> anyhow::Result<()>;
 }
 ```
 
@@ -550,7 +556,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 | 1(hunk-review の最初の PR) | flake・Cargo の骨組み、`hunk-review <PR>` で PR を開き、キャッシュの clone と worktree を作り、PR のファイルを一覧とタブで開き、ファイルの全文を CodeView で出す。足した行・消した行の地の色までは付ける(DiffLine の最初の形)。gh の包みの設定。linux の `nix build` を CI で確かめる | 公開のリポジトリの PR を開いて、全ファイルを省略なしで見られる。`nix flake check`・`nix build` が通る |
 | 2 | lievre の L1(語の単位の強調まで)・L2・L10 とトークン T1・T3 で画面を組む。hunk の溝(sticky のチェックボックスと `+`)と、見た印。印の保存と、push のあとの引き継ぎ | 印を付けて閉じ、開き直しても残る。push のあとに読み込み直すと、中身が変わっていない hunk の印だけが残る |
 | 2b | 左右の見せ方:lievre の L8・L9 とトークン T2、1列との切り替えと、その覚え方 | 左右でも全文が最後まで並び、空の行で高さがそろう。切り替えても見た印が変わらない |
-| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリで `bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
+| 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリと、信頼したリポジトリへのフォークの PR で、`bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
 | 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
 | 5 | コメント:Textarea(IME)、行の範囲を選んで下書きに置き、まとめて送る | 自分のリポジトリの PR に、日本語のコメントが付く |
 
