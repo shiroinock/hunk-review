@@ -83,7 +83,12 @@ gpui-kit の部品(試しで使った `Diff`・`Editor`)は使わないが、作
 - 画面の証跡は、画面収録の権限を使わず、GPUI の `Window::render_to_image`(test-support の feature)でアプリ自身が窓の中身を PNG に書き出して取った。窓が裏にあると再描画されないので、書き出しの前に `window.draw` で描き直させる必要があった。この書き出しは gpui 自身の機能なので、gpui-kit を外しても見た目の試験に使える。
 - バイナリは 30 MB ほど(リリースビルド)。
 
-gpui-kit を外した形(gpui-pre だけ+自前の tree-sitter)では、まだ試していない。段 0 の最初に、同じ 9000 行を lievre の CodeView の試作で描いて確かめる(「11. 作る順番」)。
+そのあと lievre の側で、gpui-kit・gpui-component なしに `gpui-pre` 0.3.14 だけで組んだ(lievre#75 の試作、#77 で `packages/gpui` の crate と直下の flake に、#78 で tokens から Rust の `tokens.rs` を書き出す形に。記録は lievre の `docs/gpui-foundation.md`)。
+
+- トークン・テーマと外観の切り替え(OS に従い、開いたまま替わる)・Button・Badge・Tabs・下の帯・1列と左右の差分・hunk の溝(上端に貼りつくチェックと `+`)まで描けた。
+- 日本語の組版は行ける。折り返しと禁則・和欧の書体の切り替え・行の中央・`palt` は GPUI のままで足りた。字間と約物の詰めは自前(約物は `halt` を当てる)。見出しの字間と、等幅の中の約物の全角化はまだ。Linux は見ていない。
+
+9000 行の CodeView(gpui-pre だけ+自前の tree-sitter)は、まだ試していない。段 0b で確かめる(「11. 作る順番」)。
 
 ### nix でのビルド
 
@@ -547,6 +552,12 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 | 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS と Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリで `bundle install` が流れない |
 | 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
 | 5 | コメント:Textarea(IME)、行の範囲を選んで下書きに置き、まとめて送る | 自分のリポジトリの PR に、日本語のコメントが付く |
+
+段 0 のいまの進み(lievre の正式化の段 ① crate と flake、② tokens から Rust、③ Linux の CI、④ 配置の検査、⑤ 字間と `chws`、⑥ hunk-review の段 0 の部品 との対応):
+
+- 0a:おおむね ①②(lievre#77・#78)と試作(#75)で済んだ。残りの Checkbox・溝の GutterCheckbox・Kbd などは ⑥ で作る。
+- 0b(CodeView・tree-sitter の色分け・T4、9000 行):④ のあと ⑥ で作る。
+- ③④⑤ は進行中。段 1 は ⑥ のマージのあとに始める。
 
 最初の PR(段 1)の範囲の案:
 
