@@ -14,7 +14,7 @@ pub struct Dirs {
     pub config: PathBuf,
     /// `$XDG_CACHE_HOME/hunk-review` (the clones and worktrees).
     pub cache: PathBuf,
-    /// `$XDG_STATE_HOME/hunk-review` (the log; the marks come later).
+    /// `$XDG_STATE_HOME/hunk-review` (the log and review marks).
     pub state: PathBuf,
 }
 

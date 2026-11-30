@@ -6,26 +6,35 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Window, div, px,
+    Styled, Subscription, Window, div, px,
 };
-use hunk_review_core::hunk::{Block, Layout, Text};
+use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
+use hunk_review_core::marks::{MarkTarget, Marks, Progress};
 use hunk_review_core::pr::PrRef;
 use hunk_review_core::session::{self, Context as Session, FileView, Opened};
 use lievre_gpui::core::diff::{FileDiff, Hunk, Kind, Row};
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{space, text, weight};
+use lievre_gpui::ui::button::Button;
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
 use lievre_gpui::ui::tabs::{Tab, Tabs};
 use lievre_gpui::ui::text::{Heading, HeadingSize};
-use lievre_gpui::ui::unified::UnifiedDiff;
+use lievre_gpui::ui::unified::{UnifiedDiff, UnifiedDiffEvent};
 use lievre_gpui::ui::{ActiveTheme, hsla, mono, sans};
+
+use crate::review_progress::{
+    FileProgress, Hunks, mark_target, pending_order, restore_tabs, total_label,
+};
 
 /// One file's body.
 pub enum FileState {
     Loading,
     Failed(SharedString),
     Binary,
-    Shown(Entity<UnifiedDiff>),
+    Shown {
+        view: Entity<UnifiedDiff>,
+        _subscription: Subscription,
+    },
 }
 
 pub struct Ready {
@@ -35,31 +44,77 @@ pub struct Ready {
     /// The file shown (an index into `opened.files`).
     pub selected: Option<usize>,
     pub files: HashMap<usize, FileState>,
+    progress: Vec<FileProgress>,
+    scanning: bool,
+    marks: Option<Marks>,
+    marks_error: Option<&'static str>,
+}
+
+impl Ready {
+    fn viewed(&self, index: usize) -> Vec<bool> {
+        let path = self.opened.files[index].path();
+        self.progress[index]
+            .hunks
+            .spans()
+            .unwrap_or_default()
+            .iter()
+            .map(|span| {
+                self.marks
+                    .as_ref()
+                    .is_some_and(|marks| marks.is_viewed(&MarkTarget::new(&path, span)))
+            })
+            .collect()
+    }
+
+    fn resolve_hunks(&mut self, index: usize, hunks: Hunks) {
+        self.progress[index].hunks = hunks;
+        self.refresh_progress(index);
+    }
+
+    fn refresh_progress(&mut self, index: usize) {
+        self.progress[index].refresh(&self.opened.files[index].path(), self.marks.as_ref());
+    }
+
+    fn total(&self) -> Progress {
+        self.progress.iter().filter_map(|file| file.count).fold(
+            Progress::default(),
+            |sum, count| Progress {
+                viewed: sum.viewed + count.viewed,
+                total: sum.total + count.total,
+            },
+        )
+    }
 }
 
 pub enum State {
     Loading,
     Failed(SharedString),
-    Ready(Ready),
+    Ready(Box<Ready>),
 }
 
 pub struct Review {
     session: Arc<Session>,
     pr: PrRef,
     pub state: State,
+    generation: u64,
+    reloading: bool,
+    reload_failed: bool,
     /// How long opening the PR took, and each file (read, laid out and colored), for --capture.
     pub timings: Vec<(String, Duration)>,
 }
 
 const LIST_WIDTH: f32 = 300.0;
 
+type SyntaxSpans = (Vec<Vec<Span>>, Vec<Vec<Span>>);
+
 /// What the background work hands the window for one file.
 enum Loaded {
     Binary,
     Diff {
         diff: FileDiff,
+        hunks: Vec<HunkSpan>,
         /// Syntax colors of base and of head, by line.
-        spans: Option<(Vec<Vec<Span>>, Vec<Vec<Span>>)>,
+        spans: Option<SyntaxSpans>,
     },
 }
 
@@ -139,6 +194,9 @@ impl Review {
             session,
             pr,
             state: State::Loading,
+            generation: 0,
+            reloading: false,
+            reload_failed: false,
             timings: Vec::new(),
         };
         this.load(cx);
@@ -156,18 +214,55 @@ impl Review {
             let result = task.await;
             this.update(cx, |this, cx| {
                 this.timings.push(("PR を開く".into(), start.elapsed()));
+                this.reloading = false;
                 match result {
                     Ok(opened) => {
-                        let first = (!opened.files.is_empty()).then_some(0);
-                        this.state = State::Ready(Ready {
-                            opened: Arc::new(opened),
-                            tabs: Vec::new(),
-                            selected: None,
+                        let (tabs, selected) = match &this.state {
+                            State::Ready(ready) => restore_tabs(
+                                &ready.opened.files,
+                                &opened.files,
+                                &ready.tabs,
+                                ready.selected,
+                            ),
+                            _ => restore_tabs(&[], &opened.files, &[], None),
+                        };
+                        // Read at the swap, after any clicks on the still-visible previous head.
+                        let marks = match Marks::load(&this.session.dirs, &this.pr) {
+                            Ok(marks) => Some(marks),
+                            Err(e) => {
+                                eprintln!("見た印の読込失敗: {e:#}");
+                                None
+                            }
+                        };
+                        let marks_error = marks.is_none().then_some("見た印の読込失敗");
+                        let progress: Vec<_> = opened
+                            .files
+                            .iter()
+                            .map(|change| FileProgress::new(change, marks.as_ref()))
+                            .collect();
+                        let order = pending_order(&progress);
+                        let opened = Arc::new(opened);
+                        this.generation += 1;
+                        this.state = State::Ready(Box::new(Ready {
+                            opened: opened.clone(),
+                            tabs,
+                            selected,
                             files: HashMap::new(),
-                        });
-                        if let Some(first) = first {
-                            this.open_file(first, cx);
+                            progress,
+                            scanning: !order.is_empty(),
+                            marks,
+                            marks_error,
+                        }));
+                        if let Some(selected) = selected {
+                            this.open_file(selected, cx);
                         }
+                        if !order.is_empty() {
+                            this.scan_progress(opened, order, cx);
+                        }
+                    }
+                    Err(e) if matches!(this.state, State::Ready(_)) => {
+                        eprintln!("再読込失敗: {e:#}");
+                        this.reload_failed = true;
                     }
                     Err(e) => this.state = State::Failed(format!("{e:#}").into()),
                 }
@@ -178,11 +273,84 @@ impl Review {
         .detach();
     }
 
+    fn scan_progress(&self, opened: Arc<Opened>, order: Vec<usize>, cx: &mut Context<Self>) {
+        let session = self.session.clone();
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            for index in order {
+                let pending = this.update(cx, |this, _| match &this.state {
+                    State::Ready(ready) if this.generation == generation => {
+                        Some(ready.progress[index].hunks.is_pending())
+                    }
+                    _ => None,
+                });
+                match pending {
+                    Ok(Some(true)) => (),
+                    Ok(Some(false)) => continue,
+                    _ => return,
+                }
+                let session = session.clone();
+                let source = opened.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move {
+                        session::load_file(
+                            &session.runner,
+                            &session.git,
+                            &source.repo,
+                            &source.files[index],
+                        )
+                    })
+                    .await;
+                let hunks = match result {
+                    Ok(FileView::Text { layout, .. }) => Hunks::Known(layout.hunks),
+                    Ok(FileView::Binary) => Hunks::Binary,
+                    Err(e) => {
+                        eprintln!("{} の進みを読めない: {e:#}", opened.files[index].path());
+                        continue;
+                    }
+                };
+                this.update(cx, |this, cx| {
+                    if let State::Ready(ready) = &mut this.state
+                        && this.generation == generation
+                        && ready.progress[index].hunks.is_pending()
+                    {
+                        ready.resolve_hunks(index, hunks);
+                        cx.notify();
+                    }
+                })
+                .ok();
+            }
+            this.update(cx, |this, cx| {
+                if let State::Ready(ready) = &mut this.state
+                    && this.generation == generation
+                {
+                    ready.scanning = false;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        if !self.reloading {
+            self.reloading = true;
+            self.reload_failed = false;
+            self.load(cx);
+            cx.notify();
+        }
+    }
+
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
         let State::Ready(ready) = &mut self.state else {
             return;
         };
+        if index >= ready.opened.files.len() {
+            return;
+        }
         if !ready.tabs.contains(&index) {
             ready.tabs.push(index);
         }
@@ -194,6 +362,7 @@ impl Review {
         ready.files.insert(index, FileState::Loading);
         let opened = ready.opened.clone();
         let session = self.session.clone();
+        let generation = self.generation;
         let start = Instant::now();
         // Reading, laying out and coloring both versions in full all happen off the UI thread.
         let task = cx.background_executor().spawn(async move {
@@ -218,26 +387,53 @@ impl Review {
                                 syntax.highlight(&String::from_utf8_lossy(&new.bytes)),
                             )
                         });
-                    Loaded::Diff { diff, spans }
+                    Loaded::Diff {
+                        diff,
+                        hunks: layout.hunks,
+                        spans,
+                    }
                 }
             })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
+                if this.generation != generation {
+                    return;
+                }
                 let State::Ready(ready) = &mut this.state else {
                     return;
                 };
                 let state = match result {
                     Err(e) => FileState::Failed(format!("{e:#}").into()),
-                    Ok(Loaded::Binary) => FileState::Binary,
-                    Ok(Loaded::Diff { diff, spans }) => FileState::Shown(cx.new(|cx| {
-                        let mut view = UnifiedDiff::new(diff, cx);
-                        if let Some((base, head)) = spans {
-                            view.set_spans(base, head, cx);
+                    Ok(Loaded::Binary) => {
+                        ready.resolve_hunks(index, Hunks::Binary);
+                        FileState::Binary
+                    }
+                    Ok(Loaded::Diff { diff, hunks, spans }) => {
+                        ready.resolve_hunks(index, Hunks::Known(hunks));
+                        let viewed = ready.viewed(index);
+                        let view = cx.new(|cx| {
+                            let mut view = UnifiedDiff::new(diff, cx);
+                            view.show_hunks(true, cx);
+                            view.set_viewed(viewed, cx);
+                            if let Some((base, head)) = spans {
+                                view.set_spans(base, head, cx);
+                            }
+                            view
+                        });
+                        let subscription = cx.subscribe(&view, move |this, _, event, cx| {
+                            if let UnifiedDiffEvent::Viewed { hunk, viewed } = *event
+                                && this.generation == generation
+                            {
+                                this.save_mark(index, hunk, viewed, cx);
+                            }
+                        });
+                        FileState::Shown {
+                            view,
+                            _subscription: subscription,
                         }
-                        view
-                    })),
+                    }
                 };
                 let path = ready.opened.files[index].path();
                 ready.files.insert(index, state);
@@ -249,15 +445,55 @@ impl Review {
         .detach();
     }
 
-    /// Whether the selected file has finished loading (for --capture).
+    fn save_mark(&mut self, index: usize, hunk: usize, viewed: bool, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &mut self.state else {
+            return;
+        };
+        let Some(target) = ready.progress[index]
+            .hunks
+            .spans()
+            .and_then(|spans| mark_target(&ready.opened.files[index].path(), spans, hunk))
+        else {
+            return;
+        };
+        if let Some(marks) = &mut ready.marks {
+            // Persist in event order, before another click or window close can be handled.
+            ready.marks_error = match marks.set(target, viewed, &ready.opened.info.head_ref_oid) {
+                Ok(()) => None,
+                Err(e) => {
+                    eprintln!("見た印の保存失敗: {e:#}");
+                    if let Err(e) = marks.reload() {
+                        eprintln!("見た印の読込失敗: {e:#}");
+                    }
+                    Some("見た印の保存失敗")
+                }
+            };
+            // The merged snapshot may also have edits saved by the other window.
+            for i in 0..ready.progress.len() {
+                ready.refresh_progress(i);
+            }
+        }
+        for (&i, state) in &ready.files {
+            if let FileState::Shown { view, .. } = state {
+                let viewed = ready.viewed(i);
+                view.update(cx, |view, cx| view.set_viewed(viewed, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// Whether the selected file and PR progress have finished loading (for --capture).
     #[cfg_attr(not(feature = "capture"), allow(dead_code))]
     pub fn settled(&self) -> bool {
         match &self.state {
             State::Loading => false,
             State::Failed(_) => true,
-            State::Ready(ready) => ready
-                .selected
-                .is_none_or(|i| !matches!(ready.files.get(&i), Some(FileState::Loading) | None)),
+            State::Ready(ready) => {
+                !ready.scanning
+                    && ready.selected.is_none_or(|i| {
+                        !matches!(ready.files.get(&i), Some(FileState::Loading) | None)
+                    })
+            }
         }
     }
 
@@ -276,22 +512,70 @@ impl Review {
             return None;
         };
         match ready.files.get(&ready.selected?)? {
-            FileState::Shown(view) => Some(view.clone()),
+            FileState::Shown { view, .. } => Some(view.clone()),
             _ => None,
+        }
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn marks_error(&self) -> Option<&'static str> {
+        match &self.state {
+            State::Ready(ready) => ready.marks_error,
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn print_progress(&self) {
+        if let State::Ready(ready) = &self.state {
+            for (i, file) in ready.opened.files.iter().enumerate() {
+                if let Some(p) = ready.progress[i].count {
+                    println!("marks {} {}/{}", file.path(), p.viewed, p.total);
+                }
+            }
+            println!("{}", total_label(ready.total()));
         }
     }
 
     fn header(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
         let p = cx.palette();
         let info = &ready.opened.info;
+        let view = cx.entity();
         div()
             .flex()
             .flex_col()
             .gap(px(space::S1))
             .child(
-                Heading::new(format!("#{} {}", info.number, info.title))
-                    .level(1)
-                    .size(HeadingSize::Subsection),
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S3))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Heading::new(format!("#{} {}", info.number, info.title))
+                                .level(1)
+                                .size(HeadingSize::Subsection),
+                        ),
+                    )
+                    .child(
+                        div().flex_none().child(
+                            Button::new("reload", "再読込")
+                                .disabled(self.reloading)
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| this.reload(cx))
+                                }),
+                        ),
+                    ),
+            )
+            .children(
+                [
+                    self.reload_failed.then_some("再読込失敗"),
+                    ready.marks_error,
+                ]
+                .into_iter()
+                .flatten()
+                .map(|error| div().text_color(hsla(p.danger)).child(error)),
             )
             .child(
                 div()
@@ -313,15 +597,19 @@ impl Review {
     fn file_list(&self, ready: &Ready, cx: &mut Context<Self>) -> AnyElement {
         let p = *cx.palette();
         let view = cx.entity();
+        let generation = self.generation;
         let files = &ready.opened.files;
         let mut rows: Vec<FileListRow> = vec![FileListGroup::new("PR").count(files.len()).into()];
-        rows.extend(files.iter().map(|change| {
+        rows.extend(files.iter().enumerate().map(|(i, change)| {
             let path = change.path();
             let item = match path.rsplit_once('/') {
                 Some((dir, name)) => FileListItem::new(name.to_string()).directory(dir.to_string()),
                 None => FileListItem::new(path),
             };
-            item.into()
+            match ready.progress[i].label() {
+                Some(label) => item.progress(label).into(),
+                None => item.into(),
+            }
         }));
         div()
             .flex_none()
@@ -340,12 +628,23 @@ impl Review {
                     .text_size(px(text::MD))
                     .child("hunk-review"),
             )
+            .child(div().flex_1().min_h_0().child(
+                FileList::new("pr-files", rows, ready.selected).on_select(move |i, _, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.open_file(i, cx);
+                        }
+                    })
+                }),
+            ))
             .child(
-                div().flex_1().min_h_0().child(
-                    FileList::new("pr-files", rows, ready.selected).on_select(move |i, _, cx| {
-                        view.update(cx, |this, cx| this.open_file(i, cx))
-                    }),
-                ),
+                div()
+                    .flex_none()
+                    .px(px(space::S4))
+                    .py(px(space::S3))
+                    .font(mono(weight::REGULAR))
+                    .text_size(px(text::MONO_MIN))
+                    .child(total_label(ready.total())),
             )
             .into_any_element()
     }
@@ -354,7 +653,13 @@ impl Review {
         let tabs: Vec<Tab> = ready
             .tabs
             .iter()
-            .map(|&i| Tab::new(file_name(&ready.opened.files[i].path())))
+            .map(|&i| {
+                let tab = Tab::new(file_name(&ready.opened.files[i].path()));
+                match ready.progress[i].label() {
+                    Some(label) => tab.progress(label),
+                    None => tab,
+                }
+            })
             .collect();
         let selected = ready
             .selected
@@ -362,10 +667,15 @@ impl Review {
             .unwrap_or(0);
         let order = ready.tabs.clone();
         let view = cx.entity();
+        let generation = self.generation;
         Tabs::new("file-tabs", tabs, selected)
             .on_select(move |t, _, cx| {
                 if let Some(&i) = order.get(t) {
-                    view.update(cx, |this, cx| this.open_file(i, cx));
+                    view.update(cx, |this, cx| {
+                        if this.generation == generation {
+                            this.open_file(i, cx);
+                        }
+                    });
                 }
             })
             .into_any_element()
@@ -387,7 +697,7 @@ impl Review {
             None | Some(FileState::Loading) => note("…".into()),
             Some(FileState::Binary) => note("2 進".into()),
             Some(FileState::Failed(e)) => note(e.clone()),
-            Some(FileState::Shown(view)) => view.clone().into_any_element(),
+            Some(FileState::Shown { view, .. }) => view.clone().into_any_element(),
         }
     }
 }

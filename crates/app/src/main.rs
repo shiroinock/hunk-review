@@ -3,11 +3,13 @@
 //!   hunk-review <PR> [--theme system|paper|ink]
 //!       <PR>: owner/repo#123, https://github.com/owner/repo/pull/123, or 123 inside a clone
 //!   hunk-review <PR> --capture <dir>   PNGs of the window (feature capture), then quits
+//!       --capture-mark <file>:<hunk>   mark a hunk before capture (zero-based, repeatable)
 //!
 //! Settings: $XDG_CONFIG_HOME/hunk-review/config.toml. Clones and worktrees:
-//! $XDG_CACHE_HOME/hunk-review. Log: $XDG_STATE_HOME/hunk-review/log.
+//! $XDG_CACHE_HOME/hunk-review. Log and marks: $XDG_STATE_HOME/hunk-review.
 mod capture;
 mod review;
+mod review_progress;
 
 use std::sync::Arc;
 
@@ -24,7 +26,7 @@ use crate::review::Review;
 struct Args {
     target: String,
     theme: Option<ThemeSetting>,
-    capture: Option<std::path::PathBuf>,
+    capture: Option<capture::Options>,
 }
 
 fn usage() -> String {
@@ -40,6 +42,8 @@ fn args() -> Result<Args, String> {
     let mut target = None;
     let mut theme = None;
     let mut capture = None;
+    #[cfg(feature = "capture")]
+    let mut marks = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg} に値が要る"));
@@ -56,6 +60,8 @@ fn args() -> Result<Args, String> {
                 );
             }
             "--capture" => capture = Some(value()?.into()),
+            #[cfg(feature = "capture")]
+            "--capture-mark" => marks.push(capture::parse_mark(&value()?)?),
             _ if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("-#") => {
                 return Err(format!("知らない引数 {arg}"));
             }
@@ -63,6 +69,12 @@ fn args() -> Result<Args, String> {
             _ => return Err(format!("PR は1つだけ: {arg}")),
         }
     }
+    #[cfg(feature = "capture")]
+    let capture = match capture {
+        Some(dir) => Some(capture::Options { dir, marks }),
+        None if marks.is_empty() => None,
+        None => return Err("--capture-mark には --capture が要る".into()),
+    };
     Ok(Args {
         target: target.ok_or_else(usage)?,
         theme,
@@ -90,15 +102,7 @@ pub fn follow_appearance(window: &mut gpui::Window, setting: ThemeSetting) {
         .detach();
 }
 
-fn setup() -> Result<
-    (
-        Arc<Context>,
-        PrRef,
-        ThemeSetting,
-        Option<std::path::PathBuf>,
-    ),
-    String,
-> {
+fn setup() -> Result<(Arc<Context>, PrRef, ThemeSetting, Option<capture::Options>), String> {
     let args = args()?;
     let dirs = Dirs::from_env().map_err(|e| format!("{e:#}"))?;
     let config = Config::load(&dirs.config_file()).map_err(|e| format!("{e:#}"))?;
