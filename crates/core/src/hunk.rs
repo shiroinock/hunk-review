@@ -5,7 +5,7 @@
 //! the whole range, split by file. The rows are built from the hunks and both versions of the
 //! file in full, so every line outside the hunks is there too: hunks are the unit of the
 //! "viewed" mark, never a unit of what is shown.
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range};
 
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
@@ -481,6 +481,8 @@ pub struct HunkSpan {
     pub key: String,
     /// Which of the hunks with this key in the file it is, from the top.
     pub occurrence: u32,
+    /// How many hunks have this key in the file, including this one.
+    pub count: u32,
 }
 
 /// The whole file as runs of context and change, and the hunks among them. Both the unified
@@ -530,6 +532,7 @@ impl Layout {
     pub fn build(path: &[u8], old: &Text, new: &Text, hunks: &[Hunk]) -> Result<Layout> {
         let mut blocks: Vec<Block> = Vec::new();
         let mut spans: Vec<HunkSpan> = Vec::new();
+        let mut counts = HashMap::new();
         let (mut o, mut n) = (0u32, 0u32);
         let (old_len, new_len) = (old.len() as u32, new.len() as u32);
         let context = |blocks: &mut Vec<Block>, o: &mut u32, n: &mut u32, len: u32| {
@@ -603,7 +606,9 @@ impl Layout {
                 hunk.header()
             );
             let key = hunk_key(path, &dels, &adds);
-            let occurrence = spans.iter().filter(|s| s.key == key).count() as u32;
+            let count = counts.entry(key.clone()).or_insert(0);
+            let occurrence = *count;
+            *count += 1;
             spans.push(HunkSpan {
                 blocks: first..blocks.len(),
                 old_start: hunk.old_start,
@@ -613,7 +618,11 @@ impl Layout {
                 header: hunk.header(),
                 key,
                 occurrence,
+                count: 0,
             });
+        }
+        for span in &mut spans {
+            span.count = counts[&span.key];
         }
         ensure!(
             old_len - o == new_len - n,
@@ -650,6 +659,7 @@ impl Layout {
                 header: format!("@@ -{},{o} +{},{n} @@", o.min(1), n.min(1)),
                 key: hunk_key(path, &dels, &adds),
                 occurrence: 0,
+                count: 1,
             }],
         }
     }
@@ -855,6 +865,7 @@ diff --git a/e b/e\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/e\n\
         assert_whole(&layout, &new, &empty);
         let whole = Layout::whole(b"f", &new, &text("z\n"));
         assert_whole(&whole, &new, &text("z\n"));
+        assert_eq!(whole.hunks[0].count, 1);
     }
 
     #[test]
@@ -864,6 +875,7 @@ diff --git a/e b/e\nnew file mode 100644\nindex 0..1\n--- /dev/null\n+++ b/e\n\
         let hunks = [hunk((1, 3), (1, 2), " - "), hunk((10, 3), (9, 2), " - ")];
         let layout = Layout::build(b"f", &old, &new, &hunks).unwrap();
         assert_eq!(layout.hunks[0].key, layout.hunks[1].key);
+        assert_eq!((layout.hunks[0].count, layout.hunks[1].count), (2, 2));
         assert_eq!(
             (layout.hunks[0].occurrence, layout.hunks[1].occurrence),
             (0, 1)

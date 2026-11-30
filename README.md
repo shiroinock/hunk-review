@@ -2,7 +2,7 @@
 
 GitHub の Pull Request を、手元で自分がレビューするための軽量なデスクトップアプリ。GPUI と [lievre](https://github.com/shiroinock/lievre) の部品で作る。設計は [docs/design.md](docs/design.md)。
 
-いまは段 1(PR を開いて、全ファイルを省略せずに1列の差分で読む)まで。見た印・定義へのジャンプ・コメント・左右の見せ方は、これからの段で足す。
+いまは段 2。PR の全ファイルを省略せずに1列の差分で読み、hunk ごとに見た印を付けられる。定義へのジャンプ・コメント・左右の見せ方は、これからの段で足す。
 
 ## 使い方
 
@@ -15,6 +15,8 @@ nix run github:shiroinock/hunk-review -- 123            # 手元の clone の中
 - `--theme system|paper|ink`:外観。既定は OS に従う(開いたまま切り替わる)。
 - PR の情報は `gh pr view` で取る。gh にログインしておく(`gh auth login`)。
 - 中身は手元の git で読む。キャッシュの clone と PR ごとの worktree を `$XDG_CACHE_HOME/hunk-review/` に作る。手元の clone には触らない。
+- 差分の左の溝で hunk に見た印を付けると、ファイルの一覧とタブに進みが出る。印は `$XDG_STATE_HOME/hunk-review/marks/<host>/<owner>/<repo>/pr-<番号>.json` に保存する。`XDG_STATE_HOME` の既定は `~/.local/state`。
+- push のあとに `再読込` を押すと、新しい head の差分を読み込む。開いたタブはファイルの path で引き継ぎ、中身が変わっていない hunk に見た印が残る。同じ中身の hunk の数が変わったら、その hunk は見ていないに戻る。
 
 ## 設定
 
@@ -43,6 +45,8 @@ nix build                 # 中で cargo test --workspace も流れる
 nix develop -c cargo run -p hunk-review -- owner/repo#123
 nix develop -c cargo run -p hunk-review --features capture -- owner/repo#123 --capture out/   # 画面を PNG に(画面収録の権限は要らない)
 ```
+
+`--capture-mark 0:1` を `--capture` に添えると、0 番目のファイルの 1 番目の hunk に印を付けてから PNG を書き出す。番号は 0 始まりで、`--capture-mark` は何度でも指定できる。最後にファイルごとの進みと PR 全体の進みを標準出力に出す。印を書き換えるのは `--capture-mark` を指定したときだけ。
 
 ## 要件
 

@@ -6,9 +6,11 @@
 //! - [`pr`]: which PR to open, and its facts from `gh pr view`.
 //! - [`repo`]: the cache clone, the fetch, the worktree and the diff, all from local git.
 //! - [`hunk`]: the `-U3` hunks, their keys, and the rows of the whole file around them.
+//! - [`marks`]: the local review marks and their progress in the current diff.
 //! - [`session`]: opening a PR from end to end, and loading one file.
 pub mod config;
 pub mod hunk;
+pub mod marks;
 pub mod pr;
 pub mod proc;
 pub mod repo;

@@ -6,12 +6,12 @@
 use std::ffi::OsString;
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::proc::{Command, Env, Runner};
 
 /// A PR: `github.com/owner/repo#123`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct PrRef {
     pub host: String,
     pub owner: String,
@@ -36,6 +36,19 @@ impl PrRef {
 
     fn new(host: &str, owner: &str, repo: &str, number: &str) -> Result<Self> {
         let repo = repo.strip_suffix(".git").unwrap_or(repo);
+        Self::checked(host, owner, repo, number)
+    }
+
+    pub(crate) fn canonical(&self) -> Result<Self> {
+        Self::checked(
+            &self.host,
+            &self.owner,
+            &self.repo,
+            &self.number.to_string(),
+        )
+    }
+
+    fn checked(host: &str, owner: &str, repo: &str, number: &str) -> Result<Self> {
         if !is_host(host) {
             bail!("host が読めない: {host}");
         }

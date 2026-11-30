@@ -9,14 +9,33 @@ use hunk_review_core::pr::PrRef;
 use hunk_review_core::session::Context;
 
 #[cfg(feature = "capture")]
-pub fn run(dir: PathBuf, session: Arc<Context>, pr: PrRef, cx: &mut App) {
+pub struct Options {
+    pub dir: PathBuf,
+    pub marks: Vec<(usize, usize)>,
+}
+
+#[cfg(not(feature = "capture"))]
+pub type Options = PathBuf;
+
+#[cfg(feature = "capture")]
+pub fn parse_mark(value: &str) -> Result<(usize, usize), String> {
+    let parse = || {
+        let (file, hunk) = value.split_once(':')?;
+        Some((file.parse().ok()?, hunk.parse().ok()?))
+    };
+    parse().ok_or_else(|| format!("--capture-mark が読めない: {value}"))
+}
+
+#[cfg(feature = "capture")]
+pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx: &mut App) {
     use std::time::Duration;
 
     use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, point, px, size};
     use lievre_gpui::core::theme::Mode;
     use lievre_gpui::ui::LievreTheme;
+    use lievre_gpui::ui::unified::UnifiedDiffEvent;
 
-    use crate::review::Review;
+    use crate::review::{Review, State};
 
     std::fs::create_dir_all(&dir).expect("書き出し先を作れない");
     let bounds = Bounds {
@@ -62,11 +81,22 @@ pub fn run(dir: PathBuf, session: Arc<Context>, pr: PrRef, cx: &mut App) {
         };
         wait(cx).await;
         let count = cx.update(|cx| {
-            handle
-                .entity(cx)
-                .map(|r| r.read(cx).file_count())
-                .unwrap_or(0)
+            let Ok(review) = handle.entity(cx) else {
+                return 0;
+            };
+            let review = review.read(cx);
+            if !marks.is_empty()
+                && let State::Failed(error) = &review.state
+            {
+                eprintln!("{error}");
+                std::process::exit(2);
+            }
+            review.file_count()
         });
+        if let Some((file, hunk)) = marks.iter().find(|&&(file, _)| file >= count) {
+            eprintln!("ファイルが無い: {file}:{hunk}");
+            std::process::exit(2);
+        }
         for i in 0..count {
             cx.update(|cx| {
                 if let Ok(review) = handle.entity(cx) {
@@ -74,6 +104,34 @@ pub fn run(dir: PathBuf, session: Arc<Context>, pr: PrRef, cx: &mut App) {
                 }
             });
             wait(cx).await;
+            for &(_, hunk) in marks.iter().filter(|&&(file, _)| file == i) {
+                let emitted = cx.update(|cx| {
+                    let Some(view) = handle.entity(cx).ok().and_then(|r| r.read(cx).shown()) else {
+                        return false;
+                    };
+                    if hunk >= view.read(cx).viewed().len() {
+                        return false;
+                    }
+                    view.update(cx, |_, cx| {
+                        cx.emit(UnifiedDiffEvent::Viewed { hunk, viewed: true })
+                    });
+                    true
+                });
+                if !emitted {
+                    eprintln!("hunk が無い: {i}:{hunk}");
+                    std::process::exit(2);
+                }
+                let error = cx.update(|cx| {
+                    handle
+                        .entity(cx)
+                        .ok()
+                        .and_then(|r| r.read(cx).marks_error())
+                });
+                if let Some(error) = error {
+                    eprintln!("{error}: {i}:{hunk}");
+                    std::process::exit(2);
+                }
+            }
             for mode in [Mode::Paper, Mode::Ink] {
                 cx.update(|cx| {
                     cx.global_mut::<LievreTheme>().0.mode = mode;
@@ -97,9 +155,11 @@ pub fn run(dir: PathBuf, session: Arc<Context>, pr: PrRef, cx: &mut App) {
         }
         cx.update(|cx| {
             if let Ok(review) = handle.entity(cx) {
-                for (what, time) in &review.read(cx).timings {
+                let review = review.read(cx);
+                for (what, time) in &review.timings {
                     println!("{:>7.0} ms  {what}", time.as_secs_f64() * 1000.0);
                 }
+                review.print_progress();
             }
             cx.quit()
         });
@@ -108,7 +168,7 @@ pub fn run(dir: PathBuf, session: Arc<Context>, pr: PrRef, cx: &mut App) {
 }
 
 #[cfg(not(feature = "capture"))]
-pub fn run(_: PathBuf, _: Arc<Context>, _: PrRef, cx: &mut App) {
+pub fn run(_: Options, _: Arc<Context>, _: PrRef, cx: &mut App) {
     eprintln!("--capture は feature capture で作ったときだけ使える(cargo run --features capture)");
     cx.quit();
 }

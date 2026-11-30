@@ -5,6 +5,7 @@ use std::process::Command;
 
 use hunk_review_core::config::Dirs;
 use hunk_review_core::hunk::{LineKind, Status};
+use hunk_review_core::marks::{MarkTarget, Marks, Progress, progress};
 use hunk_review_core::pr::PrInfo;
 use hunk_review_core::proc::Runner;
 use hunk_review_core::repo::{FetchVia, Git, Repo, base_ref, head_ref};
@@ -56,6 +57,8 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin");
     std::fs::create_dir_all(&origin).unwrap();
@@ -67,7 +70,9 @@ fn fixture() -> Fixture {
     write(&origin, "日本.txt", "一\n二\n三\n");
     write(&origin, "crlf.txt", "a\r\nb\r\nc\r\n");
     write(&origin, "no-eol.txt", "x\ny");
-    std::os::unix::fs::symlink("src/a.ts", origin.join("link")).unwrap();
+    symlink("src/a.ts", origin.join("link")).unwrap();
+    symlink("src/a.ts", origin.join("same-content")).unwrap();
+    write(&origin, "mode-only", "no content change\n");
     fixture_git(&origin, &["add", "-A"]);
     fixture_git(&origin, &["commit", "--quiet", "-m", "base"]);
     let fork = fixture_git(&origin, &["rev-parse", "HEAD"]);
@@ -94,6 +99,13 @@ fn fixture() -> Fixture {
     write(&origin, "no-eol.txt", "x\ny\nz");
     std::fs::remove_file(origin.join("link")).unwrap();
     write(&origin, "link", "now a file\n");
+    std::fs::remove_file(origin.join("same-content")).unwrap();
+    write(&origin, "same-content", "src/a.ts");
+    std::fs::set_permissions(
+        origin.join("mode-only"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
     fixture_git(&origin, &["add", "-A"]);
     fixture_git(&origin, &["commit", "--quiet", "-m", "feat"]);
     let head = fixture_git(&origin, &["rev-parse", "HEAD"]);
@@ -168,6 +180,8 @@ fn fetches_diffs_and_lays_out_every_line() {
     assert_eq!(by_path("del.txt").raw.status, Status::Deleted);
     assert_eq!(by_path("added.txt").raw.status, Status::Added);
     assert_eq!(by_path("link").raw.status, Status::TypeChanged);
+    assert_eq!(by_path("same-content").raw.status, Status::TypeChanged);
+    assert_eq!(by_path("mode-only").raw.status, Status::Modified);
     assert!(by_path("bin.dat").binary);
     // .gitattributes from the PR is not read: a.ts has its two hunks, crlf.txt is text.
     assert_eq!(by_path("src/a.ts").hunks.len(), 2);
@@ -223,6 +237,13 @@ fn fetches_diffs_and_lays_out_every_line() {
         if change.path() == "link" {
             assert_eq!(old.line(0), "src/a.ts");
             assert_eq!(layout.hunks.len(), 1);
+        }
+        if change.path() == "same-content" {
+            assert_eq!(old.bytes, new.bytes);
+            assert_eq!(layout.hunks.len(), 1);
+        }
+        if change.path() == "mode-only" {
+            assert!(layout.hunks.is_empty());
         }
     }
 
@@ -333,6 +354,149 @@ fn a_fast_forward_push_is_noticed_too() {
     repo.fetch(&runner, &git, &url, 1, "main", FetchVia::Anonymous)
         .unwrap();
     assert!(repo.check_fetched(&runner, &git, &f.info).is_err());
+}
+
+#[test]
+fn carries_only_matching_marks_across_push_and_rebase() {
+    let mut f = fixture();
+    let path = "review.txt";
+    let contents = |review: bool, pushed: bool, rebased: bool, duplicated: bool| {
+        numbered(100, |i| {
+            let line = match i {
+                2 if pushed => "const line2 = 2;\ninserted above the first marked hunk",
+                11 if rebased => "context changed on main",
+                12 if review => "stable edit",
+                21 if duplicated => "repeat edited",
+                30 | 45 if review => "repeat edited",
+                21 | 30 | 45 => "repeat original",
+                58 if pushed => "changed again",
+                58 if review => "first change",
+                72 | 84 if review => "another edit",
+                78 if pushed => "joins two hunks",
+                97 if pushed => "brand new hunk",
+                _ => return None,
+            };
+            Some(line.into())
+        })
+    };
+    let commit = |text, message| {
+        write(&f.origin, path, text);
+        fixture_git(&f.origin, &["add", "--", path]);
+        fixture_git(&f.origin, &["commit", "--quiet", "-m", message]);
+        fixture_git(&f.origin, &["rev-parse", "HEAD"])
+    };
+    f.info.base_ref_oid = commit(contents(false, false, false, false), "base for review");
+    fixture_git(&f.origin, &["switch", "--quiet", "-c", "review"]);
+    f.info.head_ref_oid = commit(contents(true, false, false, false), "initial review");
+    git_update(&f.origin, &f.info.head_ref_oid);
+
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let pr = hunk_review_core::pr::parse("example.com/o/r#1", || unreachable!()).unwrap();
+    let repo = Repo::ensure(&runner, &git, &Repo::path(&f.dirs, &pr)).unwrap();
+    let url = format!("file://{}", f.origin.display());
+    let open = |info: &PrInfo| {
+        repo.fetch(&runner, &git, &url, 1, "main", FetchVia::Anonymous)
+            .unwrap();
+        repo.check_fetched(&runner, &git, info).unwrap();
+        let base = repo
+            .merge_base(&runner, &git, &info.base_ref_oid, &info.head_ref_oid)
+            .unwrap();
+        let files = repo.diff(&runner, &git, &base, &info.head_ref_oid).unwrap();
+        let change = files.iter().find(|file| file.path() == path).unwrap();
+        let FileView::Text { old, layout, .. } = load_file(&runner, &git, &repo, change).unwrap()
+        else {
+            panic!("{path} が 2 進");
+        };
+        (old, layout.hunks)
+    };
+    let (_, first) = open(&f.info);
+    assert_eq!(first.len(), 6);
+    assert_eq!(first[1].key, first[2].key);
+    assert_eq!((first[1].occurrence, first[2].occurrence), (0, 1));
+    let mut marks = Marks::load(&f.dirs, &pr).unwrap();
+    for (i, span) in first.iter().enumerate() {
+        if i != 2 {
+            marks
+                .set(MarkTarget::new(path, span), true, &f.info.head_ref_oid)
+                .unwrap();
+        }
+    }
+    let marks = Marks::load(&f.dirs, &pr).unwrap();
+    assert_eq!(
+        progress(&marks, path, &first),
+        Progress {
+            viewed: 5,
+            total: 6
+        }
+    );
+
+    let pushed = commit(contents(true, true, false, false), "push");
+    git_update(&f.origin, &pushed);
+    f.info.head_ref_oid = pushed.clone();
+    let (_, changed) = open(&f.info);
+    assert_eq!(changed.len(), 7);
+    assert_eq!(changed[1].key, first[0].key);
+    assert_eq!(changed[1].old_start, first[0].old_start);
+    assert_eq!(changed[1].new_start, first[0].new_start + 1);
+    assert_ne!(changed[4].key, first[3].key);
+    assert_ne!(changed[5].key, first[4].key);
+    assert_ne!(changed[5].key, first[5].key);
+    assert!(changed[5].old_len > first[4].old_len + first[5].old_len);
+    let viewed = |hunks: &[hunk_review_core::hunk::HunkSpan]| {
+        let marks = Marks::load(&f.dirs, &pr).unwrap();
+        hunks
+            .iter()
+            .map(|span| marks.is_viewed(&MarkTarget::new(path, span)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        viewed(&changed),
+        [false, true, true, false, false, false, false]
+    );
+    // A mark for a replaced or merged hunk stays on disk.
+    let marks = Marks::load(&f.dirs, &pr).unwrap();
+    for i in [3, 4, 5] {
+        assert!(marks.is_viewed(&MarkTarget::new(path, &first[i])));
+    }
+
+    fixture_git(&f.origin, &["switch", "--quiet", "main"]);
+    f.info.base_ref_oid = commit(contents(false, false, true, false), "new context on main");
+    fixture_git(&f.origin, &["switch", "--quiet", "-c", "rebased"]);
+    f.info.head_ref_oid = commit(contents(true, true, true, false), "rebased review");
+    git_update(&f.origin, &f.info.head_ref_oid);
+    let (old, rebased) = open(&f.info);
+    assert!(!repo.contains(&runner, &git, &pushed, &head_ref(1)));
+    assert_eq!(old.line(10), "context changed on main");
+    assert_eq!(rebased[1].key, changed[1].key);
+    assert_eq!(viewed(&rebased), viewed(&changed));
+
+    f.info.head_ref_oid = commit(contents(true, true, true, true), "add an earlier duplicate");
+    git_update(&f.origin, &f.info.head_ref_oid);
+    let (_, duplicated) = open(&f.info);
+    let marks = Marks::load(&f.dirs, &pr).unwrap();
+    let duplicates: Vec<_> = duplicated
+        .iter()
+        .filter(|span| span.key == first[1].key)
+        .collect();
+    assert!(duplicates[0].old_start < first[1].old_start);
+    assert_eq!(
+        duplicates
+            .iter()
+            .map(|span| (span.occurrence, span.count))
+            .collect::<Vec<_>>(),
+        [(0, 3), (1, 3), (2, 3)]
+    );
+    assert!(
+        duplicates
+            .iter()
+            .all(|span| !marks.is_viewed(&MarkTarget::new(path, span)))
+    );
+    assert!(marks.is_viewed(&MarkTarget::new(path, &first[1])));
+    assert_eq!(
+        viewed(&duplicated),
+        [false, true, false, false, false, false, false, false]
+    );
 }
 
 #[test]
