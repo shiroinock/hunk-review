@@ -26,6 +26,26 @@ pub fn parse_mark(value: &str) -> Result<(usize, usize), String> {
     parse().ok_or_else(|| format!("--capture-mark が読めない: {value}"))
 }
 
+#[cfg(any(feature = "capture", test))]
+fn validate_marks(
+    marks: &[(usize, usize)],
+    hunk_counts: &[Option<usize>],
+    marks_error: Option<&str>,
+) -> Result<(), String> {
+    if let Some(&(file, hunk)) = marks.iter().find(|&&(file, _)| file >= hunk_counts.len()) {
+        return Err(format!("ファイルが無い: {file}:{hunk}"));
+    }
+    for &(file, hunk) in marks {
+        if hunk_counts[file].is_none_or(|count| hunk >= count) {
+            return Err(format!("hunk が無い: {file}:{hunk}"));
+        }
+    }
+    if let (Some(&(file, hunk)), Some(error)) = (marks.first(), marks_error) {
+        return Err(format!("{error}: {file}:{hunk}"));
+    }
+    Ok(())
+}
+
 #[cfg(feature = "capture")]
 pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx: &mut App) {
     use std::time::Duration;
@@ -33,7 +53,6 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
     use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, point, px, size};
     use lievre_gpui::core::theme::Mode;
     use lievre_gpui::ui::LievreTheme;
-    use lievre_gpui::ui::unified::UnifiedDiffEvent;
 
     use crate::review::{Review, State};
 
@@ -80,23 +99,31 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
             println!("{}", path.display());
         };
         wait(cx).await;
-        let count = cx.update(|cx| {
+        let count = cx.update(|cx| -> Result<usize, String> {
             let Ok(review) = handle.entity(cx) else {
-                return 0;
+                validate_marks(&marks, &[], None)?;
+                return Ok(0);
             };
-            let review = review.read(cx);
+            let current = review.read(cx);
             if !marks.is_empty()
-                && let State::Failed(error) = &review.state
+                && let State::Failed(error) = &current.state
             {
-                eprintln!("{error}");
-                std::process::exit(2);
+                return Err(error.to_string());
             }
-            review.file_count()
+            let counts = current.capture_hunk_counts();
+            validate_marks(&marks, &counts, current.marks_error())?;
+            for (file, hunk) in marks {
+                review.update(cx, |review, cx| review.save_mark(file, hunk, true, cx));
+                if let Some(error) = review.read(cx).marks_error() {
+                    return Err(format!("{error}: {file}:{hunk}"));
+                }
+            }
+            Ok(counts.len())
         });
-        if let Some((file, hunk)) = marks.iter().find(|&&(file, _)| file >= count) {
-            eprintln!("ファイルが無い: {file}:{hunk}");
+        let count = count.unwrap_or_else(|error| {
+            eprintln!("{error}");
             std::process::exit(2);
-        }
+        });
         for i in 0..count {
             cx.update(|cx| {
                 if let Ok(review) = handle.entity(cx) {
@@ -104,34 +131,6 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
                 }
             });
             wait(cx).await;
-            for &(_, hunk) in marks.iter().filter(|&&(file, _)| file == i) {
-                let emitted = cx.update(|cx| {
-                    let Some(view) = handle.entity(cx).ok().and_then(|r| r.read(cx).shown()) else {
-                        return false;
-                    };
-                    if hunk >= view.read(cx).viewed().len() {
-                        return false;
-                    }
-                    view.update(cx, |_, cx| {
-                        cx.emit(UnifiedDiffEvent::Viewed { hunk, viewed: true })
-                    });
-                    true
-                });
-                if !emitted {
-                    eprintln!("hunk が無い: {i}:{hunk}");
-                    std::process::exit(2);
-                }
-                let error = cx.update(|cx| {
-                    handle
-                        .entity(cx)
-                        .ok()
-                        .and_then(|r| r.read(cx).marks_error())
-                });
-                if let Some(error) = error {
-                    eprintln!("{error}: {i}:{hunk}");
-                    std::process::exit(2);
-                }
-            }
             for mode in [Mode::Paper, Mode::Ink] {
                 cx.update(|cx| {
                     cx.global_mut::<LievreTheme>().0.mode = mode;
@@ -171,4 +170,36 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
 pub fn run(_: Options, _: Arc<Context>, _: PrRef, cx: &mut App) {
     eprintln!("--capture は feature capture で作ったときだけ使える(cargo run --features capture)");
     cx.quit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_marks;
+
+    #[test]
+    fn preflight_checks_every_mark() {
+        let counts = [Some(2), Some(1), None, Some(0)];
+        assert_eq!(validate_marks(&[(0, 1), (1, 0)], &counts, None), Ok(()));
+        for (file, hunk, error) in [
+            (4, 0, "ファイルが無い: 4:0"),
+            (1, 1, "hunk が無い: 1:1"),
+            (2, 0, "hunk が無い: 2:0"),
+            (3, 0, "hunk が無い: 3:0"),
+        ] {
+            assert_eq!(
+                validate_marks(&[(0, 1), (file, hunk)], &counts, None),
+                Err(error.into())
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_checks_marks_load_before_writing() {
+        let error = Some("見た印の読込失敗");
+        assert_eq!(
+            validate_marks(&[(0, 0)], &[Some(1)], error),
+            Err("見た印の読込失敗: 0:0".into())
+        );
+        assert_eq!(validate_marks(&[], &[Some(1)], error), Ok(()));
+    }
 }

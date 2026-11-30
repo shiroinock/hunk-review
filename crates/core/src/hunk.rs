@@ -346,6 +346,11 @@ pub struct FileChange {
 }
 
 impl FileChange {
+    /// Whether a change without patch hunks needs one hunk covering the whole file.
+    pub fn needs_whole_hunk(&self, contents_differ: impl FnOnce() -> bool) -> bool {
+        self.hunks.is_empty() && (self.raw.status == Status::TypeChanged || contents_differ())
+    }
+
     /// The path, for showing (invalid UTF-8 replaced).
     pub fn path(&self) -> String {
         String::from_utf8_lossy(self.raw.path()).into_owned()

@@ -10,6 +10,7 @@
 mod capture;
 mod review;
 mod review_progress;
+mod scroll_anchor;
 
 use std::sync::Arc;
 

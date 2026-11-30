@@ -187,6 +187,19 @@ fn fetches_diffs_and_lays_out_every_line() {
     assert_eq!(by_path("src/a.ts").hunks.len(), 2);
     assert!(!by_path("crlf.txt").binary);
 
+    // Changed contents with no patch hunks still get one hunk covering both sides.
+    let mut without_hunks = by_path("src/a.ts").clone();
+    without_hunks.hunks.clear();
+    let FileView::Text {
+        old, new, layout, ..
+    } = load_file(&runner, &git, &repo, &without_hunks).unwrap()
+    else {
+        panic!("expected text for src/a.ts");
+    };
+    assert_ne!(old.bytes, new.bytes);
+    assert_eq!(layout.hunks.len(), 1);
+    assert_eq!(layout.rows().len(), old.len() + new.len());
+
     for change in &files {
         let view = load_file(&runner, &git, &repo, change).unwrap();
         let FileView::Text {

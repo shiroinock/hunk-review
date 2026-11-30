@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 
 use crate::config::{Config, Dirs, FetchAuth};
-use crate::hunk::{FileChange, Layout, Status, Text};
+use crate::hunk::{FileChange, Layout, Text};
 use crate::pr::{self, Gh, PrInfo, PrRef};
 use crate::proc::{Command, Runner};
 use crate::repo::{FetchVia, Git, Repo};
@@ -148,9 +148,7 @@ pub fn load_file(runner: &Runner, git: &Git, repo: &Repo, change: &FileChange) -
     if change.binary || old.is_binary() || new.is_binary() {
         return Ok(FileView::Binary);
     }
-    let layout = if change.hunks.is_empty()
-        && (raw.status == Status::TypeChanged || old.bytes != new.bytes)
-    {
+    let layout = if change.needs_whole_hunk(|| old.bytes != new.bytes) {
         Layout::whole(raw.path(), &old, &new)
     } else {
         Layout::build(raw.path(), &old, &new, &change.hunks)
