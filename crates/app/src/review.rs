@@ -16,6 +16,7 @@ use lievre_gpui::core::diff::{FileDiff, Hunk, Kind, Row};
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{space, text, weight};
 use lievre_gpui::ui::button::Button;
+use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
 use lievre_gpui::ui::tabs::{Tab, Tabs};
 use lievre_gpui::ui::text::{Heading, HeadingSize};
@@ -25,6 +26,7 @@ use lievre_gpui::ui::{ActiveTheme, hsla, mono, sans};
 use crate::review_progress::{
     FileProgress, Hunks, mark_target, pending_order, restore_tabs, total_label,
 };
+use crate::scroll_anchor::ScrollAnchor;
 
 /// One file's body.
 pub enum FileState {
@@ -44,6 +46,7 @@ pub struct Ready {
     /// The file shown (an index into `opened.files`).
     pub selected: Option<usize>,
     pub files: HashMap<usize, FileState>,
+    scroll_anchors: HashMap<Vec<u8>, Arc<ScrollAnchor>>,
     progress: Vec<FileProgress>,
     scanning: bool,
     marks: Option<Marks>,
@@ -51,6 +54,31 @@ pub struct Ready {
 }
 
 impl Ready {
+    fn take_scroll_anchors(
+        &mut self,
+        opened: &Opened,
+        tabs: &[usize],
+        cx: &Context<Review>,
+    ) -> HashMap<Vec<u8>, Arc<ScrollAnchor>> {
+        // Keep unapplied anchors if a tab was not rebuilt before the next reload.
+        let mut anchors = std::mem::take(&mut self.scroll_anchors);
+        for &index in &self.tabs {
+            if let Some(FileState::Shown { view, .. }) = self.files.get(&index) {
+                let view = view.read(cx);
+                let scroll = view.scroll.0.borrow();
+                let top = scroll.deferred_scroll_to_item.map_or_else(
+                    || (-f32::from(scroll.base_handle.offset().y) / ROW) as usize,
+                    |item| item.item_index,
+                );
+                let path = self.opened.files[index].raw.path().to_vec();
+                anchors.insert(path, Arc::new(ScrollAnchor::new(&view.diff().rows, top)));
+            }
+        }
+        tabs.iter()
+            .filter_map(|&index| anchors.remove_entry(opened.files[index].raw.path()))
+            .collect()
+    }
+
     fn viewed(&self, index: usize) -> Vec<bool> {
         let path = self.opened.files[index].path();
         self.progress[index]
@@ -115,6 +143,7 @@ enum Loaded {
         hunks: Vec<HunkSpan>,
         /// Syntax colors of base and of head, by line.
         spans: Option<SyntaxSpans>,
+        top: Option<usize>,
     },
 }
 
@@ -217,14 +246,21 @@ impl Review {
                 this.reloading = false;
                 match result {
                     Ok(opened) => {
-                        let (tabs, selected) = match &this.state {
-                            State::Ready(ready) => restore_tabs(
-                                &ready.opened.files,
-                                &opened.files,
-                                &ready.tabs,
-                                ready.selected,
-                            ),
-                            _ => restore_tabs(&[], &opened.files, &[], None),
+                        let (tabs, selected, scroll_anchors) = match &mut this.state {
+                            State::Ready(ready) => {
+                                let (tabs, selected) = restore_tabs(
+                                    &ready.opened.files,
+                                    &opened.files,
+                                    &ready.tabs,
+                                    ready.selected,
+                                );
+                                let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
+                                (tabs, selected, scroll_anchors)
+                            }
+                            _ => {
+                                let (tabs, selected) = restore_tabs(&[], &opened.files, &[], None);
+                                (tabs, selected, HashMap::new())
+                            }
                         };
                         // Read at the swap, after any clicks on the still-visible previous head.
                         let marks = match Marks::load(&this.session.dirs, &this.pr) {
@@ -248,6 +284,7 @@ impl Review {
                             tabs,
                             selected,
                             files: HashMap::new(),
+                            scroll_anchors,
                             progress,
                             scanning: !order.is_empty(),
                             marks,
@@ -360,6 +397,10 @@ impl Review {
             return;
         }
         ready.files.insert(index, FileState::Loading);
+        let anchor = ready
+            .scroll_anchors
+            .get(ready.opened.files[index].raw.path())
+            .cloned();
         let opened = ready.opened.clone();
         let session = self.session.clone();
         let generation = self.generation;
@@ -377,6 +418,7 @@ impl Review {
                     long_lines,
                 } => {
                     let diff = file_diff(&layout, &old, &new);
+                    let top = anchor.map(|anchor| anchor.restore(&diff.rows));
                     let spans = (!long_lines)
                         .then(|| Language::from_path(&change.path()))
                         .flatten()
@@ -391,6 +433,7 @@ impl Review {
                         diff,
                         hunks: layout.hunks,
                         spans,
+                        top,
                     }
                 }
             })
@@ -410,8 +453,16 @@ impl Review {
                         ready.resolve_hunks(index, Hunks::Binary);
                         FileState::Binary
                     }
-                    Ok(Loaded::Diff { diff, hunks, spans }) => {
+                    Ok(Loaded::Diff {
+                        diff,
+                        hunks,
+                        spans,
+                        top,
+                    }) => {
                         ready.resolve_hunks(index, Hunks::Known(hunks));
+                        ready
+                            .scroll_anchors
+                            .remove(ready.opened.files[index].raw.path());
                         let viewed = ready.viewed(index);
                         let view = cx.new(|cx| {
                             let mut view = UnifiedDiff::new(diff, cx);
@@ -419,6 +470,9 @@ impl Review {
                             view.set_viewed(viewed, cx);
                             if let Some((base, head)) = spans {
                                 view.set_spans(base, head, cx);
+                            }
+                            if let Some(top) = top {
+                                view.scroll_to_line(top, cx);
                             }
                             view
                         });
@@ -445,7 +499,13 @@ impl Review {
         .detach();
     }
 
-    fn save_mark(&mut self, index: usize, hunk: usize, viewed: bool, cx: &mut Context<Self>) {
+    pub(crate) fn save_mark(
+        &mut self,
+        index: usize,
+        hunk: usize,
+        viewed: bool,
+        cx: &mut Context<Self>,
+    ) {
         let State::Ready(ready) = &mut self.state else {
             return;
         };
@@ -497,12 +557,20 @@ impl Review {
         }
     }
 
-    #[cfg_attr(not(feature = "capture"), allow(dead_code))]
-    pub fn file_count(&self) -> usize {
-        match &self.state {
-            State::Ready(ready) => ready.opened.files.len(),
-            _ => 0,
-        }
+    #[cfg(feature = "capture")]
+    pub fn capture_hunk_counts(&self) -> Vec<Option<usize>> {
+        let State::Ready(ready) = &self.state else {
+            return Vec::new();
+        };
+        ready
+            .progress
+            .iter()
+            .enumerate()
+            .map(|(i, file)| match ready.files.get(&i) {
+                Some(FileState::Failed(_)) => None,
+                _ => file.hunks.spans().map(<[HunkSpan]>::len),
+            })
+            .collect()
     }
 
     /// The selected file's diff, when it is shown (for --capture).

@@ -1,7 +1,7 @@
 //! Review decisions shared by the window and capture.
 use std::collections::HashMap;
 
-use hunk_review_core::hunk::{FileChange, HunkSpan, Status};
+use hunk_review_core::hunk::{FileChange, HunkSpan};
 use hunk_review_core::marks::{self, MarkTarget, Marks, Progress};
 
 pub enum Hunks {
@@ -34,8 +34,7 @@ impl FileProgress {
         let hunks = if change.binary {
             Hunks::Binary
         } else if change.hunks.is_empty()
-            && change.raw.old_oid == change.raw.new_oid
-            && change.raw.status != Status::TypeChanged
+            && !change.needs_whole_hunk(|| change.raw.old_oid != change.raw.new_oid)
         {
             Hunks::Known(Vec::new())
         } else {
@@ -129,7 +128,7 @@ pub fn restore_tabs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hunk_review_core::hunk::{Mode, RawEntry, Status};
+    use hunk_review_core::hunk::{Hunk, LineKind, Mode, RawEntry, Status};
 
     fn file(path: &[u8]) -> FileChange {
         FileChange {
@@ -231,6 +230,38 @@ mod tests {
         assert_eq!(pending_order(&files), [2, 5, 0, 4, 6]);
         assert_eq!(files[3].count, Some(Progress::default()));
         assert_eq!(files[3].label(), None);
+    }
+
+    #[test]
+    fn waits_for_text_hunks_when_the_type_or_object_id_changes() {
+        let mut change = file(b"path");
+        change.raw.new_mode = Mode(0o100755);
+        assert!(matches!(
+            FileProgress::new(&change, None).hunks,
+            Hunks::Known(spans) if spans.is_empty()
+        ));
+        change.raw.status = Status::TypeChanged;
+        assert!(matches!(
+            FileProgress::new(&change, None).hunks,
+            Hunks::Pending(0)
+        ));
+        change.raw.status = Status::Modified;
+        change.raw.new_oid = "different".into();
+        assert!(matches!(
+            FileProgress::new(&change, None).hunks,
+            Hunks::Pending(0)
+        ));
+        change.hunks.push(Hunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 1,
+            new_len: 1,
+            lines: vec![LineKind::Del, LineKind::Add],
+        });
+        assert!(matches!(
+            FileProgress::new(&change, None).hunks,
+            Hunks::Pending(1)
+        ));
     }
 
     #[test]
