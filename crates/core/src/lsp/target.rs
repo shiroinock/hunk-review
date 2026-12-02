@@ -1,5 +1,6 @@
 //! Resolves definition locations without taking a path outside the worktree.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -143,14 +144,14 @@ fn dependency(path: &Path) -> bool {
     path.parent().is_some_and(|parent| {
         let mut vendor = false;
         for part in parent.iter() {
-            if matches!(
-                part.to_str(),
-                Some("node_modules" | ".bundle" | ".ruby-lsp")
-            ) || (vendor && part == "bundle")
+            if ["node_modules", ".bundle", ".ruby-lsp"]
+                .iter()
+                .any(|dir| part.eq_ignore_ascii_case(OsStr::new(dir)))
+                || (vendor && part.eq_ignore_ascii_case(OsStr::new("bundle")))
             {
                 return true;
             }
-            vendor = part == "vendor";
+            vendor = part.eq_ignore_ascii_case(OsStr::new("vendor"));
         }
         false
     })
@@ -236,6 +237,7 @@ mod tests {
         for path in [
             "node_modules/a/index.js",
             "sub/vendor/bundle/a.rb",
+            "Vendor/Bundle/x.rb",
             "sub/.bundle/a.rb",
             ".ruby-lsp/a.rb",
         ] {

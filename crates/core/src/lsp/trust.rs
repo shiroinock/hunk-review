@@ -117,6 +117,7 @@ fn dependency_definition(path: &str) -> bool {
             | ".node-version"
             | "mise.toml"
             | ".mise.toml"
+            | ".rtx.toml"
             | ".envrc"
             | "package.json"
             | "package-lock.json"
@@ -136,16 +137,20 @@ fn dependency_definition(path: &str) -> bool {
         || name.starts_with("gems.")
         || name.ends_with(".gemfile")
         || name.ends_with(".gemspec")
+        || ((name.starts_with("mise.") || name.starts_with(".mise.")) && name.ends_with(".toml"))
         || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
         || (name.starts_with(".rubocop") && name.ends_with(".yml"))
         || dirs.split('/').any(|dir| {
             matches!(dir, "gemfiles" | ".bundle" | ".mise" | ".ruby-lsp")
                 || (dir == "ruby_lsp" && name == "addon.rb")
+                || (dir == "mise" && name == "config.toml")
         })
-        || Path::new(dirs)
-            .ancestors()
-            .any(|dir| dir.ends_with("vendor/cache") || dir.ends_with("vendor/bundle"))
+        || Path::new(dirs).ancestors().any(|dir| {
+            dir.ends_with("vendor/cache")
+                || dir.ends_with("vendor/bundle")
+                || dir.ends_with(".config/mise")
+        })
         || Path::new(&path).ancestors().any(|part| {
             TYPESCRIPT_SDK_DIRS
                 .iter()
@@ -203,6 +208,15 @@ mod tests {
             "pkg/.NODE-VERSION",
             "mise.toml",
             "pkg/.mise.toml",
+            "mise.local.toml",
+            "pkg/.MISE.LOCAL.TOML",
+            "pkg/Mise.production.toml",
+            ".mise.development.toml",
+            "pkg/.config/mise.toml",
+            "pkg/.CONFIG/MISE/conf.d/production.toml",
+            "pkg/MISE/config.toml",
+            "mise/sub/config.toml",
+            "pkg/.RTX.toml",
             "sub/.MISE/tasks/setup",
             "pkg/.envrc",
             "node_modules/typescript/lib/tsserver.js",
@@ -227,6 +241,12 @@ mod tests {
                     "pkg/.vscode/pnpify-other/index.js".into(),
                     ".vscode/settings.json".into(),
                     "pkg/.mise-other/tasks/setup".into(),
+                    "pkg/.config/mise-other/tasks/setup".into(),
+                    "pkg/.config-other/mise/tasks/setup".into(),
+                    "pkg/mise-other/config.toml".into(),
+                    "pkg/mise/other.toml".into(),
+                    "pkg/mise.production.json".into(),
+                    "pkg/not-mise.production.toml".into(),
                     "pkg/.bundle-other/plugin/index".into(),
                     "pkg/gemfiles-other/dependencies.rb".into(),
                     "pkg/vendor/cache-other/library.gem".into(),

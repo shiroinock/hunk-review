@@ -497,18 +497,19 @@ fn read_document(worktree: &Path, path: &Path) -> Result<Document> {
 
 impl Server {
     fn watched_files_changed(&mut self, root: &Path, changes: Vec<FileEvent>) -> Result<()> {
-        self.client.did_change_watched_files(changes)?;
+        let mut result = self.client.did_change_watched_files(changes);
         let paths: Vec<_> = self.documents.keys().cloned().collect();
         for path in paths {
-            match read_document(root, &path) {
+            let sent = match read_document(root, &path) {
                 Ok(document) => {
                     let (_, id) = language_id(&path).expect("open document language");
-                    self.open(&path, id, document)?;
+                    self.open(&path, id, document)
                 }
-                Err(_) => self.close(&path)?,
-            }
+                Err(_) => self.close(&path),
+            };
+            result = result.and(sent);
         }
-        Ok(())
+        result
     }
 
     fn open(&mut self, path: &Path, language_id: &str, document: Document) -> Result<()> {
@@ -534,6 +535,47 @@ impl Server {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+
+    #[test]
+    fn watched_changes_attempt_all_document_updates_when_sends_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let runner = Runner::with(None, &[], root.clone(), None);
+        let command = Command::new("fake LSP", PathBuf::from("/bin/sh"))
+            .args(["-c", "while IFS= read -r line; do :; done"]);
+        let (outgoing, messages) = mpsc::channel();
+        let mut server = Server {
+            client: Client::with_test_writer(&runner, &command, outgoing).unwrap(),
+            documents: BTreeMap::new(),
+            restarted: false,
+            refresh_dependencies: false,
+        };
+        let changed = Path::new("a.rb");
+        let deleted = Path::new("b.rb");
+        for path in [changed, deleted] {
+            fs::write(root.join(path), "before\n").unwrap();
+            let document = read_document(&root, path).unwrap();
+            server.open(path, "ruby", document).unwrap();
+        }
+        fs::write(root.join(changed), "after\n").unwrap();
+        fs::remove_file(root.join(deleted)).unwrap();
+        drop(messages);
+
+        let changes = vec![
+            FileEvent::new(
+                file_uri(&root.join(changed)).unwrap(),
+                crate::lsp::FileChangeType::CHANGED,
+            ),
+            FileEvent::new(
+                file_uri(&root.join(deleted)).unwrap(),
+                crate::lsp::FileChangeType::DELETED,
+            ),
+        ];
+        let error = server.watched_files_changed(&root, changes).unwrap_err();
+        assert_eq!(error.to_string(), "言語サーバーが終了した");
+        // Each attempted close removes its document, even when the notification fails.
+        assert!(server.documents.is_empty());
+    }
 
     #[test]
     fn watched_changes_reach_typescript_when_the_ruby_send_fails() {

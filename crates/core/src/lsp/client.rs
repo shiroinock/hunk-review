@@ -271,7 +271,7 @@ impl Client {
             if reply.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
-            if let Some(error) = reply.get("error") {
+            if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
                 let message = error.get("message").and_then(Value::as_str).unwrap_or("");
                 bail!("LSP {method} が失敗した: {}", redact(message));
             }

@@ -281,6 +281,34 @@ fn failed_checkout_keeps_ruby_untrusted_until_a_successful_checkout() {
 }
 
 #[test]
+fn definition_accepts_a_result_with_a_null_error() {
+    let f = Fixture::new();
+    f.write("a.rb", "foo\n");
+    let uri = file_uri(&f.worktree.join("a.rb")).unwrap();
+    let result = json!({
+        "uri": uri,
+        "range": {
+            "start": { "line": 0, "character": 0 },
+            "end": { "line": 0, "character": 3 },
+        },
+    });
+    let reply = format!(
+        r#"result={}; send "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result,\"error\":null}}"; continue"#,
+        quote(&result.to_string()),
+    );
+    f.server("ruby-lsp", None, ":", &reply);
+    let mut manager = f.manager(&f.input(true, false, &[]));
+    assert_eq!(
+        manager.definition("a.rb", 0, 0).unwrap(),
+        [Target::InRepo {
+            path: "a.rb".into(),
+            line: 0,
+            character: 0,
+        }],
+    );
+}
+
+#[test]
 fn watched_changes_resend_open_documents() {
     let f = Fixture::new();
     f.write("a.rb", "foo\n");
