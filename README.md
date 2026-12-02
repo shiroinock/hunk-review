@@ -64,6 +64,8 @@ GitHub の小さな公開リポジトリに、定義を呼ぶ行を変えた PR 
 
 worktree は `${XDG_CACHE_HOME:-$HOME/.cache}/hunk-review/worktrees` の下にある。これらの手順には GitHub や依存の取得先への接続が要るため、`nix flake check` には入れない。
 
+窓なしの確かめ(実物の言語サーバーで、完了の条件を試験で見る):`ruby-lsp`・`ruby`・`bundle`・`typescript-language-server` と、`HUNK_REVIEW_TSSERVER`(`tsserver.js` の path)を PATH と環境に置いて `cargo test -p hunk-review-core --test lsp --test lsp_real` と `cargo test -p hunk-review a_press_jumps`。道具が無いと skip する(`nix build` の中では skip)。`lsp_real` は、信頼しない・フォーク・依存の定義や ruby-lsp の add-on を変える PR・push で変えたときに、`ruby-lsp` と `bundle` が一度も起きず、worktree の add-on が読まれないこと(信頼したときは読まれる対照つき)を、PATH の先頭に置いた記録つきの shim で見る。
+
 ### 限界
 
 - symlink の下にある PR ファイルへの定義ジャンプは、実体のパスで判定するため PR 外のタブで開くことがある。

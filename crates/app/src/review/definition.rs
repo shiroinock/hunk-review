@@ -833,4 +833,106 @@ mod tests {
         assert_eq!((press.line, press.col), (3, 4));
         assert!(Press::new(3, 2, "aあ").is_none());
     }
+
+    /// Stage 3's completion condition, without a window: a press (line and byte column) becomes
+    /// a UTF-16 position, a real typescript-language-server answers, `route_reply` picks the
+    /// tab, and the history takes the way back. Skips without the server on PATH.
+    #[test]
+    fn a_press_jumps_to_a_definition_in_the_repo_and_back() {
+        use crate::diff_mode::tests::TempDir;
+        use hunk_review_core::config::{Config, Dirs};
+        use hunk_review_core::lsp::{LspManager, Target, TrustInput};
+        use hunk_review_core::proc::Runner;
+
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs_tmp = TempDir::new();
+        let dirs = Dirs {
+            cache: dirs_tmp.0.join("cache"),
+            state: dirs_tmp.0.join("state"),
+            config: dirs_tmp.0.join("config"),
+        };
+        let worktree = dirs.worktrees().join("pr-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(dirs.empty()).unwrap();
+        let runner = Runner::with(Some(&path), &[dirs.cache.clone()], dirs.empty(), None);
+        if runner.resolve("typescript-language-server").is_err()
+            || !std::env::var_os("HUNK_REVIEW_TSSERVER")
+                .is_some_and(|tsserver| Path::new(&tsserver).is_file())
+        {
+            println!("skip: typescript-language-server か HUNK_REVIEW_TSSERVER が無い");
+            return;
+        }
+        std::fs::write(
+            worktree.join("tsconfig.json"),
+            r#"{"compilerOptions":{"module":"commonjs"}}"#,
+        )
+        .unwrap();
+        // 'あ' is 3 UTF-8 bytes and 1 UTF-16 unit: the byte column must be converted.
+        let line = "const あ = value();";
+        std::fs::write(
+            worktree.join("a.ts"),
+            format!("import {{ value }} from './b';\n{line}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join("b.ts"),
+            "export function value() { return 42; }\n",
+        )
+        .unwrap();
+        let byte = line.find("value").unwrap() + 2;
+        let press = Press::new(1, byte, line).unwrap();
+        assert_eq!(press.col, "const あ = va".chars().count() as u32);
+
+        let changed = ["a.ts".to_string()];
+        let input = TrustInput {
+            base: ("github.com", "o", "r"),
+            trusted_repos: &[],
+            is_cross_repository: false,
+            changed_paths: &changed,
+            changed_symlinks: &[],
+        };
+        let mut manager =
+            LspManager::new(&runner, &worktree, &dirs, &Config::default(), &input).unwrap();
+        let expected = Target::InRepo {
+            path: "b.ts".into(),
+            line: 0,
+            character: 16,
+        };
+        let mut targets = manager.definition("a.ts", press.line, press.col).unwrap();
+        for _ in 0..40 {
+            if targets.first() == Some(&expected) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            targets = manager.definition("a.ts", press.line, press.col).unwrap();
+        }
+        assert_eq!(targets, [expected]);
+
+        // b.ts is not in the PR: a tab outside it, with the origin on the way back.
+        let files = ["a.ts"];
+        let mut history = JumpHistory::default();
+        history.push(TabId::Pr(0), 1);
+        assert_eq!(
+            jump::route_reply(Ok(&targets), &files),
+            Action::OpenOutside {
+                path: "b.ts".into(),
+                line: 0
+            }
+        );
+        assert_eq!(history.pop(), Some((TabId::Pr(0), 1)));
+        // After a push that changes b.ts too, the same press lands in a PR file: its tab.
+        let both = ["a.ts".to_string(), "b.ts".to_string()];
+        manager.commit_retrust(&TrustInput {
+            changed_paths: &both,
+            ..input
+        });
+        let targets = manager.definition("a.ts", press.line, press.col).unwrap();
+        assert_eq!(
+            jump::route_reply(Ok(&targets), &["a.ts", "b.ts"]),
+            Action::OpenPr { index: 1, line: 0 }
+        );
+        // The file is read as the head's version, inside the worktree only.
+        assert!(read_outside(&worktree, Path::new("b.ts")).is_ok());
+        assert!(read_outside(&worktree, Path::new("../outside.ts")).is_err());
+    }
 }
