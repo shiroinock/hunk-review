@@ -5,7 +5,7 @@
 //! Shims in front of PATH record every start of `ruby-lsp` and every `bundle` call hunk-review makes
 //! (ruby-lsp runs its own bundle step by absolute path, so what proves it did not start is the
 //! `ruby-lsp` record and the missing `.ruby-lsp/`). The trusted tests let ruby-lsp build its bundle
-//! with the user's own gem home and `BUNDLE_*` settings.
+//! with the user's own gem home (hunk-review starts ruby-lsp without any `BUNDLE_*` variable).
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -110,6 +110,11 @@ impl Real {
         // ruby-lsp refuses to start without a Gemfile.lock, and a PR's repo commits one.
         let locked = std::process::Command::new(&bundle)
             .args(["lock", "--local"])
+            .env_remove("BUNDLE_GEMFILE")
+            .env_remove("BUNDLE_PATH")
+            .env_remove("BUNDLE_APP_CONFIG")
+            .env_remove("BUNDLE_WITH")
+            .env_remove("BUNDLE_WITHOUT")
             .current_dir(&real.worktree)
             .output()
             .unwrap();
@@ -176,7 +181,8 @@ fn definition_when_indexed(
     line: u32,
     col: u32,
 ) -> Vec<Target> {
-    let deadline = Instant::now() + Duration::from_secs(120);
+    // A cold gem cache can take most of ruby-lsp's 180 s start; then it indexes.
+    let deadline = Instant::now() + Duration::from_secs(240);
     loop {
         match manager.definition(path, line, col) {
             Ok(found) if !found.is_empty() => return found,

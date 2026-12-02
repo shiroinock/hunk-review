@@ -861,10 +861,14 @@ mod tests {
             None,
         );
         if runner.resolve("typescript-language-server").is_err()
-            || !std::env::var_os("HUNK_REVIEW_TSSERVER")
-                .is_some_and(|tsserver| Path::new(&tsserver).is_file())
+            || runner.resolve("node").is_err()
+            || !std::env::var_os("HUNK_REVIEW_TSSERVER").is_some_and(|tsserver| {
+                Path::new(&tsserver).is_absolute() && Path::new(&tsserver).is_file()
+            })
         {
-            println!("skip: typescript-language-server か HUNK_REVIEW_TSSERVER が無い");
+            println!(
+                "skip: typescript-language-server・node か HUNK_REVIEW_TSSERVER(絶対の path)が無い"
+            );
             return;
         }
         std::fs::write(
@@ -937,16 +941,15 @@ mod tests {
             line: 0,
             character: 16,
         };
-        let mut targets = Vec::new();
+        let mut last = Ok(Vec::new());
         for _ in 0..240 {
-            targets = manager
-                .definition("a.ts", press.line, press.col)
-                .unwrap_or_default();
-            if targets.first() == Some(&in_pr) {
+            last = manager.definition("a.ts", press.line, press.col);
+            if last.as_ref().is_ok_and(|t| t.first() == Some(&in_pr)) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
+        let targets = last.unwrap_or_else(|e| panic!("push のあとの定義が返らない: {e:#}"));
         assert_eq!(targets, [in_pr]);
         assert_eq!(
             jump::route_reply(Ok(&targets), &["a.ts", "b.ts"]),
@@ -954,6 +957,8 @@ mod tests {
         );
         // The file is read as the head's version, inside the worktree only.
         assert!(read_outside(&worktree, Path::new("b.ts")).is_ok());
+        // A file that exists outside the worktree is still refused.
+        std::fs::write(worktree.parent().unwrap().join("outside.ts"), "secret\n").unwrap();
         assert!(read_outside(&worktree, Path::new("../outside.ts")).is_err());
     }
 }
