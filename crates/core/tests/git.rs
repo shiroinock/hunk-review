@@ -489,6 +489,17 @@ exit 1
     assert_eq!(log.matches(" git fetch ").count(), 2);
 }
 
+/// lease を放した直後でも、別 thread が git を起動する fork から exec までの間は、
+/// 子がロックの記述を持つ。その間だけ flock が残るので、取れるまで少し待つ。
+/// (並列のテストで稀に起きる。lease 自体の解放漏れではない。単独実行では起きない。)
+fn wait_unlocked(file: &std::fs::File) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while file.try_lock().is_err() {
+        assert!(std::time::Instant::now() < deadline, "lease が解放されない");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn stage4_followup_cleanup_skips_a_busy_cache_until_next_run() {
     use std::fs::File;
@@ -534,12 +545,7 @@ fn stage4_followup_cleanup_skips_a_busy_cache_until_next_run() {
         result.expect("掃除が cache lock を待った").unwrap();
     });
     assert!(worktree.is_dir());
-    // 開いた側の後始末(別 thread の lease の解放)が済むまで少し待つ。
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while lease.try_lock().is_err() {
-        assert!(std::time::Instant::now() < deadline, "lease が解放されない");
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    wait_unlocked(&lease);
     lease.unlock().unwrap();
     let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
     assert!(log.contains("worktree の掃除は次回に回す example.com/o/r/pr-1"));
@@ -669,7 +675,7 @@ fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
     assert_eq!(std::fs::read(&alternates).unwrap(), rows);
     assert!(opened.worktree.join("src/a.ts").is_file());
     drop(opened);
-    other.try_lock().unwrap();
+    wait_unlocked(&other);
     assert!(lock_path.is_file());
 }
 
