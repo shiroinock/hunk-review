@@ -67,6 +67,13 @@ pub struct Opened {
 /// Asks gh about the PR, fetches it into the cache clone, takes the diff from the merge-base
 /// to the head, and checks the head out in the PR's worktree.
 pub fn open(cx: &Context, pr: &PrRef) -> Result<Opened> {
+    let opened = open_prepare(cx, pr)?;
+    open_checkout(cx, &opened)?;
+    Ok(opened)
+}
+
+/// checkout の前に新しい head の差分を確定する。
+pub fn open_prepare(cx: &Context, pr: &PrRef) -> Result<Opened> {
     let via = match cx.config.git.fetch_auth {
         FetchAuth::Gh => FetchVia::Gh(&cx.gh),
         FetchAuth::None => FetchVia::Anonymous,
@@ -100,13 +107,6 @@ pub fn open(cx: &Context, pr: &PrRef) -> Result<Opened> {
         repo.merge_base(&cx.runner, &cx.git, &info.base_ref_oid, &info.head_ref_oid)?;
     let files = repo.diff(&cx.runner, &cx.git, &merge_base, &info.head_ref_oid)?;
     let worktree = Repo::worktree_path(&cx.dirs, pr);
-    repo.worktree(
-        &cx.runner,
-        &cx.git,
-        &cx.dirs.worktrees(),
-        &worktree,
-        &info.head_ref_oid,
-    )?;
     Ok(Opened {
         pr: pr.clone(),
         info,
@@ -115,6 +115,17 @@ pub fn open(cx: &Context, pr: &PrRef) -> Result<Opened> {
         repo,
         worktree,
     })
+}
+
+/// 信頼を再判定してから、新しい head を作業ツリーに置く。
+pub fn open_checkout(cx: &Context, opened: &Opened) -> Result<()> {
+    opened.repo.worktree(
+        &cx.runner,
+        &cx.git,
+        &cx.dirs.worktrees(),
+        &opened.worktree,
+        &opened.info.head_ref_oid,
+    )
 }
 
 /// One file, ready to show.

@@ -152,6 +152,24 @@ impl LspManager {
         }
     }
 
+    pub fn trust(&self) -> &Trust {
+        &self.trust
+    }
+
+    pub fn preparing(&self, language: Language) -> bool {
+        if language == Language::Ruby && self.trust != Trust::Trusted {
+            return false;
+        }
+        match self.slot(language) {
+            Slot::Idle | Slot::Retry { .. } => true,
+            Slot::Running(server) => {
+                !server.client.is_connected()
+                    || (language == Language::TypeScript && server.refresh_dependencies)
+            }
+            Slot::Failed(_) => false,
+        }
+    }
+
     /// Rechecks trust before checkout and immediately applies any downgrade.
     /// Call [`Self::commit_retrust`] with the same input only after checkout succeeds.
     /// Can wait up to 3 seconds per server. Do not call this on the UI thread.

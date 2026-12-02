@@ -11,10 +11,12 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+async-channel = "=2.5.0"
 gpui.workspace = true
 gpui_platform.workspace = true
 hunk-review-core.workspace = true
 lievre-gpui.workspace = true
+signal-hook = "=0.3.18"
 
 [features]
 default = []

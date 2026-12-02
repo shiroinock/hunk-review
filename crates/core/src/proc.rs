@@ -16,6 +16,10 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -103,6 +107,7 @@ pub struct Runner {
     forbidden: Vec<PathBuf>,
     empty: PathBuf,
     log: Option<PathBuf>,
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl Runner {
@@ -133,7 +138,25 @@ impl Runner {
             forbidden,
             empty,
             log,
+            stop: None,
         }
+    }
+
+    /// LSP の長い処理を終了時に中断できるようにする。
+    pub fn with_stop(&self, stop: Arc<AtomicBool>) -> Self {
+        let mut runner = self.clone();
+        runner.stop = Some(stop);
+        runner
+    }
+
+    pub(crate) fn stop_flag(&self) -> Option<Arc<AtomicBool>> {
+        self.stop.clone()
+    }
+
+    fn stopping(&self) -> bool {
+        self.stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::Acquire))
     }
 
     /// The cleaned `PATH` the children get.
@@ -246,6 +269,7 @@ impl Runner {
 
     /// A server has its own process group so a forced stop also stops its children.
     pub(crate) fn spawn_server(&self, command: &Command) -> Result<Child> {
+        anyhow::ensure!(!self.stopping(), "LSP は終了中");
         self.process(command)?
             .process_group(0)
             .stdin(Stdio::piped())
@@ -257,6 +281,7 @@ impl Runner {
 
     /// Runs a command that does not need to exchange data with its parent.
     pub(crate) fn run_quiet(&self, command: &Command, timeout: Duration) -> Result<()> {
+        anyhow::ensure!(!self.stopping(), "LSP は終了中");
         // A file lets the child write while we poll without waiting for pipe EOF.
         let mut stderr = tempfile::tempfile().context("標準エラーの一時ファイルを作れない")?;
         let capture = stderr.try_clone().context("標準エラーを記録できない")?;
@@ -270,6 +295,11 @@ impl Runner {
             .with_context(|| format!("{} を起こせない", command.label))?;
         let deadline = Instant::now() + timeout;
         loop {
+            if self.stopping() {
+                kill_group(&mut child);
+                self.log(&command.label, None);
+                bail!("LSP は終了中");
+            }
             match child.try_wait() {
                 Ok(Some(status)) => {
                     // The group can outlive its leader, even on a successful exit.

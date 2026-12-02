@@ -122,6 +122,7 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
         });
         let count = count.unwrap_or_else(|error| {
             eprintln!("{error}");
+            crate::lsp_worker::shutdown_all();
             std::process::exit(2);
         });
         for i in 0..count {

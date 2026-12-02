@@ -8,6 +8,7 @@ pub mod deps;
 pub mod manager;
 pub mod target;
 pub mod trust;
+pub mod trust_store;
 
 pub use lsp_types::{FileChangeType, FileEvent};
 

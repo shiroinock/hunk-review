@@ -187,7 +187,7 @@ hunk-review(バイナリ)
 - **左の帯**:開いているタブの一覧を、「PR」と「PR 外」(定義へのジャンプで開いたもの)の2つのグループに分けて出す。PR のファイルは、開いていなくても全部並べ、hunk の進み(`見た数/全体`、全部見たら「済」)を出す。一番下に、PR 全体の進み。
 - **タブ**:ファイルごとに1つ。PR のファイルのタブと PR の外のタブの間に区切りを置き、PR の外のタブには「PR 外」の印を付ける。
 - **PR のファイルのタブ**:ファイルの全文を出し、変わった所を差分で見せる(hunk の外の行もたたまない)。見せ方は1列と左右を切り替えられる(下の「差分の見せ方」)。見た印は、hunk の上に行を差し込まず、hunk の左の溝に出す(下の「hunk の溝」)。`@@` の範囲の行は出さない。lievre の CodeView の上に DiffLine・DiffHunk(左右なら DiffSplit)を載せる。
-- **PR の外のタブ**:言語サーバーが返した path のファイルを、読むだけで開く(worktree の中なら head の版、外なら nix の `lib.es5.d.ts` や入れた gem など)。全文を lievre の CodeView(読むだけ)で出す。上に短い帯(Banner)を置く:`PR 外 · verify! から [戻る]`。見た印は付けない。
+- **PR の外のタブ**:言語サーバーが返した worktree 内のファイルを開く。全文を lievre の CodeView で読む。上に短い帯 `PR 外 · verify! から [戻る]` を置く。見た印は付けない。
 - **定義へのジャンプ**:⌘(linux は Ctrl)を押しながらクリック、または F12。行き先が PR のファイルならそのタブを開いて行へ送り、PR の外なら PR の外のタブを開く。⌃- でジャンプ元へ戻る(戻る先は履歴で持つ)。
 - **下の帯**:言語サーバーの状態(`ruby-lsp ✓`・`ts-ls off`)、いま読んでいる head、キーの手引き。
 - **キー**:j/k で次・前の hunk、Space で見たの切り替え、1列と左右の切り替え(どれも案。lievre の約束に合わせる)。
@@ -490,6 +490,19 @@ repos = ["github.com/owner/repo"]
 - **依存を入れる**:信頼したときだけ、TypeScript の言語サーバーの前に `npm ci --ignore-scripts --no-audit --no-fund`(cwd は worktree。`package.json` と `npm-shrinkwrap.json` または `package-lock.json` があるときに流す。両方の lock があれば `npm-shrinkwrap.json` を使う。`node_modules/.hunk-review-lock` に使った lock の sha256 を控え、同じなら流さない)。`Trusted` のまま新しい head に切り替えるときも、次に TypeScript の文書を開くか定義を引くときに lock の sha256 を確かめる。入れ直す場合は `npm ci` の前に動いている TypeScript の言語サーバーを止め、インストールが終わってから tsserver の場所を選び直して起動する。依存の準備が失敗したら、動いている TypeScript の言語サーバーを止め、その要求は失敗を返す。次の要求で依存の準備からやり直す。Ruby は ruby-lsp が自分で `bundle install` を流すので、こちらでは何も入れない。
 - **tsserver の場所**:設定の `[lsp.typescript] tsserver`(`tsserver.js` の path)→ 信頼していて worktree の `node_modules/typescript/lib/tsserver.js` があればそれ → 環境変数 `HUNK_REVIEW_TSSERVER`(nix の wrapper が `typescript_5` の `tsserver.js` を `--set-default` する)。TypeScript の `initializationOptions` には `disableAutomaticTypingAcquisition` を常に送る(信頼していなければ `true`、信頼していれば `false`)。tsserver の候補が無く起動できる場合は、`tsserver` キーだけを省く。
 - **wrapper**:`--suffix PATH` に `ruby-lsp`・`typescript-language-server`・`nodejs`(`npm` と tsserver を動かす)、`--set-default HUNK_REVIEW_TSSERVER`。`git`・`gh` は `--prefix` のまま。
+
+### 段 3b で決めたこと(画面につなぐ)
+
+- **ジャンプの操作**:⌘(linux は Ctrl。gpui の `Modifiers::secondary()`)を押しながらクリック、または F12(その view で最後に押した位置が元)。元にできるのは head 側の行だけ(1列は文脈の行と足した行、左右は右の欄。`old` だけの行・左の欄は何もしない)。PR の外のタブ(読むだけの CodeView)の中の位置も元にできる。素のクリックは選択のまま。⌃- と、帯の `戻る` で戻る。
+- **行き先の振り分け**(`Target` の4分類。純粋な関数 `route` にして試験する):`InPr` はそのファイルのタブを開いて(開いていれば切り替えて)、head の行へ送る。PR の一覧にない `InPr` と、`InRepo`・`Dependency` は PR の外のタブ(同じ path なら使い回し、行へ送る)。`Outside` はファイルを開かず、元の画面の上に帯 `外` だけを出す。答えが空なら帯 `なし`、失敗なら帯 `失敗`(詳しい文は標準エラーに出す)。複数の行き先は最初の1つ。帯は次のクリック・キー・タブの切り替えで消える。
+- **PR の外のタブ**:worktree の中の path だけを、読むだけで開く(head の版)。core が worktree の中と確かめた path で、大きさは 2 MB まで、UTF-8 として読めなければ開かず帯 `読めない`。読むのは背景スレッド。見た印は付けない。全文を CodeView に出し、上に Banner `PR 外 · verify! から [戻る]`(元のタブのファイル名)。左の帯は「PR 外」のグループ、タブは `PR 外` の印と区切り。タブは閉じられる。
+- **戻る**:履歴は、ジャンプの直前の (タブ, 先頭に見えていた行) の積み(深さ 50、あふれたら古いものから捨てる)。ジャンプのたびに積み、戻るで1つ取り出して、そのタブへ切り替えて行へ送る。PR の外のタブを閉じたら、そのタブを指す項は捨てる(戻る先が無ければ何もしない)。戻っても、ジャンプ先のタブは閉じない。PR を読み込み直したら、PR のタブの項は残し、PR の外のタブの項は捨てる。
+- **LSP は背景スレッド**:`LspManager` は専用の1本のスレッドが持ち、画面からは要求(`definition`・`did_open`・`retrust`・`commit_retrust`・信頼の入れ替え・止める)を channel で渡し、答えを受けて画面を更新する。要求は1本で直列に処理するので、`npm ci`(最長 5 分)や 180 秒の初期化の間も画面は止まらず、状態の表示は `起動中` にする。定義の答えは、新しい要求が出ていたら捨てる(最後のクリックだけ効く)。状態(`ruby-lsp ✓`・`ts-ls off`)はスレッドが更新したものを画面が読む。`LspManager` を drop(最長 3 秒 × サーバー)するのも、このスレッド。
+- **終わるとき**:窓を閉じる・`Review` を落とす・アプリの終了で、スレッドに止めるよう伝え、join する(上限 10 秒)。`SIGINT`・`SIGTERM` は専用スレッドで受け、同じ止め方をしてから `exit(128 + 番号)`。取り残したサーバーを作らない。
+- **PR の読み込み直し(push のあと)**:新しい head の変更で `TrustInput` を作り直し、checkout の前に `retrust`、成功したら `commit_retrust` と、変わったファイルの `did_change_watched_files`。checkout が失敗したら `commit_retrust` は呼ばない(3a の決めたとおり)。`session::open` の checkout を、この2つの間に挟めるよう割る。
+- **信頼の設定の画面**:下の帯に、言語ごとの Badge(`ruby-lsp ✓`・`ruby-lsp off`・`ts-ls off`・`ts-ls ✓`・`!`・`起動中`)。Ruby が `off` で、信頼の理由が `NotConfigured` のときだけ、Badge の横に `信頼する` を出す。押すと `PR のコードを動かす` と `許す`・`やめる` の2択に替わり、`許す` で保存して `LspManager` を作り直す。フォークの PR は Badge の横に `フォーク`、依存の定義を変える PR は `依存を変更` と出し、ボタンは出さない。信頼しているリポジトリには `信頼を外す` を出す(設定の `[trust] repos` に書かれたものは外せない。`設定` と出す)。`ts-ls` の信頼も同じ印(`npm ci` と worktree の tsserver)。
+- **信頼の保存先**:`$XDG_STATE_HOME/hunk-review/trusted-repos`(1行に1つ、`github.com/owner/repo`、小文字。一時ファイル→rename)。`config.toml` はユーザーが手で書くものなので、アプリは書き換えない。判定には `config.toml` の `[trust] repos` と、この控えの和集合を使う(読めない・壊れているときは、この控えを空として扱い、標準エラーに出す)。
+- **README**:段3 の確かめを手元の手順として書く(ネットが要るので `nix flake check` には入れない)。
 
 ## 9. コメント(後の段。つなぎ口だけ決める)
 
