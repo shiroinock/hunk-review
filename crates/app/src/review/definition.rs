@@ -10,6 +10,7 @@ use hunk_review_core::lsp::trust_store::Source;
 use hunk_review_core::lsp::{Language as LspLanguage, Reason, Status, Trust, utf8_to_utf16};
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::space;
+use lievre_gpui::ui::banner::{Banner, Tone};
 use lievre_gpui::ui::button::{Badge, Button, Size};
 use lievre_gpui::ui::code_view::{CodeView, CodeViewEvent};
 
@@ -386,22 +387,18 @@ impl Review {
     }
 
     pub(super) fn banner_element(&self, spec: &BannerSpec, cx: &Context<Self>) -> AnyElement {
-        let view = cx.entity();
-        let mut banner = div()
-            .flex()
-            .items_center()
-            .gap(px(space::S2))
-            .child(Badge::new(spec.label.clone()));
-        if let Some(source) = &spec.text {
-            banner = banner.child(format!("{source} から"));
+        let mut banner = Banner::new("definition-banner", spec.label.clone());
+        if spec.label.as_ref() == "失敗" {
+            banner = banner.tone(Tone::Danger);
         }
-        if spec.back {
-            banner = banner.child(
-                Button::new("jump-back", "戻る")
-                    .size(Size::Sm)
-                    .disabled(self.history.is_empty())
-                    .on_click(move |_, _, cx| view.update(cx, |this, cx| this.go_back(cx))),
-            );
+        if let Some(source) = &spec.text {
+            banner = banner.text(format!("{source} から"));
+        }
+        if spec.back && !self.history.is_empty() {
+            let view = cx.entity();
+            banner = banner.action("戻る", move |_, _, cx| {
+                view.update(cx, |this, cx| this.go_back(cx));
+            });
         }
         banner.into_any_element()
     }
