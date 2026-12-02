@@ -215,9 +215,7 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
                 if error
                     .downcast_ref::<CommandFailure>()
                     .is_some_and(|e| e.code == Some(1)) =>
-            {
-                ()
-            }
+            {}
             Err(_) => bail!("部分 clone か確かめられない"),
         }
     }
