@@ -25,7 +25,7 @@ const OUTSIDE_LIMIT: u64 = 2_000_000;
 pub(super) struct OutsideTab {
     pub path: PathBuf,
     pub view: gpui::Entity<CodeView>,
-    pub banner: BannerSpec,
+    source: TabId,
     pub _subscription: Subscription,
 }
 
@@ -86,7 +86,6 @@ pub(super) fn invalidate_on_tab_change(
 struct JumpOrigin {
     tab: TabId,
     line: usize,
-    name: SharedString,
 }
 
 fn head_line_at_row(rows: &[lievre_gpui::core::diff::Row], row: usize) -> usize {
@@ -115,8 +114,17 @@ impl Ready {
     fn tab_name(&self, tab: &TabId) -> SharedString {
         match tab {
             TabId::Pr(i) => super::file_name(&self.opened.files[*i].path()).into(),
-            TabId::Outside(path) => outside_name(path).into(),
+            TabId::Outside(path) => self.outside_tab_name(path).into(),
         }
+    }
+
+    pub(super) fn outside_tab_name(&self, path: &Path) -> String {
+        outside_name(path, self.outside.iter().map(|tab| tab.path.as_path()))
+    }
+
+    pub(super) fn outside_banner(&self) -> Option<BannerSpec> {
+        let tab = self.selected_outside()?;
+        Some(BannerSpec::outside(Some(self.tab_name(&tab.source))))
     }
 
     fn jump_origin(&self, cx: &Context<Review>) -> Option<JumpOrigin> {
@@ -130,11 +138,7 @@ impl Ready {
             },
             TabId::Outside(_) => top_row(&self.selected_outside()?.view.read(cx).scroll),
         };
-        Some(JumpOrigin {
-            name: self.tab_name(&tab),
-            tab,
-            line,
-        })
+        Some(JumpOrigin { tab, line })
     }
 }
 
@@ -298,16 +302,16 @@ impl Review {
         }
     }
 
-    fn push_origin(&mut self, origin: JumpOrigin) -> Option<SharedString> {
-        let JumpOrigin { tab, line, name } = origin;
+    fn push_origin(&mut self, origin: JumpOrigin) -> TabId {
+        let JumpOrigin { tab, line } = origin;
         if let TabId::Outside(path) = &tab
             && let State::Ready(ready) = &self.state
             && !ready.outside.iter().any(|tab| tab.path == *path)
         {
-            return Some(name);
+            return tab;
         }
-        self.history.push(tab, line);
-        Some(name)
+        self.history.push(tab.clone(), line);
+        tab
     }
 
     fn open_pr_at(&mut self, index: usize, scroll: PrScroll, cx: &mut Context<Self>) {
@@ -382,7 +386,7 @@ impl Review {
                         ready.outside.push(OutsideTab {
                             path: path.clone(),
                             view,
-                            banner: BannerSpec::outside(source.clone()),
+                            source: source.clone(),
                             _subscription: subscription,
                         });
                         this.show_outside_jump(path, line, source, cx);
@@ -403,14 +407,14 @@ impl Review {
         &mut self,
         path: PathBuf,
         line: usize,
-        source: Option<SharedString>,
+        source: TabId,
         cx: &mut Context<Self>,
     ) {
         let State::Ready(ready) = &mut self.state else {
             return;
         };
         if let Some(tab) = ready.outside.iter_mut().find(|tab| tab.path == path) {
-            tab.banner = BannerSpec::outside(source);
+            tab.source = source;
             tab.view
                 .update(cx, |view, cx| view.scroll_to_line(line, cx));
             self.select_tab(TabId::Outside(path), cx);
@@ -692,11 +696,20 @@ impl Review {
     }
 }
 
-pub(super) fn outside_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
+fn outside_name<'a>(path: &Path, paths: impl IntoIterator<Item = &'a Path>) -> String {
+    let mut suffix = PathBuf::from(path.file_name().unwrap_or(path.as_os_str()));
+    let others: Vec<_> = paths.into_iter().filter(|other| *other != path).collect();
+    for parent in path
+        .parent()
+        .into_iter()
+        .flat_map(|parent| parent.components().rev())
+    {
+        if !others.iter().any(|other| other.ends_with(&suffix)) {
+            break;
+        }
+        suffix = Path::new(parent.as_os_str()).join(suffix);
+    }
+    suffix.to_string_lossy().into_owned()
 }
 
 type OutsideContent = (String, Option<Vec<Vec<Span>>>);
@@ -714,17 +727,37 @@ mod tests {
     use crate::history::JumpHistory;
     use lievre_gpui::core::diff::{FileDiff, Kind, Row};
 
+    #[test]
+    fn outside_labels_add_only_the_parent_components_needed_for_collisions() {
+        let paths = [
+            "index.d.ts",
+            "packages/a/types/index.d.ts",
+            "packages/b/types/index.d.ts",
+            "lib/index.d.ts",
+            "src/other.ts",
+        ]
+        .map(Path::new);
+        let names = paths.map(|path| outside_name(path, paths));
+        assert_eq!(
+            names,
+            [
+                "index.d.ts",
+                "a/types/index.d.ts",
+                "b/types/index.d.ts",
+                "lib/index.d.ts",
+                "other.ts"
+            ]
+        );
+        assert_eq!(outside_name(paths[1], [paths[1]]), "index.d.ts");
+    }
+
     fn pressed_definition(request_id: u64, tab: TabId, line: usize) -> DefinitionRequest {
         DefinitionRequest {
             path: "first.ts".into(),
             head_blob: Some("head-blob".into()),
             press: Press { line: 24, col: 3 },
             request_id,
-            origin: JumpOrigin {
-                tab,
-                line,
-                name: "first.ts".into(),
-            },
+            origin: JumpOrigin { tab, line },
         }
     }
 
@@ -753,7 +786,6 @@ mod tests {
             .current_origin(latest.load(Ordering::Acquire))
             .unwrap();
         let mut history = JumpHistory::default();
-        assert_eq!(origin.name.as_ref(), "first.ts");
         history.push(origin.tab, origin.line);
         assert_eq!(history.pop(), Some((tab, 17)));
     }

@@ -37,7 +37,7 @@ use crate::review_progress::{
 use crate::scroll_anchor::ScrollAnchor;
 
 mod definition;
-use definition::{OutsideTab, PrScroll, Press, QueuedLsp, invalidate_on_tab_change, outside_name};
+use definition::{OutsideTab, PrScroll, Press, QueuedLsp, invalidate_on_tab_change};
 
 #[derive(Clone)]
 pub enum DiffView {
@@ -409,17 +409,10 @@ impl Review {
                         }
                         cx.background_executor()
                             .spawn(async move {
-                                // 応答が切れても、古いサーバーが止まるまで checkout しない。
-                                if !worker.wait_for_shutdown() {
-                                    return (Err(anyhow::anyhow!("LSP を停止できない")), false);
-                                }
                                 (
-                                    lsp_worker::recovery_checkout(
-                                        &checkout_session,
-                                        &next,
-                                        &checkout_trust,
-                                    )
-                                    .map(|()| next),
+                                    worker
+                                        .recover_checkout(&checkout_session, &next, &checkout_trust)
+                                        .map(|()| next),
                                     true,
                                 )
                             })
@@ -1075,8 +1068,10 @@ impl Review {
             );
             rows.extend(ready.outside.iter().map(|tab| {
                 let path = tab.path.to_string_lossy();
-                let mut item = FileListItem::new(outside_name(&tab.path));
-                if let Some((dir, _)) = path.rsplit_once('/') {
+                let name = ready.outside_tab_name(&tab.path);
+                let qualified = name.contains('/');
+                let mut item = FileListItem::new(name);
+                if !qualified && let Some((dir, _)) = path.rsplit_once('/') {
                     item = item.directory(dir.to_owned());
                 }
                 FileListRow::from(item)
@@ -1147,7 +1142,7 @@ impl Review {
             })
             .collect();
         tabs.extend(ready.outside.iter().enumerate().map(|(i, tab)| {
-            let item = Tab::new(outside_name(&tab.path)).badge("PR 外");
+            let item = Tab::new(ready.outside_tab_name(&tab.path)).badge("PR 外");
             if i == 0 { item.group_start() } else { item }
         }));
         let order: Vec<_> = ready
@@ -1274,10 +1269,7 @@ impl Render for Review {
                 let header = self.header(ready, cx);
                 let tabs = self.tabs(ready, cx);
                 let body = self.body(ready, cx);
-                let banner = self
-                    .note
-                    .as_ref()
-                    .or_else(|| ready.selected_outside().map(|tab| &tab.banner));
+                let banner = self.note.clone().or_else(|| ready.outside_banner());
                 let status = self.lsp_status(ready, cx);
                 root.child(list).child(
                     div()
@@ -1290,7 +1282,7 @@ impl Render for Review {
                         .p(px(space::S4))
                         .child(header)
                         .child(tabs)
-                        .children(banner.map(|spec| self.banner_element(spec, cx)))
+                        .children(banner.map(|spec| self.banner_element(&spec, cx)))
                         .child(div().flex_1().min_h_0().child(body))
                         .child(status),
                 )

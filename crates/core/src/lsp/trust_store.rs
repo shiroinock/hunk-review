@@ -41,6 +41,8 @@ impl TrustStore {
         };
         text.lines()
             .enumerate()
+            .map(|(i, line)| (i, line.trim()))
+            .filter(|(_, line)| !line.is_empty())
             .map(|(i, line)| normalize(line).with_context(|| format!("{} 行目", i + 1)))
             .collect()
     }
@@ -119,6 +121,29 @@ pub fn trusted_repos(config: &Config, store: &BTreeSet<String>) -> BTreeMap<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loads_and_edits_store_with_blank_lines_and_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore(dir.path().join("trusted-repos"));
+        fs::write(
+            &store.0,
+            "\n \t\n GitHub.COM/O/r  \t\n\tgithub.com/o/other\n\n",
+        )
+        .unwrap();
+        assert_eq!(
+            store.load(),
+            (
+                BTreeSet::from(["github.com/o/r".into(), "github.com/o/other".into()]),
+                None
+            )
+        );
+        store.remove("github.com/o/r").unwrap();
+        assert_eq!(
+            fs::read_to_string(&store.0).unwrap(),
+            "github.com/o/other\n"
+        );
+    }
 
     #[test]
     fn edits_are_private_normalized_and_unique() {

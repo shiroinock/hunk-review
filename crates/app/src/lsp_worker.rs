@@ -132,6 +132,10 @@ impl Thread {
             thread::sleep(left.min(Duration::from_millis(5)));
         }
     }
+
+    fn detach(&self) {
+        drop(self.join.lock().unwrap().take());
+    }
 }
 
 #[derive(Default)]
@@ -245,7 +249,7 @@ impl CheckoutTrust {
         input: &TrustInput<'_>,
         checkout: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        if let Trust::Untrusted(reason) = decide(input) {
+        if let Some(reason) = blocking_reason(input) {
             *self.0.lock().unwrap() = Some(reason);
         }
         let result = checkout();
@@ -260,11 +264,18 @@ impl CheckoutTrust {
     }
 }
 
-pub fn recovery_checkout(session: &Context, next: &Opened, trust: &CheckoutTrust) -> Result<()> {
-    let (config, _) = trust_config(session, next);
-    with_pr_input(&next.pr, &next.info, &next.files, &config, |input| {
-        trust.checkout(input, || session::open_checkout(session, next))
-    })
+fn blocking_reason(input: &TrustInput<'_>) -> Option<Reason> {
+    let (host, owner, repo) = input.base;
+    let repos = [format!("{host}/{owner}/{repo}")];
+    match decide(&TrustInput {
+        trusted_repos: &repos,
+        ..input.clone()
+    }) {
+        Trust::Untrusted(reason @ (Reason::CrossRepository | Reason::DependencyDefinition(_))) => {
+            Some(reason)
+        }
+        _ => None,
+    }
 }
 
 impl Worker {
@@ -390,16 +401,7 @@ impl Backend {
                 &self.opened.info,
                 &self.opened.files,
                 &self.config,
-                |input| {
-                    let repos = [repo_name(&self.opened)];
-                    match decide(&hunk_review_core::lsp::TrustInput {
-                        trusted_repos: &repos,
-                        ..input.clone()
-                    }) {
-                        Trust::Trusted => trust.clone(),
-                        blocked => blocked,
-                    }
-                },
+                |input| blocking_reason(input).map_or(trust, Trust::Untrusted),
             )
         } else {
             trust
@@ -493,6 +495,10 @@ impl Backend {
         let store = TrustStore::new(&self.session.dirs);
         let repo = repo_name(&self.opened);
         if allow {
+            anyhow::ensure!(
+                self.checkout_trust.restriction().is_none(),
+                "この PR には信頼を設定できない"
+            );
             // 待機中に head が変わった場合も、現在の PR で許せるものだけ控える。
             let can_trust = with_pr_input(
                 &self.opened.pr,
@@ -699,9 +705,34 @@ impl ReloadHandle {
         result.recv().await.ok()
     }
 
-    pub fn wait_for_shutdown(&self) -> bool {
+    pub fn recover_checkout(
+        &self,
+        session: &Context,
+        next: &Opened,
+        trust: &CheckoutTrust,
+    ) -> Result<()> {
+        let (config, _) = trust_config(session, next);
+        with_pr_input(&next.pr, &next.info, &next.files, &config, |input| {
+            trust.checkout(input, || {
+                // 古いスレッドが残っている間、この再読込で checkout しない。
+                self.wait_for_shutdown(&REGISTRY, JOIN_LIMIT)?;
+                session::open_checkout(session, next)
+            })
+        })
+    }
+
+    fn wait_for_shutdown(&self, registry: &Mutex<Registry>, limit: Duration) -> Result<()> {
         self.0.shutdown();
-        self.0.join_until(Instant::now() + JOIN_LIMIT)
+        if self.0.join_until(Instant::now() + limit) {
+            return Ok(());
+        }
+        registry
+            .lock()
+            .unwrap()
+            .threads
+            .retain(|worker| !Arc::ptr_eq(worker, &self.0));
+        self.0.detach();
+        anyhow::bail!("LSP を停止できない")
     }
 }
 
@@ -760,6 +791,31 @@ mod tests {
         release.send(()).unwrap();
         assert!(worker.join_until(Instant::now() + Duration::from_secs(1)));
         assert!(check.try_recv().is_ok());
+    }
+
+    #[test]
+    fn recovery_timeout_detaches_and_unregisters_a_busy_worker() {
+        let (release, blocked) = mpsc::channel();
+        let (dropped, check) = mpsc::channel();
+        let worker = spawn(move |_, _| {
+            let _manager = FakeManager(dropped);
+            blocked.recv().unwrap();
+        })
+        .unwrap();
+        let registry = Mutex::new(Registry {
+            threads: vec![worker.clone()],
+            stopping: false,
+        });
+        let handle = ReloadHandle(worker.clone());
+
+        assert!(handle.wait_for_shutdown(&registry, Duration::ZERO).is_err());
+        assert!(worker.stopping.load(Ordering::Acquire));
+        assert!(registry.lock().unwrap().threads.is_empty());
+        assert!(worker.join.lock().unwrap().is_none());
+        assert!(check.try_recv().is_err());
+
+        release.send(()).unwrap();
+        check.recv_timeout(Duration::from_secs(1)).unwrap();
     }
 
     #[test]
@@ -862,5 +918,52 @@ mod tests {
         assert_eq!(recreate().trust(), &downgraded);
         trust.checkout(&old, || Ok(())).unwrap();
         assert_eq!(recreate().trust(), &Trust::Trusted);
+    }
+
+    #[test]
+    fn failed_checkout_only_keeps_reasons_that_cannot_be_fixed_by_allowing_the_repo() {
+        let trust = CheckoutTrust::default();
+        let unconfigured = TrustInput {
+            base: ("github.com", "owner", "repo"),
+            trusted_repos: &[],
+            is_cross_repository: false,
+            changed_paths: &[],
+            changed_symlinks: &[],
+        };
+        let repos = ["github.com/owner/repo".into()];
+        let allowed = TrustInput {
+            trusted_repos: &repos,
+            ..unconfigured.clone()
+        };
+        let failed = || anyhow::bail!("checkout 失敗");
+
+        assert_eq!(
+            decide(&unconfigured),
+            Trust::Untrusted(Reason::NotConfigured)
+        );
+        assert!(trust.checkout::<()>(&unconfigured, failed).is_err());
+        assert_eq!(trust.restriction(), None);
+        assert_eq!(trust.effective(&allowed), Trust::Trusted);
+
+        let fork = TrustInput {
+            is_cross_repository: true,
+            ..unconfigured.clone()
+        };
+        assert!(trust.checkout::<()>(&fork, failed).is_err());
+        assert_eq!(
+            trust.effective(&allowed),
+            Trust::Untrusted(Reason::CrossRepository)
+        );
+
+        let changes = ["Gemfile".into()];
+        let dependencies = TrustInput {
+            changed_paths: &changes,
+            ..unconfigured
+        };
+        assert!(trust.checkout::<()>(&dependencies, failed).is_err());
+        assert_eq!(
+            trust.effective(&allowed),
+            Trust::Untrusted(Reason::DependencyDefinition("Gemfile".into()))
+        );
     }
 }
