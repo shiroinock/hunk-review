@@ -36,6 +36,16 @@ pub(super) fn environment() -> Env {
 
 /// Call only after deciding the current head is trusted.
 pub fn ensure_node_modules(runner: &Runner, worktree: &Path, dirs: &Dirs) -> Result<()> {
+    ensure_node_modules_with(runner, worktree, dirs, || {})
+}
+
+/// Calls `before_install` only when about to run `npm ci`.
+pub(super) fn ensure_node_modules_with(
+    runner: &Runner,
+    worktree: &Path,
+    dirs: &Dirs,
+    before_install: impl FnOnce(),
+) -> Result<()> {
     let lock = worktree.join("package-lock.json");
     if !worktree.join("package.json").is_file() || !lock.is_file() {
         return Ok(());
@@ -62,6 +72,7 @@ pub fn ensure_node_modules(runner: &Runner, worktree: &Path, dirs: &Dirs) -> Res
     let npm = runner.resolve("npm")?;
     env.set
         .push(("npm_config_cache".into(), dirs.npm().into_os_string()));
+    before_install();
     runner.run_quiet(
         &Command::new("npm ci", npm)
             .args(["ci", "--ignore-scripts", "--no-audit", "--no-fund"])

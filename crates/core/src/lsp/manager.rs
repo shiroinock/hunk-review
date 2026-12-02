@@ -10,7 +10,9 @@ use lsp_types::{FileEvent, Uri};
 use serde_json::{Value, json};
 
 use super::client::Client;
-use super::deps::{TYPESCRIPT_SDK_DIRS, ensure_node_modules, environment};
+use super::deps::{
+    TYPESCRIPT_SDK_DIRS, ensure_node_modules, ensure_node_modules_with, environment,
+};
 use super::target::{Target, classify, file_uri};
 use super::trust::{Transition, Trust, TrustInput, decide, transition};
 use crate::config::{Config, Dirs, Lsp};
@@ -79,9 +81,10 @@ enum Slot {
     #[default]
     Idle,
     Running(Box<Server>),
-    PreparationFailed {
+    Retry {
         message: String,
-        restarting: bool,
+        restarted: bool,
+        retrying_start: bool,
     },
     Failed(String),
 }
@@ -145,9 +148,7 @@ impl LspManager {
             Slot::Idle => Status::Off,
             Slot::Running(server) if server.client.is_connected() => Status::Ready,
             Slot::Running(_) => Status::Failed("言語サーバーが終了した".into()),
-            Slot::PreparationFailed { message, .. } | Slot::Failed(message) => {
-                Status::Failed(message.clone())
-            }
+            Slot::Retry { message, .. } | Slot::Failed(message) => Status::Failed(message.clone()),
         }
     }
 
@@ -246,12 +247,18 @@ impl LspManager {
     fn server(&mut self, language: Language) -> Result<&mut Server> {
         let trusted = self.trust == Trust::Trusted;
         let mut restart = false;
+        let mut retrying_start = false;
         let mut start = false;
         match self.slot_mut(language) {
             Slot::Idle => start = true,
-            Slot::PreparationFailed { restarting, .. } => {
+            Slot::Retry {
+                restarted,
+                retrying_start: retry,
+                ..
+            } => {
                 start = true;
-                restart = *restarting;
+                restart = *restarted;
+                retrying_start = *retry;
             }
             Slot::Failed(message) => bail!("{message}"),
             Slot::Running(server) => {
@@ -266,20 +273,40 @@ impl LspManager {
                 }
             }
         }
+        if language == Language::TypeScript
+            && !start
+            && let Slot::Running(server) = &self.typescript
+            && server.refresh_dependencies
+        {
+            restart = server.restarted;
+            let slot = &mut self.typescript;
+            let result = ensure_node_modules_with(&self.runner, &self.worktree, &self.dirs, || {
+                // npm ci removes node_modules before installing the locked dependencies.
+                *slot = Slot::Idle;
+                start = true;
+            });
+            if let Err(error) = result {
+                if start {
+                    *slot = Slot::Retry {
+                        message: redact(&format!("{error:#}")),
+                        restarted: restart,
+                        retrying_start: false,
+                    };
+                }
+                return Err(error);
+            }
+        }
         if start {
             *self.slot_mut(language) = Slot::Idle;
-            let slot = self.start(language, trusted, restart);
+            let slot = self.start(language, trusted, restart, retrying_start);
             *self.slot_mut(language) = slot;
-        }
-        if matches!(self.slot(language), Slot::Running(server) if server.refresh_dependencies) {
-            ensure_node_modules(&self.runner, &self.worktree, &self.dirs)?;
         }
         match self.slot_mut(language) {
             Slot::Running(server) => {
                 server.refresh_dependencies = false;
                 Ok(server)
             }
-            Slot::PreparationFailed { message, .. } | Slot::Failed(message) => bail!("{message}"),
+            Slot::Retry { message, .. } | Slot::Failed(message) => bail!("{message}"),
             Slot::Idle => unreachable!(),
         }
     }
@@ -298,13 +325,20 @@ impl LspManager {
         }
     }
 
-    fn start(&self, language: Language, trusted: bool, restarted: bool) -> Slot {
+    fn start(
+        &self,
+        language: Language,
+        trusted: bool,
+        restarted: bool,
+        retrying_start: bool,
+    ) -> Slot {
         let (command, options) = match self.prepare_start(language, trusted) {
             Ok(prepared) => prepared,
             Err(error) => {
-                return Slot::PreparationFailed {
+                return Slot::Retry {
                     message: redact(&format!("{error:#}")),
-                    restarting: restarted,
+                    restarted,
+                    retrying_start,
                 };
             }
         };
@@ -316,7 +350,12 @@ impl LspManager {
                 restarted,
                 refresh_dependencies: false,
             })),
-            Err(error) => Slot::Failed(redact(&format!("{error:#}"))),
+            Err(error) if retrying_start => Slot::Failed(redact(&format!("{error:#}"))),
+            Err(error) => Slot::Retry {
+                message: redact(&format!("{error:#}")),
+                restarted,
+                retrying_start: true,
+            },
         }
     }
 
@@ -499,7 +538,8 @@ mod tests {
         };
         let mut manager = LspManager::new(&runner, &worktree, &dirs, &config, &input).unwrap();
         let server = |outgoing| {
-            let command = Command::new("fake LSP", std::path::PathBuf::from("/bin/cat"));
+            let command = Command::new("fake LSP", PathBuf::from("/bin/sh"))
+                .args(["-c", "while IFS= read -r line; do :; done"]);
             let client = Client::with_test_writer(&runner, &command, outgoing).unwrap();
             Slot::Running(Box::new(Server {
                 client,

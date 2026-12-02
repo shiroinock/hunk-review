@@ -370,8 +370,10 @@ mod tests {
     fn reaping_the_server_leader_also_stops_its_remaining_child() {
         let dir = tempfile::tempdir().unwrap();
         let runner = Runner::with(None, &[], dir.path().into(), None);
-        let command = Command::new("fake LSP", std::path::PathBuf::from("/bin/sh"))
-            .args(["-c", "/bin/sleep 10 & exit 0"]);
+        let command = Command::new("fake LSP", std::path::PathBuf::from("/bin/sh")).args([
+            "-c",
+            "exec 3<&0; (while IFS= read -r line; do :; done) <&3 & exit 0",
+        ]);
         let mut client = Client::spawn(&runner, &command).unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(3);

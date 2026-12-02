@@ -132,10 +132,13 @@ fn dependency_definition(path: &str) -> bool {
             | ".yarnrc"
             | ".yarnrc.yml"
             | ".pnpmfile.cjs"
-            | "jsconfig.json"
+            | ".pnp.cjs"
+            | ".pnp.loader.mjs"
             | ".solargraph.yml"
     ) || name.ends_with(".gemspec")
-        || (name.starts_with("tsconfig") && name.ends_with(".json"))
+        || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
+            && name.ends_with(".json"))
+        || (name.starts_with(".rubocop") && name.ends_with(".yml"))
         || (name == "config" && dirs.rsplit('/').next() == Some(".bundle"))
         || dirs.split('/').any(|dir| {
             matches!(dir, ".mise" | ".ruby-lsp") || (dir == "ruby_lsp" && name == "addon.rb")
@@ -171,6 +174,12 @@ mod tests {
             "x/pACKAGE-lock.JSON",
             "foo/bar.gemspec",
             "tsconfig.base.json",
+            "jsconfig.json",
+            "pkg/JsConfig.base.JSON",
+            ".rubocop.yml",
+            "pkg/.RuBoCoP_todo.YML",
+            "pkg/.pnp.cjs",
+            "lib/.PNP.loader.MJS",
             "ruby_lsp/foo/addon.rb",
             "foo/.BuNdLe/CONFIG",
             "sub/.RUBY-LSP/foo.rb",

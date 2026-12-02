@@ -337,6 +337,67 @@ fn npm_runs_only_for_trusted_typescript_and_when_the_lock_changes() {
 }
 
 #[test]
+fn trusted_lock_change_stops_typescript_before_npm_and_selects_the_new_sdk() {
+    let f = Fixture::new();
+    f.write("a.ts", "let a = 0;\n");
+    f.write("package.json", "{}");
+    f.write("package-lock.json", "{}");
+    let sdk = "node_modules/typescript/lib/tsserver.js";
+    fs::create_dir_all(f.worktree.join(sdk).parent().unwrap()).unwrap();
+    f.server("typescript-language-server", None, ":", ":");
+    let server = f.log_path("typescript-language-server");
+    let npm = f.log_path("npm");
+    f.script(
+        "npm",
+        &format!(
+            r#"
+if [[ -f {npm} ]]; then
+  while IFS= read -r packet; do last=$packet; done < {server}
+  [[ "$last" == *'"method":"exit"'* ]] || exit 1
+  printf '// installed\n' > {sdk}
+fi
+printf 'install\n' >> {npm}
+"#,
+            npm = quote(&npm.to_string_lossy()),
+            server = quote(&server.to_string_lossy()),
+        ),
+    );
+
+    let input = f.input(true, false, &[]);
+    let mut manager = f.manager(&input);
+    manager.definition("a.ts", 0, 4).unwrap();
+    assert!(!f.worktree.join(sdk).exists());
+    assert_eq!(manager.retrust(&input), Transition::Unchanged);
+    manager.definition("a.ts", 0, 4).unwrap();
+    assert_eq!(fs::read_to_string(&npm).unwrap(), "install\n");
+    assert_eq!(
+        fs::read_to_string(&server)
+            .unwrap()
+            .matches("start:")
+            .count(),
+        1
+    );
+
+    assert_eq!(manager.retrust(&input), Transition::Unchanged);
+    f.write("package-lock.json", "{\"lockfileVersion\":3}");
+    manager.definition("a.ts", 0, 4).unwrap();
+    assert_eq!(fs::read_to_string(npm).unwrap(), "install\ninstall\n");
+    let log = fs::read_to_string(server).unwrap();
+    assert_eq!(log.matches("start:").count(), 2);
+    let init = log
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|packet| packet["method"] == "initialize")
+        .unwrap();
+    let installed = f.worktree.join(sdk).canonicalize().unwrap();
+    assert_eq!(
+        init["params"]["initializationOptions"]["tsserver"]["path"].as_str(),
+        installed.to_str()
+    );
+}
+
+#[test]
 fn failed_npm_is_retried_on_the_next_definition() {
     let mut f = Fixture::new();
     let tsserver = f.tmp.path().join("tsserver.js");
@@ -374,6 +435,36 @@ printf 'succeeded\n' >> {log}
     assert!(manager.definition("a.ts", 0, 4).unwrap().is_empty());
     assert_eq!(manager.status(Language::TypeScript), Status::Ready);
     assert_eq!(fs::read_to_string(&npm).unwrap(), "failed\nsucceeded\n");
+}
+
+#[test]
+fn failed_initialize_is_retried_once_on_the_next_definition() {
+    for recovers in [true, false] {
+        let f = Fixture::new();
+        f.write("a.rb", "foo\n");
+        let marker = f.log_path("initialize-failure");
+        let fail_once = format!(
+            "if [[ ! -f {marker} ]]; then : > {marker}; exit 1; fi",
+            marker = quote(&marker.to_string_lossy()),
+        );
+        let before = if recovers {
+            fail_once.as_str()
+        } else {
+            "exit 1"
+        };
+        f.server("ruby-lsp", None, before, ":");
+        let log = f.log_path("ruby-lsp");
+        let starts = || fs::read_to_string(&log).unwrap().matches("start:").count();
+        let mut manager = f.manager(&f.input(true, false, &[]));
+
+        assert!(manager.definition("a.rb", 0, 0).is_err());
+        assert!(matches!(manager.status(Language::Ruby), Status::Failed(_)));
+        assert_eq!(starts(), 1);
+
+        assert_eq!(manager.definition("a.rb", 0, 0).is_ok(), recovers);
+        assert_eq!(manager.definition("a.rb", 0, 0).is_ok(), recovers);
+        assert_eq!(starts(), 2);
+    }
 }
 
 #[test]
