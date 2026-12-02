@@ -16,6 +16,7 @@ use lsp_types::{
     GotoDefinitionParams, InitializeParams, InitializeResult, InitializedParams, Position,
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri,
 };
+use rustix::process::{Pid, test_kill_process_group};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -123,14 +124,32 @@ impl Client {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_writer(
+        runner: &Runner,
+        command: &Command,
+        outgoing: Sender<Value>,
+    ) -> Result<Self> {
+        let mut client = Self::spawn(runner, command)?;
+        client.outgoing = outgoing;
+        Ok(client)
+    }
+
     pub fn is_running(&mut self) -> bool {
         self.is_connected() && matches!(self.reap_if_exited(), Ok(false))
     }
 
     fn reap_if_exited(&mut self) -> std::io::Result<bool> {
+        if self.stopped {
+            return Ok(true);
+        }
         if self.child.try_wait()?.is_some() {
-            // Once reaped, the process group ID may be reused.
+            // Check for descendants immediately after reaping. A later shutdown may
+            // run after the group has disappeared and its ID has been reused.
             self.stopped = true;
+            if test_kill_process_group(Pid::from_child(&self.child)).is_ok() {
+                kill_group(&mut self.child);
+            }
         }
         Ok(self.stopped)
     }
@@ -346,6 +365,32 @@ pub fn utf16_to_utf8(line: &str, character: u32) -> Option<usize> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn reaping_the_server_leader_also_stops_its_remaining_child() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::with(None, &[], dir.path().into(), None);
+        let command = Command::new("fake LSP", std::path::PathBuf::from("/bin/sh"))
+            .args(["-c", "/bin/sleep 10 & exit 0"]);
+        let mut client = Client::spawn(&runner, &command).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !client.reap_if_exited().unwrap() {
+            assert!(Instant::now() < deadline, "server leader did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        client.shutdown();
+
+        // The background child inherited the server's stdout. The reader sees EOF
+        // only after it closes that pipe.
+        assert!(
+            client
+                .replies
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .is_err()
+        );
+    }
 
     #[test]
     fn stdio_frames_count_bytes_and_keep_message_boundaries() {

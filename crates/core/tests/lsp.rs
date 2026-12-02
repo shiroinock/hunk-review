@@ -319,15 +319,20 @@ fn npm_runs_only_for_trusted_typescript_and_when_the_lock_changes() {
         2
     );
     drop(manager);
-    f.manager(&f.input(true, false, &[]))
-        .definition("a.ts", 0, 4)
-        .unwrap();
+    let input = f.input(true, false, &[]);
+    let mut manager = f.manager(&input);
+    manager.definition("a.ts", 0, 4).unwrap();
     assert_eq!(fs::read_to_string(&npm).unwrap(), log);
 
+    assert_eq!(manager.retrust(&input), Transition::Unchanged);
+    manager.did_open("a.ts").unwrap();
+    assert_eq!(fs::read_to_string(&npm).unwrap(), log);
+
+    assert_eq!(manager.retrust(&input), Transition::Unchanged);
     f.write("package-lock.json", "{\"lockfileVersion\":3}");
-    f.manager(&f.input(true, false, &[]))
-        .definition("a.ts", 0, 4)
-        .unwrap();
+    assert_eq!(manager.status(Language::TypeScript), Status::Ready);
+    assert_eq!(fs::read_to_string(&npm).unwrap(), log);
+    manager.definition("a.ts", 0, 4).unwrap();
     assert_eq!(fs::read_to_string(&npm).unwrap(), log.repeat(2));
 }
 

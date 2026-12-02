@@ -90,6 +90,7 @@ struct Server {
     client: Client,
     documents: BTreeMap<PathBuf, Document>,
     restarted: bool,
+    refresh_dependencies: bool,
 }
 
 #[derive(PartialEq, Eq)]
@@ -162,12 +163,20 @@ impl LspManager {
                 self.ruby = Slot::Idle;
                 self.typescript = Slot::Idle;
             }
-            Transition::Unchanged => {}
+            Transition::Unchanged => {
+                if self.trust == Trust::Trusted
+                    && let Slot::Running(server) = &mut self.typescript
+                {
+                    server.refresh_dependencies = true;
+                }
+            }
         }
         change
     }
 
     /// Looks up a position in a worktree-relative file. Positions are zero-based UTF-16.
+    /// The first trusted TypeScript request after opening a PR or rechecking trust can
+    /// wait up to 5 minutes for `npm ci`. Do not call this on the UI thread.
     pub fn definition(
         &mut self,
         path: impl AsRef<Path>,
@@ -188,6 +197,9 @@ impl LspManager {
         classify(reply, &self.worktree, &self.changed_paths)
     }
 
+    /// Opens a worktree-relative document in its language server.
+    /// The first trusted TypeScript request after opening a PR or rechecking trust can
+    /// wait up to 5 minutes for `npm ci`. Do not call this on the UI thread.
     pub fn did_open(&mut self, path: impl AsRef<Path>) -> Result<()> {
         let path = path.as_ref();
         if let Some((language, id)) = language_id(path) {
@@ -208,27 +220,17 @@ impl LspManager {
 
     /// Sends changes after checkout, then closes and reopens documents whose contents changed.
     pub fn did_change_watched_files(&mut self, changes: Vec<FileEvent>) -> Result<()> {
-        for language in [Language::Ruby, Language::TypeScript] {
-            let root = self.worktree.clone();
-            let Slot::Running(server) = self.slot_mut(language) else {
+        let mut result = Ok(());
+        for slot in [&mut self.ruby, &mut self.typescript] {
+            let Slot::Running(server) = slot else {
                 continue;
             };
-            if !server.client.is_running() {
-                continue;
-            }
-            server.client.did_change_watched_files(changes.clone())?;
-            let paths: Vec<_> = server.documents.keys().cloned().collect();
-            for path in paths {
-                match read_document(&root, &path) {
-                    Ok(document) => {
-                        let (_, id) = language_id(&path).expect("open document language");
-                        server.open(&path, id, document)?;
-                    }
-                    Err(_) => server.close(&path)?,
-                }
+            if server.client.is_running() {
+                let sent = server.watched_files_changed(&self.worktree, changes.clone());
+                result = result.and(sent);
             }
         }
-        Ok(())
+        result
     }
 
     fn open_document(&mut self, path: &Path, language: Language, id: &str) -> Result<Option<Uri>> {
@@ -269,8 +271,14 @@ impl LspManager {
             let slot = self.start(language, trusted, restart);
             *self.slot_mut(language) = slot;
         }
+        if matches!(self.slot(language), Slot::Running(server) if server.refresh_dependencies) {
+            ensure_node_modules(&self.runner, &self.worktree, &self.dirs)?;
+        }
         match self.slot_mut(language) {
-            Slot::Running(server) => Ok(server),
+            Slot::Running(server) => {
+                server.refresh_dependencies = false;
+                Ok(server)
+            }
             Slot::PreparationFailed { message, .. } | Slot::Failed(message) => bail!("{message}"),
             Slot::Idle => unreachable!(),
         }
@@ -306,6 +314,7 @@ impl LspManager {
                 client,
                 documents: BTreeMap::new(),
                 restarted,
+                refresh_dependencies: false,
             })),
             Err(error) => Slot::Failed(redact(&format!("{error:#}"))),
         }
@@ -429,6 +438,21 @@ fn read_document(worktree: &Path, path: &Path) -> Result<Document> {
 }
 
 impl Server {
+    fn watched_files_changed(&mut self, root: &Path, changes: Vec<FileEvent>) -> Result<()> {
+        self.client.did_change_watched_files(changes)?;
+        let paths: Vec<_> = self.documents.keys().cloned().collect();
+        for path in paths {
+            match read_document(root, &path) {
+                Ok(document) => {
+                    let (_, id) = language_id(&path).expect("open document language");
+                    self.open(&path, id, document)?;
+                }
+                Err(_) => self.close(&path)?,
+            }
+        }
+        Ok(())
+    }
+
     fn open(&mut self, path: &Path, language_id: &str, document: Document) -> Result<()> {
         if self.documents.get(path) == Some(&document) {
             return Ok(());
@@ -451,6 +475,61 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn watched_changes_reach_typescript_when_the_ruby_send_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            cache: dir.path().join("cache"),
+            state: dir.path().join("state"),
+            config: dir.path().join("config"),
+        };
+        let worktree = dir.path().join("pr");
+        fs::create_dir(&worktree).unwrap();
+        fs::create_dir_all(dirs.empty()).unwrap();
+        let runner = Runner::with(None, &[], dirs.empty(), None);
+        let config = Config::parse("[trust]\nrepos = [\"github.com/o/r\"]").unwrap();
+        let input = TrustInput {
+            base: ("github.com", "o", "r"),
+            trusted_repos: &config.trust.repos,
+            is_cross_repository: false,
+            changed_paths: &[],
+            changed_symlinks: &[],
+        };
+        let mut manager = LspManager::new(&runner, &worktree, &dirs, &config, &input).unwrap();
+        let server = |outgoing| {
+            let command = Command::new("fake LSP", std::path::PathBuf::from("/bin/cat"));
+            let client = Client::with_test_writer(&runner, &command, outgoing).unwrap();
+            Slot::Running(Box::new(Server {
+                client,
+                documents: BTreeMap::new(),
+                restarted: false,
+                refresh_dependencies: false,
+            }))
+        };
+        let (ruby, ruby_messages) = mpsc::channel();
+        let (typescript, typescript_messages) = mpsc::channel();
+        manager.ruby = server(ruby);
+        manager.typescript = server(typescript);
+        // Break the Ruby writer while the process and reader still appear live.
+        drop(ruby_messages);
+
+        let uri = file_uri(&manager.worktree.join("a.ts")).unwrap();
+        let change = FileEvent::new(uri, crate::lsp::FileChangeType::CHANGED);
+        let error = manager
+            .did_change_watched_files(vec![change.clone()])
+            .unwrap_err();
+        assert_eq!(error.to_string(), "言語サーバーが終了した");
+        assert_eq!(
+            typescript_messages.try_recv().unwrap(),
+            json!({
+                "jsonrpc": "2.0",
+                "method": "workspace/didChangeWatchedFiles",
+                "params": { "changes": [change] },
+            }),
+        );
+    }
 
     #[test]
     fn trust_upgrade_clears_a_failed_ruby_slot() {

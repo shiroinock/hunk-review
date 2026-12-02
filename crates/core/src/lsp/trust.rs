@@ -116,6 +116,11 @@ fn dependency_definition(path: &str) -> bool {
             | "gems.locked"
             | ".ruby-version"
             | ".tool-versions"
+            | ".nvmrc"
+            | ".node-version"
+            | "mise.toml"
+            | ".mise.toml"
+            | ".envrc"
             | "package.json"
             | "package-lock.json"
             | "npm-shrinkwrap.json"
@@ -132,9 +137,9 @@ fn dependency_definition(path: &str) -> bool {
     ) || name.ends_with(".gemspec")
         || (name.starts_with("tsconfig") && name.ends_with(".json"))
         || (name == "config" && dirs.rsplit('/').next() == Some(".bundle"))
-        || dirs
-            .split('/')
-            .any(|dir| dir == ".ruby-lsp" || (dir == "ruby_lsp" && name == "addon.rb"))
+        || dirs.split('/').any(|dir| {
+            matches!(dir, ".mise" | ".ruby-lsp") || (dir == "ruby_lsp" && name == "addon.rb")
+        })
         || Path::new(&path).ancestors().any(|part| {
             TYPESCRIPT_SDK_DIRS
                 .iter()
@@ -169,6 +174,12 @@ mod tests {
             "ruby_lsp/foo/addon.rb",
             "foo/.BuNdLe/CONFIG",
             "sub/.RUBY-LSP/foo.rb",
+            ".nvmrc",
+            "pkg/.NODE-VERSION",
+            "mise.toml",
+            "pkg/.mise.toml",
+            "sub/.MISE/tasks/setup",
+            "pkg/.envrc",
             "node_modules/typescript/lib/tsserver.js",
             "pkg/NODE_MODULES/plugin/index.js",
             ".yarn/sdks/typescript/lib/tsserver.js",
@@ -190,6 +201,7 @@ mod tests {
                     "src/node_modules.ts".into(),
                     "pkg/.vscode/pnpify-other/index.js".into(),
                     ".vscode/settings.json".into(),
+                    "pkg/.mise-other/tasks/setup".into(),
                 ],
                 ..input
             }),
