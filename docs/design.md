@@ -311,7 +311,7 @@ theme = "system"   # "system"(既定)・"paper"・"ink"
 | L4 | 開いたファイルのタブ(FileTab) | ファイル名、進み(`1/3`・済)、PR の外の印、グループの区切り | `div` |
 | L5 | 左の帯のファイルの行(FileListItem) | ファイル名、ディレクトリ、進み、選んでいる状態。グループの見出しと、全体の進みの棒 | `div`、`uniform_list` |
 | L6 | 下の帯(StatusBar) | 名前と記号の状態(`ruby-lsp ✓`・`ts-ls off`)、キーの手引きを横に並べる。文は入れない | `div` |
-| L11 | 浮き出し(Popover)と最小の Markdown(MarkdownText)、位置の hover のイベント | 段 4 の hover 用。窓の座標の点のそばに出す面、段落・コード・箇条書きだけの Markdown、CodeView と差分の部品(1列の `UnifiedDiff`、左右の `SplitDiff`=L8)が出す `Hovered`・`HoverEnded` | `deferred`・`anchored`、`div` |
+| L11 | 浮き出し(Popover)と最小の Markdown(MarkdownText)、位置の hover のイベント | 段 4 の hover 用。窓の座標の点のそばに出す面、段落・コード・箇条書きだけの Markdown、CodeView と差分の部品(1列と左右の差分の部品(L1・L2・L8))が出す `Hovered`・`HoverEnded` | `deferred`・`anchored`、`div` |
 | L7 | 知らせの帯(Banner) | 短い印と語(`PR 外 · verify! から`)と、`戻る` の口 | `div`、Button |
 
 lievre の `tokens.json` に足すトークン(Paper と Ink の両方に):
@@ -415,7 +415,7 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 - **付けたときの head が取れない場合**(`push -f` や rebase で PR の head から外れたとき):
   1. 印を付けるときに、キャッシュの clone に非公開の ref `refs/hunk-review/marks/pr-<番号>/<head>` を作って、その commit を gc から守る(これまでの印には付かない)。commit が clone の中に見つかったときも、取り直しのときも、見つけ次第この ref を必ず作る。
   2. 取るときは、まず clone の中を探す(ref か、まだ消えていない object)。無ければ `+<head の SHA>:refs/hunk-review/marks/pr-<番号>/<head の SHA>` を行き先のある refspec で1回だけ fetch する。やり方は「PR の head のチェックアウト」の普段の fetch と同じ(公開のリポジトリは包みを通さず、非公開は「7. gh の呼び出し」の認証の包みを通し、`-c credential.helper=` と利用者の proxy・CA の設定の決めも同じ)。GitHub は PR の古い head も SHA で取れることが多いが、保証はない。取れれば ref ができるので、次からは clone の中で済ませる。
-  3. 掃除:古い worktree の掃除(PR が閉じたら・30 日使わなければ)で消すのは worktree と、**どの印の `head` も指さない** `refs/hunk-review/marks/pr-<番号>/` の ref、閉じた PR の印のファイルと ref、`refs/hunk-review/pr/<番号>`(後の2つは閉じて 30 日たったもの。下の通り)だけ。印が指す ref は、印が残る限り残す。印を付け直して `head` が新しくなると古い ref はどの印も指さなくなり、次の掃除で消える。掃除は、段 4 の掃除の入口(アプリの起動後の背景で1回・`--clean`。worktree の条件は段 4 のとおり)に足して、全部の PR の印と ref を見て流す(PR を開いたとき・閉じたときにも流す)。段 4 の worktree を消すときの `refs/hunk-review/pr/<番号>` も、ここで閉じて 30 日たったものを消す。閉じた PR の印のファイルと ref は、PR が閉じて 30 日たったら一緒に消す(開き直した PR は閉じた扱いから外れる)。閉じた日は `gh pr view --json state,closedAt` の `closedAt` で取り、段 4 の掃除の問い合わせに足す。worktree がもう無い PR は、印のファイルの一覧から PR を引いて問い合わせる。
+  3. 掃除:古い worktree の掃除(PR が閉じたら・30 日使わなければ)で消すのは worktree と、**どの印の `head` も指さない** `refs/hunk-review/marks/pr-<番号>/` の ref、閉じた PR の印のファイルと ref、`refs/hunk-review/pr/<番号>`(後の2つは閉じて 30 日たったもの。下の通り。`[cleanup] closed = false` のときは、この 30 日の削除もしない)だけ。印が指す ref は、印が残る限り残す。印を付け直して `head` が新しくなると古い ref はどの印も指さなくなり、次の掃除で消える。掃除は、段 4 の掃除の入口(アプリの起動後の背景で1回・`--clean`。worktree の条件は段 4 のとおり)に足して、全部の PR の印と ref を見て流す(PR を開いたとき・閉じたときにも流す)。段 4 の worktree を消すときの `refs/hunk-review/pr/<番号>` も、ここで閉じて 30 日たったものを消す。閉じた PR の印のファイルと ref は、PR が閉じて 30 日たったら一緒に消す(開き直した PR は閉じた扱いから外れる)。閉じた日は `gh pr view --json state,closedAt` の `closedAt` で取り、段 4 の掃除の問い合わせに足す。worktree がもう無い PR は、印のファイルの一覧から PR を引いて問い合わせる。
   4. どちらでも取れなければ、`前回から` は出さず、`変更` は決められないので、その path に触れる今の見ていない hunk に短い注(`前回の版なし`)を出すだけにする(上の「`変更` の判定」)。印は消さず、`head` はそのまま残す(あとで取れるようになったら使える)。エラーの文は「7. gh の呼び出し」と同じ伏せ字(`gh[pousr]_…`・`github_pat_…`)を通して標準エラーに出す。
 - **印の側に残すもの**:`head`・`viewedAt`(既にある)と、`mergeBase`(付けたときの merge-base の SHA。足す。無い印では `変更` を出さない)。差分そのものは保存しない(古い版は git から取れるときだけ作る)。blob の oid は持たない(GitHub は oid で blob を出さず、commit から引けば足りる)。足した `mergeBase` は省いてよい項目なので、印の形は version 1 のままでよい。
 - **決めないこと**:2つ前より古い版との比べ(いまの印は最後に付けた1つ)、名前の変更を追う interdiff、コメントとの関係(段 5)。
@@ -424,7 +424,6 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
   - `git diff <付けたときの head>:<path> <今の head>:<path>` で path が片側に無いとき(印がファイル削除の hunk、2つの head の間でファイルが消えた・足された)の事前の確かめと、`変更` なし/`印の hunk が無くなった` のどちらにするか。
   - 印付けと掃除の競合(ref を先に作り印のファイルを後に書く間に掃除が走る):同じロック、書く順、作ったばかりの ref の猶予。
   - 取れない場合 2 の fetch の再試行の頻度(PR を開くたび・セッションごと・失敗の記録と間隔)。
-  - 「閉じて 30 日」の掃除に要る PR の状態と閉じた時刻の取り方(起動のたびに gh を呼ぶか、見たときに手元に記録するか。状態が取れないときは消さない)。
   - `mergeBase` を足して version 1 のままにするとき、段 4 の読み手が未知の項目を保つか(serde の flatten など)、version を上げるか。
   - `mergeBase` から付けたときの head までの hunk の作り直しを、「差分の取り方」と同じ呼び出し(範囲全体・`-M -U3`・利用者の設定を切る・attributes を読ませない)にすること(key と occurrence を合わせるため)。
 
@@ -449,7 +448,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
   - アプリはトークンを読まず、`gh auth token` も呼ばない。引数にもトークンを入れない。
   - 子プロセスの環境を画面やログに出さない。
   - gh・git のエラーの文を画面に出すときは、念のため `gh[pousr]_…`・`github_pat_…` の形を伏せ字にする。
-  - ログは `$XDG_STATE_HOME/hunk-review/log/` に置き、起こしたコマンドの名前と終わりのコードだけを残す。
+  - ログは `$XDG_STATE_HOME/hunk-review/log/` に置き、起こしたコマンドの名前と終わりのコードを残す(段 4 で、手元の clone を使わなかった理由と、掃除で消した worktree の名前・数が足される)。
 
 ## 8. LSP
 
@@ -545,7 +544,7 @@ repos = ["github.com/owner/repo"]
 - **消す時**(ポインタの hover。`K` の浮き出しは、`Esc`・キー・押した・スクロール・タブの切り替え・再読込でだけ消え、ポインタの動きでは消えない。`K` とポインタの hover は世代を別に持ち、`K` が出ている間はポインタの hover を出さない):ポインタが別の位置へ動いた・字の上から外れた・押した・スクロールした・キーを押した・タブを切り替えた・再読込のとき。浮き出しはポインタを拾わない(中へ移れない・字は選べない)。古い答えは捨てる(世代の番号。最後の要求だけ効く)。
 - **サーバーを起こすか**:ポインタの hover は起こさない(`ruby-lsp ✓`・`ts-ls ✓` のときだけ問う。通りがかりで `npm ci` や bundle の組み立てを走らせない)。`K` は定義と同じく、起こして待つ。答えが空のとき、ポインタでは何も出さず、`K` では帯 `なし`。失敗は帯 `失敗`(定義と同じ)。
 - **定義を待たせない**:ポインタの hover は、スレッドの要求の列に1つだけの「保留の hover」の枠で持つ(新しいものが来たら置き換え。処理中の古い hover も `$/cancelRequest` で捨てる)。定義・`K`・信頼・再読込の要求が先に処理され、hover は列が空のときだけ処理する。スレッドは応答を待つ間も要求の channel を見る(select)。処理中のポインタの hover は、新しい hover・定義・`K`・タブの切り替え・再読込・押した・スクロールが来たら `$/cancelRequest` を送って捨て、保留の枠も空にする。ポインタの hover の時間切れは 2 秒、`K` は定義と同じ 5 秒。
-- **描き方**:lievre の `Popover`(ポインタの右下、窓の端では反対側。`K` では、キャレットの行の下に出す:行の高さは固定(24px)なので、見えている先頭の行・スクロール量・view の枠から窓の座標を出す。そのために要る口(view の枠・先頭の行)を lievre の CodeView に足すかは PR ② で決める。最大 480×320 px、超えたら縦スクロール)の中に、lievre の `MarkdownText`(段落・フェンスのコード・行の中のコード・箇条書き・見出し・水平線だけ。リンクは字だけ、HTML は字のまま)。コードは色分けしない。外部の Markdown の crate は足さない。
+- **描き方**:lievre の `Popover`(ポインタの右下、窓の端では反対側。`K` では、キャレットの行の下に出す:行の高さは固定(24px)なので、見えている先頭の行・スクロール量・view の枠から窓の座標を出す。そのために要る口(view の枠・先頭の行)を lievre の CodeView に足す必要が出たら、PR ② の前に lievre の PR を出す(② はそのマージを待つ)。最大 480×320 px、超えたら縦スクロール)の中に、lievre の `MarkdownText`(段落・フェンスのコード・行の中のコード・箇条書き・見出し・水平線だけ。リンクは字だけ、HTML は字のまま)。コードは色分けしない。外部の Markdown の crate は足さない。
 - **LSP の層**:`LspManager::hover(path, position, start: bool)`(`start` が false なら、起きていないサーバーには問わず `None`)。位置は UTF-16 の桁に直す(定義と同じ)。
 
 #### 下の帯(PR ①)
@@ -574,7 +573,7 @@ repos = ["github.com/owner/repo"]
 | `⌃Tab` / `⌃⇧Tab` | 開いているタブを順に切り替える(左の帯の並び。PR のタブ、PR の外のタブ) |
 | `⌃W` | PR の外のタブを閉じる(PR のタブは閉じない) |
 
-- **いまの hunk**:タブごとの hunk の番号で持つ(キャレットとは別)。キャレットが動くと、その位置を含む hunk(hunk の外なら直前の hunk)に替わる。head 側の行が無いファイル(消したファイル)ではキャレットを出さず、番号だけで `j`・`k`・`n`・`Space` が効く。`j`・`k`・`]`・`[`・`n` は hunk の最初の head 側の行の先頭の字(空白を除く)にキャレットを置き、hunk の頭が画面の上から 1/4 の高さに来るようにスクロールする。削除だけの hunk(文脈の行は残るが、変えた行が head 側に無い)は、hunk の中の最初の head 側の行(文脈の行)に置く。キャレットがまだ無いタブは、最初の hunk の最初の行から始める。
+- **いまの hunk**:タブごとの hunk の番号で持つ(キャレットとは別)。キャレットが動くと、その位置を含む hunk(hunk の外なら直前の hunk)に替わる。head 側の行が無いファイル(消したファイル)ではキャレットを出さず、番号だけで `j`・`k`・`n`・`Space` が効く。`j`・`k`・`]`・`[`・`n` は hunk の最初の head 側の行の先頭の字(空白を除く)にキャレットを置き、hunk の頭が画面の上から 1/4 の高さに来るようにスクロールする。削除だけの hunk(文脈の行は残るが、変えた行が head 側に無い)は、hunk の中の最初の head 側の行(文脈の行)に置く。(段 4b の「削除だけの hunk(新側の行が無い)」は、interdiff で行を写すための別の定義で、こことは使い分ける。)キャレットがまだ無いタブは、最初の hunk の最初の head 側の行から始める。
 - **キャレットの出し方**:lievre の選択の描画を使い、キャレットの位置の1字(行末では行末の空き)を選択として出す。新しい部品は足さない。選択が無いときだけキャレットを出し、選択をしたらそちらを優先する。
 - **キー配置の決め方**:vim と同じ字(`j`・`k`・`w`・`b`・`K`)を hunk・語・hover に使う。修飾キーの付いた組(⌘・⌃)は、OS やブラウザの慣れ(`⌃Tab`・`⌃W`)に合わせた。`Tab` は溝のチェックボックスと `+` への移動のために空けておく(段 5 まで効かせない)。
 - **検索**:段 4 には入れない(後の段)。
@@ -591,7 +590,7 @@ repos = ["github.com/owner/repo"]
 
 - **使い方は「物の置き場」としてだけ**:手元の clone から worktree は切らない。手元の clone を汚さないため(`git worktree add` は手元の `.git/worktrees` を書き、手元で `git worktree prune`・`gc` をすると壊れる。detached の HEAD や refs も増える)。代わりに、キャッシュの clone の `objects/info/alternates` に手元の clone の `objects` の絶対 path を1行書き、足りない object を手元から読ませる(`git clone --reference` と同じ仕組み)。fetch は足りない分だけネットから取る。worktree・ref・差分は今までどおりキャッシュの clone で作る。大きいリポジトリの最初の fetch が、手元にある分だけ短くなる。
 - **手元の clone を汚さない約束**:手元の clone に対して流す git は、読むものだけ(`rev-parse --git-common-dir`・`rev-parse --is-shallow-repository`・`remote get-url origin`・`config --get`・`config --get-regexp`)。書く操作・fetch・checkout・`status`(index を書き換える)は流さない。試験で、使ったあとの手元の clone の `.git` の中身(ファイルの一覧と中身)が変わらないことを確かめる。
-- **確かめ**:path が git のリポジトリ(bare でもよい)で、`origin` の URL が設定の `host/owner/repo` と同じ(大文字小文字を区別しない、`.git` の有無・ssh と https の違いは吸収する)で、**部分 clone でも浅い clone でもない**ときだけ使う(`rev-parse --is-shallow-repository` が `false`、`config --get extensions.partialclone` が無く、`config --get-regexp '^remote\..*\.(promisor|partialclonefilter)$'` が空。どれも読むだけ。該当なしは終わりのコード 1 で返るので「無い」として扱う)。借りると fetch は手元にある object を取らないので、欠けた blob が残らないようにする。合わなければ使わず、標準エラーとログに理由を出して、いつもの取り方に進む。ただし、キャッシュの clone の `alternates` に行が既にある(前に借りたことがある)ときは、確かめに落ちたら使わずに進むのでなく、失敗にして理由と直し方(下の「alternates は足すだけ」)を出す(部分 clone などになった手元の clone を借り続けて、共有のキャッシュを壊さないため)。
+- **確かめ**:path が git のリポジトリ(bare でもよい)で、`origin` の URL が設定の `host/owner/repo` と同じ(大文字小文字を区別しない、`.git` の有無・ssh と https の違いは吸収する)で、**部分 clone でも浅い clone でもない**ときだけ使う(`rev-parse --is-shallow-repository` が `false`、`config --get extensions.partialclone` が無く、`config --get-regexp '^remote\..*\.(promisor|partialclonefilter)$'` が空。どれも読むだけ。該当なしは終わりのコード 1 で返るので「無い」として扱う)。借りると fetch は手元にある object を取らないので、欠けた blob が残らないようにする。合わなければ使わず、標準エラーとログに理由を出して、いつもの取り方に進む。ただし、キャッシュの clone の `alternates` に行が既にある(前に借りたことがある)ときは、今の設定の path だけでなく、alternates の**どの行**の先も、同じ確かめ(部分でも浅くもない)を、開くたびに通す。落ちたら使わずに進むのでなく、失敗にして理由と直し方(下の「alternates は足すだけ」)を出す(部分 clone などになった手元の clone を借り続けて、共有のキャッシュを壊さないため)。
 - **alternates は足すだけ**:アプリは `objects/info/alternates` に行を足す(同じ行が既にあれば足さない。fetch の前に毎回確かめる)。消さず、書き換えない。設定を外す・path を替えると、借りた object を自分のものにしていないキャッシュの clone は壊れうるので、そのときは、使う側が窓を閉じてから `$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git` と `$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/` の両方を消す(次に開くと取り直し、worktree も作り直す。README に書く)。設定と合わない古い行(前の設定の path)は、借り続けて構わない(object が残っている間は動く。消えたら下の扱い)。手元で object が消えて(`gc --prune`・auto gc で到達できなくなった object)キャッシュの clone が読めなくなったときも、自動では直さず、画面に `手元の clone の object が無い` と出し、同じ直し方を標準エラーに出す(ネットワークの失敗や手元の clone の path が無いときとは、文を分ける)。auto gc で消えるのは手元の ref から届かなくなった object だけなので、ふだんは起きにくい。起きたら手で直す。借りるのをやめたいときのための `repack` や、自動の捨て直しは、競合の組み合わせが多いので段 4 では持たない。
 - **`--clone` は持たない**(共有のキャッシュに一時の借り先を書かないため)。
 
@@ -612,7 +611,7 @@ unused_days = 30   # 0 で、使わなかった日数では消さない
 closed = true      # false で、閉じた・マージした PR を理由には消さない
 ```
 
-- **ログ**:消した worktree の名前と、消した数、手元の clone を使わなかった理由(path は出してよく、URL の認証部分は伏せる)を `$XDG_STATE_HOME/hunk-review/log/` に残す(「7. gh の呼び出し」の、コマンドの名前と終わりのコードだけの決めに、この2つを足す。トークンは入れない)。画面には出さない。
+- **ログ**:消した worktree の名前と、消した数、手元の clone を使わなかった理由(path は出してよく、URL の認証部分は伏せる)を `$XDG_STATE_HOME/hunk-review/log/` に残す(「7. gh の呼び出し」のログの決めに足す。トークンは入れない)。画面には出さない。
 - **段 4b との関係**:見た印のファイルと、非公開の ref `refs/hunk-review/marks/…`、`refs/hunk-review/pr/<番号>`(閉じて 30 日たったもの)の掃除は段 4b で足す(同じ掃除の入口に足す)。段 4 は worktree だけ(clone が膨らむのは段 4b まで受ける)。
 
 #### 確かめ(段 4 の終わり)
