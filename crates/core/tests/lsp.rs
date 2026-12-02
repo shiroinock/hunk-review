@@ -71,6 +71,7 @@ impl Fixture {
             },
             is_cross_repository: fork,
             changed_paths: paths,
+            changed_symlinks: &[],
         }
     }
 

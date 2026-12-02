@@ -469,6 +469,7 @@ mod tests {
             trusted_repos: &config.trust.repos,
             is_cross_repository: true,
             changed_paths: &[],
+            changed_symlinks: &[],
         };
         let mut manager = LspManager::new(&runner, &worktree, &dirs, &config, &input).unwrap();
         manager.ruby = Slot::Failed("previous failure".into());
