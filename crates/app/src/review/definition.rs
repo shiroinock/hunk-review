@@ -854,7 +854,12 @@ mod tests {
         let worktree = dirs.worktrees().join("pr-1");
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::create_dir_all(dirs.empty()).unwrap();
-        let runner = Runner::with(Some(&path), &[dirs.cache.clone()], dirs.empty(), None);
+        let runner = Runner::with(
+            Some(&path),
+            std::slice::from_ref(&dirs.cache),
+            dirs.empty(),
+            None,
+        );
         if runner.resolve("typescript-language-server").is_err()
             || !std::env::var_os("HUNK_REVIEW_TSSERVER")
                 .is_some_and(|tsserver| Path::new(&tsserver).is_file())
