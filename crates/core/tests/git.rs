@@ -489,13 +489,13 @@ exit 1
     assert_eq!(log.matches(" git fetch ").count(), 2);
 }
 
-/// lease を放した直後でも、別 thread が git を起動する fork から exec までの間は、
+/// lease や cache の lock を放した直後でも(取れたら握ったまま返る)、別 thread が git を起動する fork から exec までの間は、
 /// 子がロックの記述を持つ。その間だけ flock が残るので、取れるまで少し待つ。
 /// (並列のテストで稀に起きる。lease 自体の解放漏れではない。単独実行では起きない。)
 fn wait_unlocked(file: &std::fs::File) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while file.try_lock().is_err() {
-        assert!(std::time::Instant::now() < deadline, "lease が解放されない");
+        assert!(std::time::Instant::now() < deadline, "lock が解放されない");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
@@ -521,7 +521,7 @@ fn stage4_followup_cleanup_skips_a_busy_cache_until_next_run() {
     lease
         .set_modified(now - Duration::from_secs(31 * 86_400))
         .unwrap();
-    cache_lock.try_lock().unwrap();
+    wait_unlocked(&cache_lock);
 
     let clean = || {
         run(
