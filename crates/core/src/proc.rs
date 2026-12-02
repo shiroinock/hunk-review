@@ -388,7 +388,8 @@ impl Runner {
         let _ = writeln!(file, "{time} {}", message.replace(['\r', '\n'], " "));
     }
 
-    pub(crate) fn warn(&self, message: &str) {
+    /// 標準エラーとログにアプリの警告を1行出す。
+    pub fn warn(&self, message: &str) {
         let message = message.replace(['\r', '\n'], " ");
         eprintln!("{message}");
         self.note(&message);

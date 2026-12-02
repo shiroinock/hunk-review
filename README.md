@@ -55,6 +55,7 @@ command = ["typescript-language-server", "--stdio"]
 
 - アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、コマンドの名前と終わりのコード、worktree の掃除や手元の clone の利用結果を残す。
 - git・gh は、シェルを通さず、掃除した `PATH`(相対・空の項目と、キャッシュの中を除く)から探した絶対の path で起こす。fetch のほかの git は利用者の設定を切り、PR の `.gitattributes` を読まない。
+- 手元の clone の `origin` は URL にあるホスト名で照合する。`~/.ssh/config` の `Host` 別名は展開しないため、別名のまま照合できなければその clone は使わない。
 - 手元の clone の指定を外したり替えたりしても、以前の alternates の行は残る。借用済みのキャッシュで指定先の検証に失敗したときや、「手元の clone の object が無い」と出たときは、該当する窓を閉じ、標準エラーに出る `$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git` と `$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/` を両方消す。次に PR を開くと取り直す。
 
 ## LSP

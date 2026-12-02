@@ -485,9 +485,10 @@ exit 1
 }
 
 #[test]
-fn stage4_cache_lock_serializes_cleanup_after_taking_worktree_lease() {
+fn stage4_followup_cleanup_skips_a_busy_cache_until_next_run() {
     use std::fs::File;
-    use std::time::{Duration, Instant, SystemTime};
+    use std::sync::mpsc;
+    use std::time::{Duration, SystemTime};
 
     use hunk_review_core::cleanup::{RunOptions, run};
     use hunk_review_core::session::open;
@@ -506,46 +507,33 @@ fn stage4_cache_lock_serializes_cleanup_after_taking_worktree_lease() {
         .unwrap();
     cache_lock.try_lock().unwrap();
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let candidate = worktree.clone();
-    let cleaning = std::thread::spawn(move || {
-        while candidate.is_dir() && Instant::now() < deadline {
-            run(
-                &context.dirs,
-                &context.config.cleanup,
-                &context.runner,
-                &context.git,
-                None,
-                RunOptions {
-                    now,
-                    dry_run: false,
-                },
-                |_, _| {},
-            )
-            .unwrap();
-            // 試験側が lease を確かめている瞬間に飛ばされた場合だけ、試し直す。
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    let clean = || {
+        run(
+            &context.dirs,
+            &context.config.cleanup,
+            &context.runner,
+            &context.git,
+            None,
+            RunOptions {
+                now,
+                dry_run: false,
+            },
+            |_, _| {},
+        )
+    };
+    std::thread::scope(|scope| {
+        let (done, result) = mpsc::channel();
+        scope.spawn(move || done.send(clean()).unwrap());
+        let result = result.recv_timeout(Duration::from_secs(5));
+        cache_lock.unlock().unwrap();
+        result.expect("掃除が cache lock を待った").unwrap();
     });
-    loop {
-        match lease.try_lock() {
-            Err(std::fs::TryLockError::WouldBlock) => break,
-            Ok(()) => lease.unlock().unwrap(),
-            Err(error) => panic!("{error}"),
-        }
-        assert!(
-            !cleaning.is_finished(),
-            "掃除が cache lock を待たずに終わった"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "掃除が worktree の lease を取らない"
-        );
-        std::thread::sleep(Duration::from_millis(10));
-    }
     assert!(worktree.is_dir());
-    cache_lock.unlock().unwrap();
-    cleaning.join().unwrap();
+    lease.try_lock().unwrap();
+    lease.unlock().unwrap();
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert!(log.contains("worktree の掃除は次回に回す example.com/o/r/pr-1"));
+    clean().unwrap();
     assert!(!worktree.exists());
 }
 

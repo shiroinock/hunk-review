@@ -327,7 +327,13 @@ impl Cleaner<'_> {
         // キャッシュの clone の代わりに symlink の先のリポジトリを操作しない。
         let has_clone = Repo::cache_exists(self.dirs, &git_dir)?;
         let result = if has_clone {
-            let _cache = Repo::cache_lock(&git_dir)?;
+            let Some(_cache) = Repo::try_cache_lock(&git_dir)? else {
+                self.runner.note(&format!(
+                    "キャッシュの clone は使用中。worktree の掃除は次回に回す {}",
+                    path.strip_prefix(root)?.display()
+                ));
+                return Ok(());
+            };
             Repo { git_dir }.remove_worktree(self.runner, self.git, &real)
         } else {
             fs::remove_dir_all(&real).map_err(Into::into)

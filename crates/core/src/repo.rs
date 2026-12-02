@@ -10,7 +10,7 @@
 //!   CAs) but not their credential helpers.
 //! - The user's own clones are never touched.
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -148,8 +148,10 @@ pub fn remote_matches(url: &str, host: &str, owner: &str, repo: &str) -> bool {
         )
     } else if let Some((remote_host, path)) = url.split_once(':') {
         (
-            remote_host.strip_prefix("git@").unwrap_or(remote_host),
-            path,
+            remote_host
+                .rsplit_once('@')
+                .map_or(remote_host, |(_, host)| host),
+            path.trim_start_matches('/'),
         )
     } else {
         return false;
@@ -366,6 +368,21 @@ impl Repo {
 
     /// cache clone の作成、alternates の更新、worktree の変更を直列にする。
     pub(crate) fn cache_lock(path: &Path) -> Result<File> {
+        let file = Self::open_cache_lock(path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    pub(crate) fn try_cache_lock(path: &Path) -> Result<Option<File>> {
+        let file = Self::open_cache_lock(path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    fn open_cache_lock(path: &Path) -> Result<File> {
         let parent = path.parent().context("cache clone の親が無い")?;
         let mut name = path
             .file_name()
@@ -374,12 +391,10 @@ impl Repo {
         fs::create_dir_all(parent)?;
         name.push(".lock");
         let lock = parent.join(name);
-        let file = match lock_file(&lock, true) {
+        Ok(match lock_file(&lock, true) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => lock_file(&lock, false)?,
             result => result?,
-        };
-        file.lock()?;
-        Ok(file)
+        })
     }
 
     pub(crate) fn cache_exists(dirs: &Dirs, git_dir: &Path) -> Result<bool> {
@@ -781,6 +796,24 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage4_followup_scp_origin_strips_user_and_leading_slash() {
+        for url in [
+            "git@github.com:/o/r",
+            "alice@GitHub.COM:O/R.git",
+            "alice@work@github.com:/o/r",
+            "github.com:/o/r",
+        ] {
+            assert!(remote_matches(url, "github.com", "o", "r"), "{url}");
+        }
+        assert!(!remote_matches(
+            "alice@work-github:o/r",
+            "github.com",
+            "o",
+            "r"
+        ));
+    }
 
     #[test]
     fn base_refs_never_nest_and_stay_short() {

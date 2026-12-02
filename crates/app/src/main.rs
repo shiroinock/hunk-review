@@ -169,7 +169,7 @@ fn clean(dirs: &Dirs, config: &Config, dry_run: bool) -> anyhow::Result<()> {
         match Gh::new(&runner, &config.gh.wrapper) {
             Ok(gh) => Some(gh),
             Err(error) => {
-                eprintln!("閉じた PR の掃除を飛ばす ({error:#})");
+                runner.warn(&format!("閉じた PR の掃除を飛ばす ({error:#})"));
                 None
             }
         }
