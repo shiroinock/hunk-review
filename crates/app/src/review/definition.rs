@@ -552,8 +552,10 @@ impl Review {
                 if let State::Ready(ready) = &self.state
                     && let Some(tab) = ready.selected_outside()
                 {
-                    tab.view
-                        .update(cx, |view, cx| view.scroll_to_line(line, cx));
+                    tab.view.update(cx, |view, cx| {
+                        view.scroll_to_line(line, cx);
+                        view.select(None, cx);
+                    });
                     self.set_cursor(TabId::Outside(path), Some(caret), cx);
                 }
             }
@@ -936,6 +938,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stage4_key_followup_back_clears_outside_selection(cx: &mut TestAppContext) {
+        use lievre_gpui::core::code::Selection;
+
+        let temp = TempDir::new();
+        let (worker, _) = Worker::fake_requests();
+        cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+        let (review, cx) = cx.add_window_view(|_, cx| hover_review(&temp.0, worker, cx));
+        let origin = TabId::Outside("outside.ts".into());
+        let caret = Position::new(0, 2);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                let view = ready.selected_outside().unwrap().view.clone();
+                view.update(cx, |view, cx| {
+                    view.select(
+                        Some(Selection {
+                            anchor: Position::new(0, 0),
+                            head: Position::new(0, 5),
+                        }),
+                        cx,
+                    )
+                });
+                ready.files.insert(0, FileState::Binary);
+                review.history.push(JumpOrigin {
+                    tab: origin.clone(),
+                    line: 0,
+                    caret,
+                });
+                review.open_file(0, cx);
+            });
+        });
+        cx.simulate_keystrokes("ctrl--");
+        cx.read(|cx| {
+            let review = review.read(cx);
+            assert_eq!(review.active_caret(), Some((origin, caret)));
+            assert!(review.caret_is_selection(cx));
+        });
+    }
+
+    #[gpui::test]
     fn stage4_key_fixes_navigation_and_selection(cx: &mut TestAppContext) {
         use crate::review::DiffView;
         use crate::review_progress::Hunks;
@@ -1047,7 +1091,7 @@ mod tests {
                 view.select(Some(Selection::caret(Position::new(2, 1))), cx)
             });
             review.update(cx, |review, cx| {
-                review.caret_pressed(tab.clone(), None, true, cx);
+                review.pr_caret_pressed(tab.clone(), Position::new(2, 1), None, true, cx);
                 review.restore_caret_after_press(cx);
             })
         });

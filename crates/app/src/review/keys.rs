@@ -11,6 +11,8 @@ use super::{DiffView, FileState, PrJump, Ready, Review, State};
 use crate::diff_mode::DiffMode;
 use crate::history::TabId;
 use crate::jump::BannerSpec;
+use crate::scroll_anchor::ScrollAnchor;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Key<'a> {
@@ -103,13 +105,14 @@ pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Op
 
 #[derive(Default)]
 pub(super) struct Navigation {
-    hunk: usize,
+    hunk: Option<usize>,
     reveal: bool,
 }
 
 pub(super) struct Cursor {
     // Head line and UTF-8 byte column, even in split mode.
     pub(super) position: Position,
+    pub(super) anchor: Option<Arc<ScrollAnchor>>,
     drawn: Option<Selection>,
     preferred_column: Option<usize>,
 }
@@ -118,6 +121,7 @@ impl Cursor {
     pub(super) fn new(position: Position) -> Self {
         Self {
             position,
+            anchor: None,
             drawn: None,
             preferred_column: None,
         }
@@ -130,7 +134,7 @@ fn clamp_hunk(index: usize, len: usize) -> Option<usize> {
 
 fn next_unviewed(
     files: impl IntoIterator<Item = Vec<bool>>,
-    after: Option<(usize, usize)>,
+    after: Option<(usize, Option<usize>)>,
 ) -> Option<(usize, usize)> {
     let mut unviewed = files.into_iter().enumerate().flat_map(|(file, marks)| {
         marks
@@ -139,11 +143,11 @@ fn next_unviewed(
             .filter_map(move |(hunk, viewed)| (!viewed).then_some((file, hunk)))
     });
     let first = unviewed.next()?;
-    if after.is_none_or(|after| first > after) {
+    if after.is_none_or(|after| (first.0, Some(first.1)) > after) {
         return Some(first);
     }
     unviewed
-        .find(|position| Some(*position) > after)
+        .find(|&(file, hunk)| Some((file, Some(hunk))) > after)
         .or(Some(first))
 }
 
@@ -185,26 +189,28 @@ fn column_at(text: &str, mut byte: usize) -> usize {
 }
 
 fn word_byte(text: &str, byte: usize, direction: Direction) -> Option<usize> {
-    let word = |ch: char| ch.is_alphanumeric() || ch == '_';
+    let class = |ch: char| {
+        if ch.is_whitespace() {
+            0
+        } else if ch.is_alphanumeric() || ch == '_' {
+            1
+        } else {
+            2
+        }
+    };
     match direction {
         Direction::Next => {
             let suffix = &text[byte..];
-            let next = match suffix.chars().next()? {
-                ch if ch.is_whitespace() => suffix,
-                ch if word(ch) => suffix.trim_start_matches(word),
-                ch => &suffix[ch.len_utf8()..],
-            }
-            .trim_start();
+            let kind = class(suffix.chars().next()?);
+            let next = suffix
+                .trim_start_matches(|ch| class(ch) == kind)
+                .trim_start();
             (!next.is_empty()).then_some(text.len() - next.len())
         }
         Direction::Previous => {
             let prefix = text[..byte].trim_end();
-            let ch = prefix.chars().next_back()?;
-            Some(if word(ch) {
-                prefix.trim_end_matches(word).len()
-            } else {
-                prefix.len() - ch.len_utf8()
-            })
+            let kind = class(prefix.chars().next_back()?);
+            Some(prefix.trim_end_matches(|ch| class(ch) == kind).len())
         }
     }
 }
@@ -403,7 +409,7 @@ impl Ready {
 fn hunk_caret(diff: &FileDiff, hunk: usize) -> Option<Position> {
     let row = match diff.hunks.get(hunk) {
         Some(hunk) if hunk.new_len > 0 => &diff.rows[diff.row_of_new(hunk.new_start.max(1))?],
-        Some(_) => return None,
+        Some(hunk) => nearest_head_row(diff, hunk.rows.start)?.1,
         None => diff.rows.iter().find(|row| row.new.is_some())?,
     };
     Some(Position::new(
@@ -427,20 +433,72 @@ fn clamp_pr_caret(diff: &FileDiff, at: Position) -> Option<Position> {
     ))
 }
 
-fn hunk_at(diff: &FileDiff, line: usize) -> Option<usize> {
-    if diff.hunks.is_empty() {
-        return None;
+fn nearest_head_row(diff: &FileDiff, row: usize) -> Option<(usize, &lievre_gpui::core::diff::Row)> {
+    let row = row.min(diff.rows.len());
+    let after = diff.rows[row..]
+        .iter()
+        .enumerate()
+        .find(|(_, line)| line.new.is_some())
+        .map(|(i, line)| (row + i, line));
+    let before = diff.rows[..row]
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, line)| line.new.is_some());
+    after
+        .into_iter()
+        .chain(before)
+        .min_by_key(|(i, _)| i.abs_diff(row))
+}
+
+pub(super) fn restore_pr_caret(
+    diff: &FileDiff,
+    anchor: &ScrollAnchor,
+    byte: usize,
+) -> Option<Position> {
+    let (_, row) = nearest_head_row(diff, anchor.restore_position(&diff.rows))?;
+    Some(Position::new(
+        row.new?.checked_sub(1)? as usize,
+        column_at(&row.text, byte),
+    ))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HunkPosition {
+    BeforeFirst,
+    In(usize),
+    After(usize),
+}
+
+impl HunkPosition {
+    fn index(self) -> Option<usize> {
+        match self {
+            Self::BeforeFirst => None,
+            Self::In(index) | Self::After(index) => Some(index),
+        }
     }
-    let row = diff.row_of_new(u32::try_from(line).ok()?.checked_add(1)?)?;
-    diff.hunks
-        .partition_point(|hunk| {
-            if hunk.new_len > 0 {
-                hunk.new_start as usize <= line + 1
-            } else {
-                hunk.rows.start <= row
-            }
-        })
+}
+
+fn hunk_position(diff: &FileDiff, line: usize) -> HunkPosition {
+    let Some(row) = u32::try_from(line)
+        .ok()
+        .and_then(|line| line.checked_add(1))
+        .and_then(|line| diff.row_of_new(line))
+    else {
+        return HunkPosition::BeforeFirst;
+    };
+    let Some(index) = diff
+        .hunks
+        .partition_point(|hunk| hunk.rows.start <= row)
         .checked_sub(1)
+    else {
+        return HunkPosition::BeforeFirst;
+    };
+    if row < diff.hunks[index].rows.end {
+        HunkPosition::In(index)
+    } else {
+        HunkPosition::After(index)
+    }
 }
 
 impl Review {
@@ -477,16 +535,25 @@ impl Review {
         }
     }
 
+    fn current_hunk(&self, ready: &Ready, index: usize, cx: &App) -> HunkPosition {
+        if let Some(hunk) = ready.navigation.get(&index).and_then(|nav| nav.hunk) {
+            return HunkPosition::In(hunk);
+        }
+        if let Some(FileState::Shown { view, .. }) = ready.files.get(&index)
+            && let Some(cursor) = self.cursors.get(&TabId::Pr(index))
+        {
+            return hunk_position(view.diff(cx), cursor.position.line);
+        }
+        HunkPosition::BeforeFirst
+    }
+
     fn navigate(&mut self, command: Command, cx: &mut Context<Self>) {
         let State::Ready(ready) = &self.state else {
             return;
         };
         let tab = ready.active_tab();
         let current = match tab {
-            Some(TabId::Pr(index)) => Some((
-                index,
-                ready.navigation.get(&index).map_or(0, |nav| nav.hunk),
-            )),
+            Some(TabId::Pr(index)) => Some((index, self.current_hunk(ready, index, cx))),
             _ => None,
         };
         match command {
@@ -502,17 +569,12 @@ impl Review {
                         )
                     })
                     .collect();
-                let before_first =
-                    match (ready.files.get(&file), self.cursors.get(&TabId::Pr(file))) {
-                        (Some(FileState::Shown { view, .. }), Some(cursor)) => {
-                            hunk_at(view.diff(cx), cursor.position.line).is_none()
-                        }
-                        _ => false,
-                    };
-                let next = if before_first && counts[file] > 0 && direction == Direction::Next {
-                    Some((file, 0))
-                } else {
-                    next_hunk(&counts, file, hunk, direction)
+                let next = match (hunk, direction) {
+                    (HunkPosition::BeforeFirst, Direction::Next) if counts[file] > 0 => {
+                        Some((file, 0))
+                    }
+                    (HunkPosition::After(index), Direction::Previous) => Some((file, index)),
+                    _ => next_hunk(&counts, file, hunk.index().unwrap_or(0), direction),
                 };
                 if ready.scanning && next.is_none_or(|(next, _)| next != file) {
                     self.defer_navigation(command, cx);
@@ -530,9 +592,10 @@ impl Review {
             Command::Unviewed => {
                 if ready.scanning {
                     self.defer_navigation(command, cx);
-                } else if let Some((file, hunk)) =
-                    next_unviewed((0..ready.progress.len()).map(|i| ready.viewed(i)), current)
-                {
+                } else if let Some((file, hunk)) = next_unviewed(
+                    (0..ready.progress.len()).map(|i| ready.viewed(i)),
+                    current.map(|(file, hunk)| (file, hunk.index())),
+                ) {
                     self.reveal_hunk(file, hunk, cx);
                 } else {
                     let label = if ready.progress.iter().any(|file| file.hunks.is_pending()) {
@@ -547,7 +610,7 @@ impl Review {
             Command::Mark => {
                 if let Some((file, hunk)) = current {
                     let viewed = ready.viewed(file);
-                    if let Some(hunk) = clamp_hunk(hunk, viewed.len()) {
+                    if let Some(hunk) = clamp_hunk(hunk.index().unwrap_or(0), viewed.len()) {
                         self.save_mark(file, hunk, !viewed[hunk], cx);
                     } else if matches!(ready.files.get(&file), Some(FileState::Loading)) {
                         self.defer_navigation(command, cx);
@@ -595,7 +658,7 @@ impl Review {
             return;
         };
         let nav = ready.navigation.entry(file).or_default();
-        nav.hunk = hunk;
+        nav.hunk = Some(hunk);
         nav.reveal = true;
         self.open_file(file, cx);
     }
@@ -621,28 +684,27 @@ impl Review {
         };
         let nav = ready.navigation.entry(file).or_default();
         let diff = view.diff(cx);
-        nav.hunk = clamp_hunk(nav.hunk, diff.hunks.len()).unwrap_or(0);
+        nav.hunk = nav.hunk.and_then(|hunk| clamp_hunk(hunk, diff.hunks.len()));
+        let hunk = nav.hunk.unwrap_or(0);
         let reveal = std::mem::take(&mut nav.reveal);
         let old = self.cursors.get(&tab).map(|cursor| cursor.position);
         let caret = if let Some(jump) = jump {
             clamp_pr_caret(diff, jump.caret)
         } else if reveal {
-            hunk_caret(diff, nav.hunk)
+            hunk_caret(diff, hunk)
         } else {
             old.and_then(|at| clamp_pr_caret(diff, at))
-                .or_else(|| hunk_caret(diff, nav.hunk))
+                .or_else(|| hunk_caret(diff, hunk))
         };
-        if jump.is_some() || (old.is_some() && !reveal) {
-            nav.hunk = caret.and_then(|at| hunk_at(diff, at.line)).unwrap_or(0);
+        if jump.is_some() {
+            nav.hunk = None;
         }
         if reveal {
             let offset = (f32::from(self.body_height.get()) / (ROW * 4.0)).round() as usize;
             let pane = Pane::Diff(view.clone());
             let row = match &view {
-                DiffView::Unified(_) => diff.hunks.get(nav.hunk).map_or(0, |hunk| hunk.rows.start),
-                DiffView::Split(view) if !diff.hunks.is_empty() => {
-                    view.read(cx).band(nav.hunk).start
-                }
+                DiffView::Unified(_) => diff.hunks.get(hunk).map_or(0, |hunk| hunk.rows.start),
+                DiffView::Split(view) if !diff.hunks.is_empty() => view.read(cx).band(hunk).start,
                 DiffView::Split(_) => 0,
             };
             pane.scroll(cx)
@@ -746,12 +808,11 @@ impl Review {
         }
         self.pressed_caret = None;
         let Some(position) = at else {
-            if let Some(cursor) = self.cursors.get_mut(&tab) {
-                cursor.drawn = None;
-            }
+            self.cursors.remove(&tab);
+            self.reset_current_hunk(&tab);
             return;
         };
-        self.update_current_hunk(&tab, position.line, cx);
+        self.reset_current_hunk(&tab);
         // Lievre owns the selection until the pointer is released.
         self.pressed_caret = Some(tab.clone());
         self.cursors.insert(tab, Cursor::new(position));
@@ -760,12 +821,41 @@ impl Review {
         }
     }
 
-    fn update_current_hunk(&mut self, tab: &TabId, line: usize, cx: &App) {
-        if let (&TabId::Pr(index), State::Ready(ready)) = (tab, &mut self.state)
-            && let Some(FileState::Shown { view, .. }) = ready.files.get(&index)
+    pub(super) fn pr_caret_pressed(
+        &mut self,
+        tab: TabId,
+        clicked: Position,
+        head: Option<Position>,
+        jump: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(head) = head {
+            self.caret_pressed(tab, Some(head), jump, cx);
+        } else if matches!(&self.state, State::Ready(ready) if ready.active_tab().as_ref() == Some(&tab))
         {
-            ready.navigation.entry(index).or_default().hunk =
-                hunk_at(view.diff(cx), line).unwrap_or(0);
+            let nearest = match self.pane(&tab) {
+                Some(Pane::Diff(view)) => {
+                    nearest_head_row(view.diff(cx), clicked.line).and_then(|(_, row)| {
+                        Some(Position::new(
+                            row.new?.checked_sub(1)? as usize,
+                            column_at(&row.text, clicked.column),
+                        ))
+                    })
+                }
+                _ => None,
+            };
+            self.caret_pressed(tab.clone(), None, false, cx);
+            if let Some(position) = nearest {
+                self.cursors.insert(tab, Cursor::new(position));
+            }
+        }
+    }
+
+    fn reset_current_hunk(&mut self, tab: &TabId) {
+        if let (&TabId::Pr(index), State::Ready(ready)) = (tab, &mut self.state)
+            && let Some(nav) = ready.navigation.get_mut(&index)
+        {
+            nav.hunk = None;
         }
     }
 
@@ -783,7 +873,7 @@ impl Review {
         }
         let next = next.unwrap_or(at);
         self.ensure_caret_visible(&tab, next, cx);
-        self.update_current_hunk(&tab, next.line, cx);
+        self.reset_current_hunk(&tab);
         self.set_cursor(tab.clone(), Some(next), cx);
         self.cursors.get_mut(&tab).unwrap().preferred_column = preferred;
     }
@@ -912,8 +1002,8 @@ mod tests {
     fn stage4_keys_unviewed_wrap_and_hunk_boundaries() {
         let marks = || [vec![true, false], vec![], vec![false, true]];
         assert_eq!(next_unviewed(marks(), None), Some((0, 1)));
-        assert_eq!(next_unviewed(marks(), Some((0, 1))), Some((2, 0)));
-        assert_eq!(next_unviewed(marks(), Some((2, 0))), Some((0, 1)));
+        assert_eq!(next_unviewed(marks(), Some((0, Some(1)))), Some((2, 0)));
+        assert_eq!(next_unviewed(marks(), Some((2, Some(0)))), Some((0, 1)));
         assert_eq!(next_unviewed([vec![], vec![true]], None), None);
         assert_eq!(clamp_hunk(5, 0), None);
         assert_eq!(clamp_hunk(5, 2), Some(1));
@@ -934,7 +1024,7 @@ mod tests {
             ((0, 4), Motion::Left, Some((0, 1))),
             ((0, 2), Motion::Right, Some((0, 4))),
             ((0, 1), Motion::Word(Next), Some((0, 6))),
-            ((0, 6), Motion::Word(Next), Some((0, 7))),
+            ((0, 6), Motion::Word(Next), Some((2, 0))),
             ((0, 7), Motion::Word(Previous), Some((0, 6))),
             ((0, 6), Motion::Word(Previous), Some((0, 1))),
             ((0, 8), Motion::Right, Some((1, 0))),
@@ -960,14 +1050,14 @@ mod tests {
 
         let context = diff("before\nremoved\n after\n", "before\n after\n", 1);
         assert_eq!(hunk_caret(&context, 0), Some(Position::new(0, 0)));
-        assert_eq!(hunk_at(&context, 1), Some(0));
+        assert_eq!(hunk_position(&context, 1), HunkPosition::After(0));
 
         let deleted = diff("removed\n", "", 1);
         assert_eq!(clamp_hunk(3, deleted.hunks.len()), Some(0));
         assert_eq!(hunk_caret(&deleted, 0), None);
 
         let unchanged = diff("\tあ\n", "\tあ\n", 1);
-        assert_eq!(hunk_at(&unchanged, 0), None);
+        assert_eq!(hunk_position(&unchanged, 0), HunkPosition::BeforeFirst);
         assert_eq!(hunk_caret(&unchanged, 0), Some(Position::new(0, 1)));
     }
 
@@ -1010,12 +1100,79 @@ mod tests {
         use lievre_gpui::core::diff::diff;
 
         let new = diff("a\nb\nc\nd\nz", "a\nb\nc\nd\n\tあ", 0);
-        assert_eq!(hunk_at(&new, 2), None);
+        assert_eq!(hunk_position(&new, 2), HunkPosition::BeforeFirst);
         let at = clamp_pr_caret(&new, Position::new(99, 3)).unwrap();
         assert_eq!(at, Position::new(4, 1));
-        assert_eq!(hunk_at(&new, at.line), Some(0));
+        assert_eq!(hunk_position(&new, at.line), HunkPosition::In(0));
         let marks = || [vec![false], vec![], vec![false]];
-        assert_eq!(next_unviewed(marks(), Some((1, 0))), Some((2, 0)));
-        assert_eq!(next_unviewed(marks(), Some((2, 0))), Some((0, 0)));
+        assert_eq!(next_unviewed(marks(), Some((1, Some(0)))), Some((2, 0)));
+        assert_eq!(next_unviewed(marks(), Some((2, Some(0)))), Some((0, 0)));
+    }
+
+    #[test]
+    fn stage4_key_followup_hunk_edges_and_delete_only_motion() {
+        use lievre_gpui::core::diff::diff;
+
+        let changes = diff("a\nold\nb\nc\nold2\nd", "a\nnew\nb\nc\nnew2\nd", 1);
+        assert_eq!(hunk_position(&changes, 0), HunkPosition::BeforeFirst);
+        assert_eq!(hunk_position(&changes, 1), HunkPosition::In(0));
+        assert_eq!(
+            hunk_position(&changes, 5),
+            HunkPosition::After(changes.hunks.len() - 1)
+        );
+        let marks = || [vec![false, false], vec![false]];
+        assert_eq!(next_unviewed(marks(), Some((0, None))), Some((0, 0)));
+        assert_eq!(
+            next_unviewed([vec![true, false]], Some((0, None))),
+            Some((0, 1))
+        );
+
+        let deletion = diff("a\nremoved\n  next", "a\n  next", 0);
+        assert_eq!(deletion.hunks[0].new_len, 0);
+        assert_eq!(hunk_caret(&deletion, 0), Some(Position::new(1, 2)));
+        assert_eq!(
+            nearest_head_row(&deletion, deletion.hunks[0].rows.start)
+                .unwrap()
+                .1
+                .new,
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn stage4_key_followup_caret_follows_content_on_reload() {
+        use lievre_gpui::core::diff::diff;
+
+        let before = diff("", "あtarget\ncontext\ncontext2", 0);
+        let anchor = ScrollAnchor::new(&before.rows, 0);
+        let after = diff(
+            "あtarget\ncontext\ncontext2",
+            "inserted\nあtarget\ncontext\ncontext2",
+            1,
+        );
+        assert_eq!(anchor.restore(&after.rows), 0);
+        assert_eq!(
+            restore_pr_caret(&after, &anchor, 3),
+            Some(Position::new(1, 3))
+        );
+
+        let gone = diff("", "b", 0);
+        assert_eq!(
+            restore_pr_caret(&gone, &anchor, 3),
+            Some(Position::new(0, 1))
+        );
+    }
+
+    #[test]
+    fn stage4_key_followup_words_group_punctuation() {
+        let text = "one::two -> three";
+        let next = |byte| word_byte(text, byte, Next);
+        let previous = |byte| word_byte(text, byte, Previous);
+        assert_eq!(next(0), Some(3));
+        assert_eq!(next(3), Some(5));
+        assert_eq!(next(5), Some(9));
+        assert_eq!(next(9), Some(12));
+        assert_eq!(previous(12), Some(9));
+        assert_eq!(previous(5), Some(3));
     }
 }

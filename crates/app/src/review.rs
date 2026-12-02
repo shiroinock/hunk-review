@@ -307,6 +307,7 @@ enum Loaded {
         /// Syntax colors of base and of head, by line.
         spans: Option<SyntaxSpans>,
         top: Option<usize>,
+        caret: Option<Position>,
     },
 }
 
@@ -500,11 +501,23 @@ impl Review {
                                 let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
                                 this.cursors = std::mem::take(&mut this.cursors)
                                     .into_iter()
-                                    .filter_map(|(tab, cursor)| {
+                                    .filter_map(|(tab, mut cursor)| {
                                         let TabId::Pr(old) = tab else { return None };
                                         let new = *by_path
                                             .get(ready.opened.files.get(old)?.raw.path())?;
-                                        Some((TabId::Pr(new), Cursor::new(cursor.position)))
+                                        if let Some(FileState::Shown { view, .. }) =
+                                            ready.files.get(&old)
+                                        {
+                                            let rows = view.diff(cx);
+                                            cursor.anchor = u32::try_from(cursor.position.line)
+                                                .ok()
+                                                .and_then(|line| line.checked_add(1))
+                                                .and_then(|line| rows.row_of_new(line))
+                                                .map(|row| {
+                                                    Arc::new(ScrollAnchor::new(&rows.rows, row))
+                                                });
+                                        }
+                                        Some((TabId::Pr(new), cursor))
                                     })
                                     .collect();
                                 (tabs, selected, scroll_anchors)
@@ -708,6 +721,10 @@ impl Review {
             .scroll_anchors
             .get(ready.opened.files[index].raw.path())
             .cloned();
+        let caret_anchor = self
+            .cursors
+            .get(&TabId::Pr(index))
+            .and_then(|cursor| Some((cursor.anchor.clone()?, cursor.position.column)));
         let opened = ready.opened.clone();
         let session = self.session.clone();
         let generation = self.generation;
@@ -727,6 +744,8 @@ impl Review {
                 } => {
                     let diff = file_diff(&layout, &old, &new);
                     let top = anchor.map(|anchor| anchor.restore(&diff.rows));
+                    let caret = caret_anchor
+                        .and_then(|(anchor, byte)| keys::restore_pr_caret(&diff, &anchor, byte));
                     let spans = (!long_lines)
                         .then(|| Language::from_path(&change.path()))
                         .flatten()
@@ -742,6 +761,7 @@ impl Review {
                         hunks: layout.hunks,
                         spans,
                         top,
+                        caret,
                     }
                 }
             })
@@ -767,11 +787,15 @@ impl Review {
                         hunks,
                         spans,
                         top,
+                        caret,
                     }) => {
                         ready.resolve_hunks(index, Hunks::Known(hunks));
                         ready
                             .scroll_anchors
                             .remove(ready.opened.files[index].raw.path());
+                        if let Some(caret) = caret {
+                            this.cursors.insert(TabId::Pr(index), Cursor::new(caret));
+                        }
                         let viewed = ready.viewed(index);
                         let top = jump_scroll.and_then(|jump| jump.scroll.row(&diff)).or(top);
                         let save_viewed =
@@ -816,8 +840,9 @@ impl Review {
                                             let caret = jump::head_line(false, *new).map(|line| {
                                                 Position::new(line as usize, position.column)
                                             });
-                                            this.caret_pressed(
+                                            this.pr_caret_pressed(
                                                 TabId::Pr(index),
+                                                *position,
                                                 caret,
                                                 jump::jumps_on_press(
                                                     modifiers.secondary(cx),
@@ -879,8 +904,9 @@ impl Review {
                                             let caret = jump::head_line(left, *new).map(|line| {
                                                 Position::new(line as usize, position.column)
                                             });
-                                            this.caret_pressed(
+                                            this.pr_caret_pressed(
                                                 TabId::Pr(index),
+                                                *position,
                                                 caret,
                                                 jump::jumps_on_press(
                                                     modifiers.secondary(cx),
