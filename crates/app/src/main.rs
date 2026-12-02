@@ -162,7 +162,7 @@ fn main() {
             },
             move |window, cx| {
                 follow_appearance(window, theme);
-                cx.new(|cx| Review::new(context, pr, cx))
+                cx.new(|cx| Review::new(context, pr, true, cx))
             },
         )
         .expect("窓を開けない");

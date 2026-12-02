@@ -2,11 +2,11 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use hunk_review_core::config::Config;
 use hunk_review_core::hunk::Status as Change;
 use hunk_review_core::lsp::trust_store::{Source, TrustStore, trusted_repos};
@@ -49,6 +49,7 @@ pub enum Request {
     SetTrust {
         allow: bool,
         selected: Option<PathBuf>,
+        reply: async_channel::Sender<Result<()>>,
     },
     Shutdown,
 }
@@ -88,13 +89,18 @@ struct Thread {
 }
 
 impl Thread {
-    fn shutdown(&self) -> bool {
+    fn shutdown(&self) {
         if !self.stopping.swap(true, Ordering::AcqRel) {
             let _ = self.tx.send(Request::Shutdown);
-            true
-        } else {
-            false
         }
+    }
+
+    fn finished(&self) -> bool {
+        self.join
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished)
     }
 
     fn join_until(&self, deadline: Instant) -> bool {
@@ -121,7 +127,7 @@ impl Thread {
 
 #[derive(Default)]
 struct Registry {
-    threads: Vec<Weak<Thread>>,
+    threads: Vec<Arc<Thread>>,
     stopping: bool,
 }
 
@@ -146,8 +152,9 @@ fn spawn(
         stopping,
         join: Mutex::new(Some(join)),
     });
-    registry.threads.retain(|entry| entry.strong_count() != 0);
-    registry.threads.push(Arc::downgrade(&worker));
+    // 窓を閉じた worker も、終了処理が済むまでアプリ終了時の join に含める。
+    registry.threads.retain(|entry| !entry.finished());
+    registry.threads.push(worker.clone());
     Ok(worker)
 }
 
@@ -156,8 +163,20 @@ pub fn install_signals() -> Result<()> {
     thread::Builder::new()
         .name("hunk-review-signals".into())
         .spawn(move || {
-            if let Some(signal) = signals.forever().next() {
-                std::process::exit(stop_for_signal(&REGISTRY, signal, JOIN_LIMIT));
+            let mut incoming = signals.forever();
+            if let Some(signal) = incoming.next() {
+                if thread::Builder::new()
+                    .name("hunk-review-signal-shutdown".into())
+                    .spawn(move || {
+                        std::process::exit(stop_for_signal(&REGISTRY, signal, JOIN_LIMIT));
+                    })
+                    .is_err()
+                {
+                    std::process::exit(128 + signal);
+                }
+                if let Some(signal) = incoming.next() {
+                    std::process::exit(128 + signal);
+                }
             }
         })?;
     Ok(())
@@ -177,7 +196,7 @@ fn stop_all(registry: &Mutex<Registry>, limit: Duration) {
     let workers: Vec<_> = {
         let mut registry = registry.lock().unwrap();
         registry.stopping = true;
-        registry.threads.iter().filter_map(Weak::upgrade).collect()
+        registry.threads.clone()
     };
     for worker in &workers {
         worker.shutdown();
@@ -211,8 +230,8 @@ impl Worker {
         Ok((Self { thread, snapshot }, updates))
     }
 
-    pub fn sender(&self) -> mpsc::Sender<Request> {
-        self.thread.tx.clone()
+    pub fn reload_handle(&self) -> ReloadHandle {
+        ReloadHandle(self.thread.clone())
     }
 
     pub fn send(&self, request: Request) {
@@ -226,9 +245,7 @@ impl Worker {
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        if self.thread.shutdown() {
-            self.thread.join_until(Instant::now() + JOIN_LIMIT);
-        }
+        self.thread.shutdown();
     }
 }
 
@@ -366,30 +383,51 @@ impl Backend {
                 let _ = reply.try_send(result);
             }
             Request::WatchedFiles(changes) => self.watched_files(changes),
-            Request::SetTrust { allow, selected } => {
-                let store = TrustStore::new(&self.session.dirs);
-                let repo = repo_name(&self.opened);
-                let result = if allow {
-                    store.add(&repo)
-                } else {
-                    store.remove(&repo)
-                };
-                match result {
-                    Ok(()) => {
-                        let (config, source) = trust_config(&self.session, &self.opened);
-                        self.manager = make_manager(&self.session, &self.opened, &config);
-                        self.config = config;
-                        self.source = source;
-                        if let Some(path) = selected {
-                            self.did_open(&path);
-                        }
-                    }
-                    Err(error) => eprintln!("信頼の保存失敗: {error:#}"),
+            Request::SetTrust {
+                allow,
+                selected,
+                reply,
+            } => {
+                let result = self.set_trust(allow);
+                let saved = result.is_ok();
+                self.publish(None);
+                let _ = reply.try_send(result);
+                if saved && let Some(path) = selected {
+                    self.did_open(&path);
                 }
             }
             Request::Shutdown => {}
         }
         self.publish(None);
+    }
+
+    fn set_trust(&mut self, allow: bool) -> Result<()> {
+        let store = TrustStore::new(&self.session.dirs);
+        let repo = repo_name(&self.opened);
+        if allow {
+            // 待機中に head が変わった場合も、現在の PR で許せるものだけ控える。
+            let can_trust = with_pr_input(
+                &self.opened.pr,
+                &self.opened.info,
+                &self.opened.files,
+                &self.config,
+                |input| {
+                    decide(&hunk_review_core::lsp::TrustInput {
+                        trusted_repos: std::slice::from_ref(&repo),
+                        ..input.clone()
+                    }) == Trust::Trusted
+                },
+            );
+            anyhow::ensure!(can_trust, "この PR には信頼を設定できない");
+            store.add(&repo)?;
+        } else {
+            store.remove(&repo)?;
+        }
+        let (config, source) = trust_config(&self.session, &self.opened);
+        self.manager = make_manager(&self.session, &self.opened, &config);
+        self.config = config;
+        self.source = source;
+        Ok(())
     }
 
     fn did_open(&mut self, path: &Path) {
@@ -411,7 +449,23 @@ impl Backend {
             }
             session::open_checkout(&self.session, &next)?;
             match &mut self.manager {
-                Ok(manager) => manager.commit_retrust(input),
+                Ok(manager) => {
+                    manager.commit_retrust(input);
+                    let head_paths: std::collections::HashSet<_> = next
+                        .files
+                        .iter()
+                        .filter(|file| file.raw.has_new())
+                        .map(|file| file.raw.path())
+                        .collect();
+                    for file in &self.opened.files {
+                        if file.raw.has_new()
+                            && !head_paths.contains(file.raw.path())
+                            && let Err(error) = manager.did_close(file.path())
+                        {
+                            eprintln!("LSP のファイルを閉じられない: {error:#}");
+                        }
+                    }
+                }
                 Err(_) => self.manager = make_manager(&self.session, &next, &config),
             }
             Ok::<_, anyhow::Error>(())
@@ -506,15 +560,25 @@ fn watched_changes(session: &Context, old: &Opened, next: &Opened) -> Result<Vec
     Ok(events)
 }
 
-pub async fn reload(sender: mpsc::Sender<Request>, next: Opened) -> Result<Opened> {
-    let (reply, result) = async_channel::bounded(1);
-    sender
-        .send(Request::Retrust {
-            next: Box::new(next),
-            reply,
-        })
-        .map_err(|_| anyhow::anyhow!("LSP は終了済み"))?;
-    result.recv().await.context("LSP は終了済み")?
+pub struct ReloadHandle(Arc<Thread>);
+
+impl ReloadHandle {
+    pub async fn reload(&self, next: &Opened) -> Option<Result<Opened>> {
+        let (reply, result) = async_channel::bounded(1);
+        self.0
+            .tx
+            .send(Request::Retrust {
+                next: Box::new(next.clone()),
+                reply,
+            })
+            .ok()?;
+        result.recv().await.ok()
+    }
+
+    pub fn wait_for_shutdown(&self) -> bool {
+        self.0.shutdown();
+        self.0.join_until(Instant::now() + JOIN_LIMIT)
+    }
 }
 
 #[cfg(test)]
@@ -538,7 +602,7 @@ mod tests {
         })
         .unwrap();
         let registry = Mutex::new(Registry {
-            threads: vec![Arc::downgrade(&worker)],
+            threads: vec![worker.clone()],
             stopping: false,
         });
         assert_eq!(

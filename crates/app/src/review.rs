@@ -36,7 +36,7 @@ use crate::review_progress::{
 use crate::scroll_anchor::ScrollAnchor;
 
 mod definition;
-use definition::{OutsideTab, PrScroll, Press, outside_name};
+use definition::{OutsideTab, PrScroll, Press, QueuedLsp, outside_name};
 
 #[derive(Clone)]
 pub enum DiffView {
@@ -60,11 +60,14 @@ impl DiffView {
     }
 
     fn scroll_anchor(&self, cx: &App) -> ScrollAnchor {
-        let diff = match self {
+        ScrollAnchor::new(&self.diff(cx).rows, self.top_diff_row(cx))
+    }
+
+    fn diff<'a>(&self, cx: &'a App) -> &'a FileDiff {
+        match self {
             Self::Unified(view) => view.read(cx).diff(),
             Self::Split(view) => view.read(cx).diff(),
-        };
-        ScrollAnchor::new(&diff.rows, self.top_diff_row(cx))
+        }
     }
 
     fn top_diff_row(&self, cx: &App) -> usize {
@@ -249,11 +252,14 @@ pub struct Review {
     reloading: bool,
     reload_failed: bool,
     worker: Option<Worker>,
+    lsp_enabled: bool,
+    queued_lsp: Vec<QueuedLsp>,
     request_id: u64,
     presses: HashMap<TabId, Press>,
     history: JumpHistory,
     note: Option<BannerSpec>,
     confirm_trust: bool,
+    trust_save_failed: bool,
     /// How long opening the PR took, and each file (read, laid out and colored), for --capture.
     pub timings: Vec<(String, Duration)>,
 }
@@ -345,7 +351,12 @@ pub fn file_diff(layout: &Layout, old: &Text, new: &Text) -> FileDiff {
 }
 
 impl Review {
-    pub fn new(session: Arc<Session>, pr: PrRef, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Arc<Session>,
+        pr: PrRef,
+        lsp_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let this = Self {
             mode: diff_mode::load(&session.dirs.state.join("diff-mode")),
             session,
@@ -356,11 +367,14 @@ impl Review {
             reloading: false,
             reload_failed: false,
             worker: None,
+            lsp_enabled,
+            queued_lsp: Vec::new(),
             request_id: 0,
             presses: HashMap::new(),
             history: JumpHistory::default(),
             note: None,
             confirm_trust: false,
+            trust_save_failed: false,
             timings: Vec::new(),
         };
         this.load(cx);
@@ -370,9 +384,10 @@ impl Review {
     fn load(&self, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let pr = self.pr.clone();
-        let worker = self.worker.as_ref().map(Worker::sender);
+        let worker = self.worker.as_ref().map(Worker::reload_handle);
         let prepare_only = worker.is_some();
         let start = Instant::now();
+        let checkout_session = session.clone();
         let task = cx.background_executor().spawn(async move {
             if prepare_only {
                 session::open_prepare(&session, &pr)
@@ -381,13 +396,36 @@ impl Review {
             }
         });
         cx.spawn(async move |this, cx| {
-            let result = match (task.await, worker) {
-                (Ok(next), Some(worker)) => lsp_worker::reload(worker, next).await,
-                (result, _) => result,
+            let (result, restart_worker) = match (task.await, worker) {
+                (Ok(next), Some(worker)) => match worker.reload(&next).await {
+                    Some(result) => (result, false),
+                    None => {
+                        if this.update(cx, |_, _| ()).is_err() {
+                            return;
+                        }
+                        cx.background_executor()
+                            .spawn(async move {
+                                // 応答が切れても、古いサーバーが止まるまで checkout しない。
+                                if !worker.wait_for_shutdown() {
+                                    return (Err(anyhow::anyhow!("LSP を停止できない")), false);
+                                }
+                                (
+                                    session::open_checkout(&checkout_session, &next).map(|()| next),
+                                    true,
+                                )
+                            })
+                            .await
+                    }
+                },
+                (result, _) => (result, false),
             };
             this.update(cx, |this, cx| {
                 this.timings.push(("PR を開く".into(), start.elapsed()));
                 this.reloading = false;
+                if restart_worker {
+                    this.worker = None;
+                }
+                let reloaded = result.is_ok();
                 match result {
                     Ok(opened) => {
                         this.history.reload();
@@ -467,9 +505,22 @@ impl Review {
                     Err(e) if matches!(this.state, State::Ready(_)) => {
                         eprintln!("再読込失敗: {e:#}");
                         this.reload_failed = true;
+                        if restart_worker {
+                            this.start_lsp(cx);
+                        }
+                        if let State::Ready(ready) = &this.state {
+                            match (ready.active_tab(), &this.worker) {
+                                (Some(TabId::Pr(index)), _) => this.did_open_pr(index),
+                                (Some(TabId::Outside(path)), Some(worker)) => {
+                                    worker.send(lsp_worker::Request::DidOpen(path));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     Err(e) => this.state = State::Failed(format!("{e:#}").into()),
                 }
+                this.flush_queued_lsp(reloaded, cx);
                 cx.notify();
             })
             .ok();

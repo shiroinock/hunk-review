@@ -10,14 +10,15 @@ pub enum TabId {
 const DEPTH: usize = 50;
 
 #[derive(Default)]
+/// 行は 0 始まり。PR タブの項は head 側の行番号を持つ。
 pub struct JumpHistory(VecDeque<(TabId, usize)>);
 
 impl JumpHistory {
-    pub fn push(&mut self, tab: TabId, row: usize) {
+    pub fn push(&mut self, tab: TabId, line: usize) {
         if self.0.len() == DEPTH {
             self.0.pop_front();
         }
-        self.0.push_back((tab, row));
+        self.0.push_back((tab, line));
     }
 
     pub fn pop(&mut self) -> Option<(TabId, usize)> {

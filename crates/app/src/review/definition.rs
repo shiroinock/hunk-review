@@ -44,18 +44,39 @@ impl Press {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum PrScroll {
-    Head(u32),
-    Row(usize),
-}
+pub(super) struct PrScroll(pub u32);
 
 impl PrScroll {
     pub fn row(self, diff: &lievre_gpui::core::diff::FileDiff) -> Option<usize> {
-        match self {
-            Self::Head(line) => diff.row_of_new(line.checked_add(1)?),
-            Self::Row(row) => Some(row),
-        }
+        diff.row_of_new(self.0.saturating_add(1))
+            .or_else(|| diff.rows.iter().rposition(|row| row.new.is_some()))
     }
+}
+
+pub(super) enum QueuedLsp {
+    Definition {
+        path: PathBuf,
+        head_blob: Option<String>,
+        press: Press,
+        request_id: u64,
+    },
+    Trust(bool),
+}
+
+struct JumpOrigin {
+    tab: TabId,
+    line: usize,
+    name: SharedString,
+}
+
+fn head_line_at_row(rows: &[lievre_gpui::core::diff::Row], row: usize) -> usize {
+    let row = row.min(rows.len());
+    rows[row..]
+        .iter()
+        .chain(rows[..row].iter().rev())
+        .find_map(|row| row.new)
+        .unwrap_or(1)
+        .saturating_sub(1) as usize
 }
 
 impl Ready {
@@ -78,22 +99,28 @@ impl Ready {
         }
     }
 
-    fn jump_origin(&self, cx: &Context<Review>) -> Option<(TabId, usize)> {
+    fn jump_origin(&self, cx: &Context<Review>) -> Option<JumpOrigin> {
         let tab = self.active_tab()?;
-        let row = match &tab {
+        let line = match &tab {
             TabId::Pr(i) => match self.files.get(i) {
-                Some(FileState::Shown { view, .. }) => view.top_diff_row(cx),
+                Some(FileState::Shown { view, .. }) => {
+                    head_line_at_row(&view.diff(cx).rows, view.top_diff_row(cx))
+                }
                 _ => 0,
             },
             TabId::Outside(_) => top_row(&self.selected_outside()?.view.read(cx).scroll),
         };
-        Some((tab, row))
+        Some(JumpOrigin {
+            name: self.tab_name(&tab),
+            tab,
+            line,
+        })
     }
 }
 
 impl Review {
     pub(super) fn start_lsp(&mut self, cx: &mut Context<Self>) {
-        if self.worker.is_some() {
+        if !self.lsp_enabled || self.worker.is_some() {
             return;
         }
         let State::Ready(ready) = &self.state else {
@@ -152,40 +179,67 @@ impl Review {
     }
 
     pub(super) fn definition_at_press(&mut self, cx: &mut Context<Self>) {
-        if self.reloading {
-            return;
-        }
-        let (Some(worker), State::Ready(ready)) = (&self.worker, &self.state) else {
+        let (Some(_), State::Ready(ready)) = (&self.worker, &self.state) else {
             return;
         };
         let Some(tab) = ready.active_tab() else {
             return;
         };
-        let Some(Press { line, col }) = self.presses.get(&tab).cloned() else {
+        let Some(press) = self.presses.get(&tab).cloned() else {
             return;
         };
-        let path = match tab {
-            TabId::Pr(index) => ready.opened.files[index].path().into(),
-            TabId::Outside(path) => path,
+        let (path, head_blob) = match tab {
+            TabId::Pr(index) => {
+                let file = &ready.opened.files[index];
+                (file.path().into(), Some(file.raw.new_oid.clone()))
+            }
+            TabId::Outside(path) => (path, None),
         };
         self.request_id += 1;
+        if self.reloading {
+            self.queued_lsp
+                .retain(|request| !matches!(request, QueuedLsp::Definition { .. }));
+            self.queued_lsp.push(QueuedLsp::Definition {
+                path,
+                head_blob,
+                press,
+                request_id: self.request_id,
+            });
+            cx.notify();
+        } else {
+            self.send_definition(path, press, self.request_id, cx);
+        }
+    }
+
+    fn send_definition(
+        &self,
+        path: PathBuf,
+        press: Press,
+        request_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(worker) = &self.worker else { return };
         let (reply, result) = async_channel::bounded(1);
         worker.send(Request::Definition {
             path,
-            line,
-            utf16_col: col,
-            request_id: self.request_id,
+            line: press.line,
+            utf16_col: press.col,
+            request_id,
             reply,
         });
         cx.spawn(async move |this, cx| {
-            if let Ok(reply) = result.recv().await {
-                this.update(cx, |this, cx| {
-                    if reply.is_current(this.request_id) {
-                        this.apply_definition(reply.targets, cx);
-                    }
-                })
-                .ok();
-            }
+            let result = result.recv().await;
+            this.update(cx, |this, cx| match result {
+                Ok(reply) if reply.is_current(this.request_id) => {
+                    this.apply_definition(reply.targets, cx);
+                }
+                Err(_) if request_id == this.request_id => {
+                    this.note = Some(BannerSpec::note("LSP が停止"));
+                    cx.notify();
+                }
+                _ => {}
+            })
+            .ok();
         })
         .detach();
     }
@@ -205,20 +259,26 @@ impl Review {
                 cx.notify();
             }
             Action::OpenPr { index, line } => {
-                self.push_origin(cx);
-                self.open_pr_at(index, PrScroll::Head(line), cx);
+                let origin = ready.jump_origin(cx);
+                self.push_origin(origin);
+                self.open_pr_at(index, PrScroll(line), cx);
             }
-            Action::OpenOutside { path, line } => self.open_outside(path, line as usize, cx),
+            Action::OpenOutside { path, line } => {
+                let origin = ready.jump_origin(cx);
+                self.open_outside(path, line as usize, origin, cx);
+            }
         }
     }
 
-    fn push_origin(&mut self, cx: &Context<Self>) -> Option<SharedString> {
-        let State::Ready(ready) = &self.state else {
-            return None;
-        };
-        let (tab, row) = ready.jump_origin(cx)?;
-        let name = ready.tab_name(&tab);
-        self.history.push(tab, row);
+    fn push_origin(&mut self, origin: Option<JumpOrigin>) -> Option<SharedString> {
+        let JumpOrigin { tab, line, name } = origin?;
+        if let TabId::Outside(path) = &tab
+            && let State::Ready(ready) = &self.state
+            && !ready.outside.iter().any(|tab| tab.path == *path)
+        {
+            return Some(name);
+        }
+        self.history.push(tab, line);
         Some(name)
     }
 
@@ -236,12 +296,18 @@ impl Review {
         self.open_file(index, cx);
     }
 
-    fn open_outside(&mut self, path: PathBuf, line: usize, cx: &mut Context<Self>) {
+    fn open_outside(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        origin: Option<JumpOrigin>,
+        cx: &mut Context<Self>,
+    ) {
         let State::Ready(ready) = &self.state else {
             return;
         };
         if ready.outside.iter().any(|tab| tab.path == path) {
-            let source = self.push_origin(cx);
+            let source = self.push_origin(origin);
             self.show_outside_jump(path, line, source, cx);
             return;
         }
@@ -259,7 +325,7 @@ impl Review {
                 }
                 match result {
                     Ok((text, spans)) => {
-                        let source = this.push_origin(cx);
+                        let source = this.push_origin(origin);
                         let State::Ready(ready) = &mut this.state else {
                             return;
                         };
@@ -368,7 +434,7 @@ impl Review {
         };
         self.request_id += 1;
         match tab {
-            TabId::Pr(index) => self.open_pr_at(index, PrScroll::Row(row), cx),
+            TabId::Pr(index) => self.open_pr_at(index, PrScroll(row as u32), cx),
             TabId::Outside(path) => {
                 self.select_tab(TabId::Outside(path), cx);
                 if let State::Ready(ready) = &self.state
@@ -436,14 +502,11 @@ impl Review {
                         let cancel = view.clone();
                         bar = bar
                             .child("PR のコードを動かす")
-                            .child(
-                                Button::new("trust-allow", "許す")
-                                    .size(Size::Sm)
-                                    .disabled(self.reloading)
-                                    .on_click(move |_, _, cx| {
-                                        view.update(cx, |this, cx| this.set_trust(true, cx))
-                                    }),
-                            )
+                            .child(Button::new("trust-allow", "許す").size(Size::Sm).on_click(
+                                move |_, _, cx| {
+                                    view.update(cx, |this, cx| this.set_trust(true, cx))
+                                },
+                            ))
                             .child(
                                 Button::new("trust-cancel", "やめる")
                                     .size(Size::Sm)
@@ -458,7 +521,6 @@ impl Review {
                         bar = bar.child(
                             Button::new("trust-confirm", "信頼する")
                                 .size(Size::Sm)
-                                .disabled(self.reloading)
                                 .on_click(move |_, _, cx| {
                                     view.update(cx, |this, cx| {
                                         this.confirm_trust = true;
@@ -476,7 +538,6 @@ impl Review {
                     bar = bar.child(
                         Button::new("trust-remove", "信頼を外す")
                             .size(Size::Sm)
-                            .disabled(self.reloading)
                             .on_click(move |_, _, cx| {
                                 view.update(cx, |this, cx| this.set_trust(false, cx))
                             }),
@@ -484,6 +545,12 @@ impl Review {
                 }
                 _ => {}
             }
+        }
+        if !self.queued_lsp.is_empty() {
+            bar = bar.child(Badge::new("LSP 要求は再読込待ち"));
+        }
+        if self.trust_save_failed {
+            bar = bar.child(Badge::new("信頼の保存失敗").tone(Tone::Danger));
         }
         let view = cx.entity();
         bar.child(head)
@@ -497,10 +564,20 @@ impl Review {
     }
 
     fn set_trust(&mut self, allow: bool, cx: &mut Context<Self>) {
+        self.confirm_trust = false;
+        self.trust_save_failed = false;
+        self.request_id += 1;
         if self.reloading {
-            return;
+            self.queued_lsp.push(QueuedLsp::Trust(allow));
+        } else {
+            self.send_trust(allow, cx);
         }
+        cx.notify();
+    }
+
+    fn send_trust(&mut self, allow: bool, cx: &mut Context<Self>) {
         let (Some(worker), State::Ready(ready)) = (&self.worker, &self.state) else {
+            self.trust_save_failed = true;
             return;
         };
         let selected = match ready.active_tab() {
@@ -510,10 +587,63 @@ impl Review {
             Some(TabId::Outside(path)) => Some(path),
             _ => None,
         };
-        self.confirm_trust = false;
-        self.request_id += 1;
-        worker.send(Request::SetTrust { allow, selected });
-        cx.notify();
+        let (reply, result) = async_channel::bounded(1);
+        worker.send(Request::SetTrust {
+            allow,
+            selected,
+            reply,
+        });
+        cx.spawn(async move |this, cx| {
+            let failed = match result.recv().await {
+                Ok(Ok(())) => false,
+                Ok(Err(error)) => {
+                    eprintln!("信頼の保存失敗: {error:#}");
+                    true
+                }
+                Err(_) => true,
+            };
+            this.update(cx, |this, cx| {
+                this.trust_save_failed = failed;
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub(super) fn flush_queued_lsp(&mut self, reloaded: bool, cx: &mut Context<Self>) {
+        for request in std::mem::take(&mut self.queued_lsp) {
+            match request {
+                QueuedLsp::Trust(allow) => self.send_trust(allow, cx),
+                QueuedLsp::Definition {
+                    path,
+                    head_blob,
+                    press,
+                    request_id,
+                } if request_id == self.request_id => {
+                    let State::Ready(ready) = &self.state else {
+                        continue;
+                    };
+                    // 再読込後も同じ文書にだけ、押したときの位置を渡す。
+                    let same_document = match head_blob {
+                        Some(oid) => ready.opened.files.iter().any(|file| {
+                            file.raw.has_new()
+                                && file.raw.new_oid == oid
+                                && Path::new(&file.path()) == path.as_path()
+                        }),
+                        None => !reloaded && ready.outside.iter().any(|tab| tab.path == path),
+                    };
+                    if !same_document {
+                        self.note = Some(BannerSpec::note("位置を再指定"));
+                    } else if self.worker.is_none() {
+                        self.note = Some(BannerSpec::note("LSP が停止"));
+                    } else {
+                        self.send_definition(path, press, request_id, cx);
+                    }
+                }
+                QueuedLsp::Definition { .. } => {}
+            }
+        }
     }
 }
 
@@ -536,6 +666,45 @@ fn read_outside(root: &Path, path: &Path) -> Result<OutsideContent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::JumpHistory;
+    use lievre_gpui::core::diff::{FileDiff, Kind, Row};
+
+    #[test]
+    fn history_resolves_the_head_line_after_diff_rows_move() {
+        let row = |old, new: Option<u32>| Row {
+            kind: if new.is_some() {
+                Kind::Context
+            } else {
+                Kind::Del
+            },
+            old,
+            new,
+            text: String::new(),
+            hunk: None,
+        };
+        let before = [
+            row(Some(1), Some(1)),
+            row(Some(2), None),
+            row(Some(3), Some(2)),
+        ];
+        let mut history = JumpHistory::default();
+        history.push(TabId::Pr(1), head_line_at_row(&before, 1));
+        history.reload();
+        history.remap_pr(|index| index.checked_sub(1));
+        let (tab, line) = history.pop().unwrap();
+        assert_eq!((tab, line), (TabId::Pr(0), 1));
+
+        let after = FileDiff {
+            rows: vec![
+                row(Some(1), Some(1)),
+                row(Some(2), Some(2)),
+                row(Some(3), None),
+            ],
+            hunks: Vec::new(),
+        };
+        assert_eq!(PrScroll(line as u32).row(&after), Some(1));
+        assert_eq!(head_line_at_row(&after.rows, 2), 1);
+    }
 
     #[test]
     fn press_uses_the_byte_column_to_find_the_utf16_column() {

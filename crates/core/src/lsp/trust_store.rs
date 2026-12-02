@@ -64,10 +64,9 @@ impl TrustStore {
             .mode(0o600)
             .open(self.0.with_extension("lock"))?;
         lock.lock()?;
-        let (mut repos, warning) = self.load();
-        if let Some(warning) = warning {
-            eprintln!("{warning}");
-        }
+        let mut repos = self
+            .read()
+            .with_context(|| format!("{} の読込失敗", self.0.display()))?;
         if add {
             repos.insert(repo);
         } else {
@@ -159,6 +158,22 @@ mod tests {
         fs::create_dir(&store.0).unwrap();
         let (repos, warning) = store.load();
         assert!(repos.is_empty() && warning.is_some());
+    }
+
+    #[test]
+    fn edit_preserves_the_store_on_read_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TrustStore(dir.path().join("trusted-repos"));
+        for contents in [b"github.com/o/r\nwrong\n".as_slice(), b"\xff"] {
+            fs::write(&store.0, contents).unwrap();
+            assert!(store.add("github.com/o/new").is_err());
+            assert!(store.remove("github.com/o/r").is_err());
+            assert_eq!(fs::read(&store.0).unwrap().as_slice(), contents);
+        }
+        fs::remove_file(&store.0).unwrap();
+        fs::create_dir(&store.0).unwrap();
+        assert!(store.add("github.com/o/new").is_err());
+        assert!(store.0.is_dir());
     }
 
     #[test]
