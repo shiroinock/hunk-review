@@ -147,6 +147,9 @@ pub fn remote_matches(url: &str, host: &str, owner: &str, repo: &str) -> bool {
             parsed.path().trim_start_matches('/'),
         )
     } else if let Some((remote_host, path)) = url.split_once(':') {
+        if remote_host.contains('/') {
+            return false;
+        }
         (
             remote_host
                 .rsplit_once('@')
@@ -211,7 +214,7 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
             &pr.owner,
             &pr.repo
         ),
-        "origin が {} と一致しない",
+        "origin が {} と一致しない (ssh の別名は展開しない)",
         pr.repo_arg()
     );
     let objects = common
@@ -796,6 +799,22 @@ impl Repo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage4_scp_origin_rejects_slash_before_colon() {
+        for url in [
+            "/srv/mirrors/alice@github.com:o/r",
+            "mirrors/alice@github.com:o/r",
+        ] {
+            assert!(!remote_matches(url, "github.com", "o", "r"), "{url}");
+        }
+        assert!(remote_matches(
+            "alice@github.com:/o/r",
+            "github.com",
+            "o",
+            "r"
+        ));
+    }
 
     #[test]
     fn stage4_followup_scp_origin_strips_user_and_leading_slash() {
