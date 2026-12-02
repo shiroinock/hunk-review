@@ -534,7 +534,12 @@ fn stage4_followup_cleanup_skips_a_busy_cache_until_next_run() {
         result.expect("掃除が cache lock を待った").unwrap();
     });
     assert!(worktree.is_dir());
-    lease.try_lock().unwrap();
+    // 開いた側の後始末(別 thread の lease の解放)が済むまで少し待つ。
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while lease.try_lock().is_err() {
+        assert!(std::time::Instant::now() < deadline, "lease が解放されない");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     lease.unlock().unwrap();
     let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
     assert!(log.contains("worktree の掃除は次回に回す example.com/o/r/pr-1"));
