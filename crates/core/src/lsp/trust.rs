@@ -1,5 +1,8 @@
 //! Which head commits may run Ruby and use the worktree's TypeScript.
 
+use std::path::Path;
+
+use super::deps::TYPESCRIPT_SDK_DIRS;
 use crate::config::Config;
 use crate::hunk::{FileChange, Status};
 use crate::pr::{PrInfo, PrRef};
@@ -120,6 +123,11 @@ fn dependency_definition(path: &str) -> bool {
         || dirs
             .split('/')
             .any(|dir| dir == ".ruby-lsp" || (dir == "ruby_lsp" && name == "addon.rb"))
+        || Path::new(&path).ancestors().any(|part| {
+            TYPESCRIPT_SDK_DIRS
+                .iter()
+                .any(|(root, _)| part.ends_with(root))
+        })
 }
 
 #[cfg(test)]
@@ -148,6 +156,12 @@ mod tests {
             "ruby_lsp/foo/addon.rb",
             "foo/.BuNdLe/CONFIG",
             "sub/.RUBY-LSP/foo.rb",
+            "node_modules/typescript/lib/tsserver.js",
+            "pkg/NODE_MODULES/plugin/index.js",
+            ".yarn/sdks/typescript/lib/tsserver.js",
+            ".pnpm/store/index.js",
+            "pkg/.vscode/pnpify/typescript/lib/tsserver.js",
+            ".vscode/pnpify",
         ] {
             assert_eq!(
                 decide(&TrustInput {
@@ -157,8 +171,17 @@ mod tests {
                 Trust::Untrusted(Reason::DependencyDefinition(path.into())),
             );
         }
-        input.changed_paths = &[];
-        assert_eq!(decide(&input), Trust::Trusted);
+        assert_eq!(
+            decide(&TrustInput {
+                changed_paths: &[
+                    "src/node_modules.ts".into(),
+                    "pkg/.vscode/pnpify-other/index.js".into(),
+                    ".vscode/settings.json".into(),
+                ],
+                ..input
+            }),
+            Trust::Trusted
+        );
     }
 
     #[test]

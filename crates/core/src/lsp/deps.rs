@@ -12,6 +12,14 @@ use sha2::{Digest, Sha256};
 use crate::config::Dirs;
 use crate::proc::{Command, Env, Runner};
 
+// Each entry pairs a dependency root with the SDK directory below it.
+pub(super) const TYPESCRIPT_SDK_DIRS: [(&str, &str); 4] = [
+    ("node_modules", "typescript/lib"),
+    (".vscode/pnpify", "typescript/lib"),
+    (".yarn", "sdks/typescript/lib"),
+    (".pnpm", "sdks/typescript/lib"),
+];
+
 pub(super) fn environment() -> Env {
     Env {
         remove: ["NODE_OPTIONS", "NODE_PATH", "RUBYOPT", "RUBYLIB"]

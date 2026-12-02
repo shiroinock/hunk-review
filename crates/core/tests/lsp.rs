@@ -280,7 +280,13 @@ fn npm_runs_only_for_trusted_typescript_and_when_the_lock_changes() {
         manager.retrust(&f.input(true, false, &[])),
         Transition::Upgraded
     );
+    assert_eq!(manager.status(Language::TypeScript), Status::Off);
+    let untrusted_log = fs::read_to_string(&lsp_log).unwrap();
+    assert!(untrusted_log.contains("\"method\":\"shutdown\""));
+    assert!(untrusted_log.contains("\"method\":\"exit\""));
+    assert!(!npm.exists());
     manager.definition("a.ts", 0, 4).unwrap();
+    assert_eq!(manager.status(Language::TypeScript), Status::Ready);
     let log = fs::read_to_string(&npm).unwrap();
     assert_eq!(
         log.lines().collect::<Vec<_>>(),
@@ -322,6 +328,46 @@ fn npm_runs_only_for_trusted_typescript_and_when_the_lock_changes() {
         .definition("a.ts", 0, 4)
         .unwrap();
     assert_eq!(fs::read_to_string(&npm).unwrap(), log.repeat(2));
+}
+
+#[test]
+fn failed_npm_is_retried_on_the_next_definition() {
+    let mut f = Fixture::new();
+    let tsserver = f.tmp.path().join("tsserver.js");
+    fs::write(&tsserver, "").unwrap();
+    f.config.lsp.typescript.tsserver = Some(tsserver.to_string_lossy().into_owned());
+    f.write("a.ts", "let a = 0;\n");
+    f.write("package.json", "{}");
+    f.write("package-lock.json", "{}");
+    f.server("typescript-language-server", None, ":", ":");
+    let npm = f.log_path("npm");
+    f.script(
+        "npm",
+        &format!(
+            r#"
+if [[ ! -f {log} ]]; then
+  printf 'failed\n' >> {log}
+  exit 1
+fi
+printf 'succeeded\n' >> {log}
+"#,
+            log = quote(&npm.to_string_lossy()),
+        ),
+    );
+
+    let mut manager = f.manager(&f.input(true, false, &[]));
+    let error = manager.definition("a.ts", 0, 4).unwrap_err();
+    assert!(error.to_string().contains("npm ci"));
+    assert!(matches!(
+        manager.status(Language::TypeScript),
+        Status::Failed(_)
+    ));
+    assert_eq!(fs::read_to_string(&npm).unwrap(), "failed\n");
+    assert!(!f.log_path("typescript-language-server").exists());
+
+    assert!(manager.definition("a.ts", 0, 4).unwrap().is_empty());
+    assert_eq!(manager.status(Language::TypeScript), Status::Ready);
+    assert_eq!(fs::read_to_string(&npm).unwrap(), "failed\nsucceeded\n");
 }
 
 #[test]

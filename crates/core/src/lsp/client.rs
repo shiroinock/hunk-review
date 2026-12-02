@@ -124,7 +124,15 @@ impl Client {
     }
 
     pub fn is_running(&mut self) -> bool {
-        self.is_connected() && matches!(self.child.try_wait(), Ok(None))
+        self.is_connected() && matches!(self.reap_if_exited(), Ok(false))
+    }
+
+    fn reap_if_exited(&mut self) -> std::io::Result<bool> {
+        if self.child.try_wait()?.is_some() {
+            // Once reaped, the process group ID may be reused.
+            self.stopped = true;
+        }
+        Ok(self.stopped)
     }
 
     pub(super) fn is_connected(&self) -> bool {
@@ -176,6 +184,7 @@ impl Client {
         )
     }
 
+    /// Can wait up to 3 seconds. Do not call this on the UI thread.
     pub fn shutdown(&mut self) {
         if self.stopped {
             return;
@@ -190,12 +199,9 @@ impl Client {
                 .is_ok()
         {
             while Instant::now() < deadline {
-                match self.child.try_wait() {
-                    Ok(Some(_)) => {
-                        self.stopped = true;
-                        return;
-                    }
-                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                match self.reap_if_exited() {
+                    Ok(true) => return,
+                    Ok(false) => std::thread::sleep(Duration::from_millis(10)),
                     Err(_) => break,
                 }
             }
@@ -259,6 +265,7 @@ impl Client {
     }
 }
 
+/// Can wait up to 3 seconds. Do not drop this client on the UI thread.
 impl Drop for Client {
     fn drop(&mut self) {
         self.shutdown();

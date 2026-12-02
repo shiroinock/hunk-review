@@ -10,7 +10,7 @@ use lsp_types::{FileEvent, Uri};
 use serde_json::{Value, json};
 
 use super::client::Client;
-use super::deps::{ensure_node_modules, environment};
+use super::deps::{TYPESCRIPT_SDK_DIRS, ensure_node_modules, environment};
 use super::target::{Target, classify, file_uri};
 use super::trust::{Transition, Trust, TrustInput, decide, transition};
 use crate::config::{Config, Dirs, Lsp};
@@ -79,13 +79,16 @@ enum Slot {
     #[default]
     Idle,
     Running(Box<Server>),
+    PreparationFailed {
+        message: String,
+        restarting: bool,
+    },
     Failed(String),
 }
 
 struct Server {
     client: Client,
     documents: BTreeMap<PathBuf, Document>,
-    trusted: bool,
     restarted: bool,
 }
 
@@ -95,6 +98,7 @@ struct Document {
     text: String,
 }
 
+/// Dropping this manager can wait up to 3 seconds per server. Do not drop it on the UI thread.
 pub struct LspManager {
     worktree: PathBuf,
     runner: Runner,
@@ -140,25 +144,23 @@ impl LspManager {
             Slot::Idle => Status::Off,
             Slot::Running(server) if server.client.is_connected() => Status::Ready,
             Slot::Running(_) => Status::Failed("言語サーバーが終了した".into()),
-            Slot::Failed(message) => Status::Failed(message.clone()),
+            Slot::PreparationFailed { message, .. } | Slot::Failed(message) => {
+                Status::Failed(message.clone())
+            }
         }
     }
 
     /// Rechecks trust before the caller checks out a new head.
+    /// Can wait up to 3 seconds per server. Do not call this on the UI thread.
     pub fn retrust(&mut self, new_input: &TrustInput<'_>) -> Transition {
         let new = decide(new_input);
         let change = transition(&self.trust, &new);
         self.trust = new;
         self.changed_paths = new_input.changed_paths.to_vec();
         match change {
-            Transition::Downgraded(_) => {
+            Transition::Downgraded(_) | Transition::Upgraded => {
                 self.ruby = Slot::Idle;
                 self.typescript = Slot::Idle;
-            }
-            Transition::Upgraded => {
-                if matches!(self.typescript, Slot::Failed(_)) {
-                    self.typescript = Slot::Idle;
-                }
             }
             Transition::Unchanged => {}
         }
@@ -245,8 +247,11 @@ impl LspManager {
         let mut start = false;
         match self.slot_mut(language) {
             Slot::Idle => start = true,
+            Slot::PreparationFailed { restarting, .. } => {
+                start = true;
+                restart = *restarting;
+            }
             Slot::Failed(message) => bail!("{message}"),
-            Slot::Running(server) if server.trusted != trusted => start = true,
             Slot::Running(server) => {
                 if !server.client.is_running() {
                     if server.restarted {
@@ -261,15 +266,12 @@ impl LspManager {
         }
         if start {
             *self.slot_mut(language) = Slot::Idle;
-            let slot = match self.start(language, trusted, restart) {
-                Ok(server) => Slot::Running(Box::new(server)),
-                Err(error) => Slot::Failed(redact(&format!("{error:#}"))),
-            };
+            let slot = self.start(language, trusted, restart);
             *self.slot_mut(language) = slot;
         }
         match self.slot_mut(language) {
             Slot::Running(server) => Ok(server),
-            Slot::Failed(message) => bail!("{message}"),
+            Slot::PreparationFailed { message, .. } | Slot::Failed(message) => bail!("{message}"),
             Slot::Idle => unreachable!(),
         }
     }
@@ -288,7 +290,28 @@ impl LspManager {
         }
     }
 
-    fn start(&self, language: Language, trusted: bool, restarted: bool) -> Result<Server> {
+    fn start(&self, language: Language, trusted: bool, restarted: bool) -> Slot {
+        let (command, options) = match self.prepare_start(language, trusted) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                return Slot::PreparationFailed {
+                    message: redact(&format!("{error:#}")),
+                    restarting: restarted,
+                };
+            }
+        };
+        let timeout = Duration::from_secs(if language == Language::Ruby { 180 } else { 30 });
+        match Client::start(&self.runner, &command, &self.worktree, options, timeout) {
+            Ok(client) => Slot::Running(Box::new(Server {
+                client,
+                documents: BTreeMap::new(),
+                restarted,
+            })),
+            Err(error) => Slot::Failed(redact(&format!("{error:#}"))),
+        }
+    }
+
+    fn prepare_start(&self, language: Language, trusted: bool) -> Result<(Command, Option<Value>)> {
         let (configured, default): (&[String], &[&str]) = match language {
             Language::Ruby => (&self.config.ruby.command, &["ruby-lsp"]),
             Language::TypeScript => (
@@ -310,14 +333,7 @@ impl LspManager {
         } else {
             None
         };
-        let timeout = Duration::from_secs(if language == Language::Ruby { 180 } else { 30 });
-        let client = Client::start(&self.runner, &command, &self.worktree, options, timeout)?;
-        Ok(Server {
-            client,
-            documents: BTreeMap::new(),
-            trusted,
-            restarted,
-        })
+        Ok((command, options))
     }
 
     fn typescript_options(&self, trusted: bool) -> Result<Value> {
@@ -363,15 +379,11 @@ impl LspManager {
 // typescript-language-server tries workspace SDKs (including ancestors) before its bundled
 // SDK if no explicit SDK is usable. Guard that fallback for an untrusted checkout.
 fn has_workspace_typescript(worktree: &Path) -> bool {
-    const SDK_DIRS: [&str; 4] = [
-        "node_modules/typescript/lib",
-        ".vscode/pnpify/typescript/lib",
-        ".yarn/sdks/typescript/lib",
-        ".pnpm/sdks/typescript/lib",
-    ];
-    worktree
-        .ancestors()
-        .any(|dir| SDK_DIRS.iter().any(|sdk| dir.join(sdk).exists()))
+    worktree.ancestors().any(|dir| {
+        TYPESCRIPT_SDK_DIRS
+            .iter()
+            .any(|(root, sdk)| dir.join(root).join(sdk).exists())
+    })
 }
 
 fn valid_typescript(path: &Path) -> bool {
@@ -433,5 +445,39 @@ impl Server {
             self.client.did_close(document.uri)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_upgrade_clears_a_failed_ruby_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            cache: dir.path().join("cache"),
+            state: dir.path().join("state"),
+            config: dir.path().join("config"),
+        };
+        let worktree = dir.path().join("pr");
+        fs::create_dir(&worktree).unwrap();
+        let runner = Runner::with(None, &[], dirs.empty(), None);
+        let config = Config::parse("[trust]\nrepos = [\"github.com/o/r\"]").unwrap();
+        let input = TrustInput {
+            base: ("github.com", "o", "r"),
+            trusted_repos: &config.trust.repos,
+            is_cross_repository: true,
+            changed_paths: &[],
+        };
+        let mut manager = LspManager::new(&runner, &worktree, &dirs, &config, &input).unwrap();
+        manager.ruby = Slot::Failed("previous failure".into());
+
+        let upgraded = TrustInput {
+            is_cross_repository: false,
+            ..input
+        };
+        assert_eq!(manager.retrust(&upgraded), Transition::Upgraded);
+        assert_eq!(manager.status(Language::Ruby), Status::Off);
     }
 }
