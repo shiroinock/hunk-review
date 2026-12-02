@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -29,7 +30,7 @@ use lievre_gpui::ui::{ActiveTheme, hsla, mono, sans};
 use crate::diff_mode::{self, DiffMode};
 use crate::history::{JumpHistory, TabId};
 use crate::jump::{self, BannerSpec};
-use crate::lsp_worker::{self, Worker};
+use crate::lsp_worker::{self, CheckoutTrust, Worker};
 use crate::review_progress::{
     FileProgress, Hunks, mark_target, pending_order, restore_tabs, total_label,
 };
@@ -254,7 +255,8 @@ pub struct Review {
     worker: Option<Worker>,
     lsp_enabled: bool,
     queued_lsp: Vec<QueuedLsp>,
-    request_id: u64,
+    request_id: Arc<AtomicU64>,
+    checkout_trust: Arc<CheckoutTrust>,
     presses: HashMap<TabId, Press>,
     history: JumpHistory,
     note: Option<BannerSpec>,
@@ -369,7 +371,8 @@ impl Review {
             worker: None,
             lsp_enabled,
             queued_lsp: Vec::new(),
-            request_id: 0,
+            request_id: Arc::new(AtomicU64::new(0)),
+            checkout_trust: Arc::new(CheckoutTrust::default()),
             presses: HashMap::new(),
             history: JumpHistory::default(),
             note: None,
@@ -388,6 +391,7 @@ impl Review {
         let prepare_only = worker.is_some();
         let start = Instant::now();
         let checkout_session = session.clone();
+        let checkout_trust = self.checkout_trust.clone();
         let task = cx.background_executor().spawn(async move {
             if prepare_only {
                 session::open_prepare(&session, &pr)
@@ -410,7 +414,12 @@ impl Review {
                                     return (Err(anyhow::anyhow!("LSP を停止できない")), false);
                                 }
                                 (
-                                    session::open_checkout(&checkout_session, &next).map(|()| next),
+                                    lsp_worker::recovery_checkout(
+                                        &checkout_session,
+                                        &next,
+                                        &checkout_trust,
+                                    )
+                                    .map(|()| next),
                                     true,
                                 )
                             })
@@ -428,6 +437,7 @@ impl Review {
                 let reloaded = result.is_ok();
                 match result {
                     Ok(opened) => {
+                        this.checkout_trust.clear();
                         this.history.reload();
                         this.presses.clear();
                         this.confirm_trust = false;
@@ -593,7 +603,7 @@ impl Review {
         if !self.reloading {
             self.reloading = true;
             self.reload_failed = false;
-            self.request_id += 1;
+            self.request_id.fetch_add(1, Ordering::AcqRel);
             self.clear_note(cx);
             self.load(cx);
             cx.notify();
@@ -635,11 +645,7 @@ impl Review {
         if index >= ready.opened.files.len() {
             return;
         }
-        invalidate_on_tab_change(
-            &mut self.request_id,
-            ready.active_tab(),
-            Some(TabId::Pr(index)),
-        );
+        invalidate_on_tab_change(&self.request_id, ready.active_tab(), Some(TabId::Pr(index)));
         if !ready.tabs.contains(&index) {
             ready.tabs.push(index);
         }

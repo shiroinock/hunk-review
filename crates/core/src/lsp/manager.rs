@@ -14,7 +14,7 @@ use super::deps::{
     TYPESCRIPT_SDK_DIRS, ensure_node_modules, ensure_node_modules_with, environment,
 };
 use super::target::{Target, classify, file_uri};
-use super::trust::{Transition, Trust, TrustInput, decide, transition};
+use super::trust::{Reason, Transition, Trust, TrustInput, decide, transition};
 use crate::config::{Config, Dirs, Lsp};
 use crate::proc::{Command, Runner, redact};
 
@@ -122,6 +122,18 @@ impl LspManager {
         config: &Config,
         input: &TrustInput<'_>,
     ) -> Result<Self> {
+        Self::new_restricted(runner, worktree, dirs, config, input, None)
+    }
+
+    /// checkout の成否が確定していない head の制約を引き継ぐ。
+    pub fn new_restricted(
+        runner: &Runner,
+        worktree: &Path,
+        dirs: &Dirs,
+        config: &Config,
+        input: &TrustInput<'_>,
+        restriction: Option<Reason>,
+    ) -> Result<Self> {
         let worktree = worktree
             .canonicalize()
             .with_context(|| format!("{} の実体の path が分からない", worktree.display()))?;
@@ -137,7 +149,7 @@ impl LspManager {
             dirs: dirs.clone(),
             config: config.lsp.clone(),
             changed_paths: input.changed_paths.to_vec(),
-            trust: decide(input),
+            trust: restriction.map_or_else(|| decide(input), Trust::Untrusted),
             ruby: Slot::Idle,
             typescript: Slot::Idle,
         })
@@ -253,13 +265,22 @@ impl LspManager {
 
     /// Sends changes after checkout, then closes and reopens documents whose contents changed.
     pub fn did_change_watched_files(&mut self, changes: Vec<FileEvent>) -> Result<()> {
+        self.update_watched_files(changes, false)
+    }
+
+    /// 差分を取得できない場合は、開いている文書をすべて同期し直す。
+    pub fn reopen_documents(&mut self) -> Result<()> {
+        self.update_watched_files(Vec::new(), true)
+    }
+
+    fn update_watched_files(&mut self, changes: Vec<FileEvent>, reopen: bool) -> Result<()> {
         let mut result = Ok(());
         for slot in [&mut self.ruby, &mut self.typescript] {
             let Slot::Running(server) = slot else {
                 continue;
             };
             if server.client.is_running() {
-                let sent = server.watched_files_changed(&self.worktree, changes.clone());
+                let sent = server.watched_files_changed(&self.worktree, changes.clone(), reopen);
                 result = result.and(sent);
             }
         }
@@ -514,14 +535,21 @@ fn read_document(worktree: &Path, path: &Path) -> Result<Document> {
 }
 
 impl Server {
-    fn watched_files_changed(&mut self, root: &Path, changes: Vec<FileEvent>) -> Result<()> {
+    fn watched_files_changed(
+        &mut self,
+        root: &Path,
+        changes: Vec<FileEvent>,
+        reopen: bool,
+    ) -> Result<()> {
         let mut result = self.client.did_change_watched_files(changes);
         let paths: Vec<_> = self.documents.keys().cloned().collect();
         for path in paths {
             let sent = match read_document(root, &path) {
                 Ok(document) => {
                     let (_, id) = language_id(&path).expect("open document language");
-                    self.open(&path, id, document)
+                    let closed = if reopen { self.close(&path) } else { Ok(()) };
+                    let opened = self.open(&path, id, document);
+                    closed.and(opened)
                 }
                 Err(_) => self.close(&path),
             };
@@ -589,7 +617,9 @@ mod tests {
                 crate::lsp::FileChangeType::DELETED,
             ),
         ];
-        let error = server.watched_files_changed(&root, changes).unwrap_err();
+        let error = server
+            .watched_files_changed(&root, changes, false)
+            .unwrap_err();
         assert_eq!(error.to_string(), "言語サーバーが終了した");
         // Each attempted close removes its document, even when the notification fails.
         assert!(server.documents.is_empty());

@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use gpui::{
@@ -17,7 +18,7 @@ use lievre_gpui::ui::code_view::{CodeView, CodeViewEvent};
 use super::{FileState, Ready, Review, State, top_row};
 use crate::history::TabId;
 use crate::jump::{self, Action, BannerSpec};
-use crate::lsp_worker::{Request, Worker};
+use crate::lsp_worker::{DefinitionOutcome, Request, Worker};
 
 const OUTSIDE_LIMIT: u64 = 2_000_000;
 
@@ -72,9 +73,13 @@ impl DefinitionRequest {
     }
 }
 
-pub(super) fn invalidate_on_tab_change(id: &mut u64, previous: Option<TabId>, next: Option<TabId>) {
+pub(super) fn invalidate_on_tab_change(
+    id: &AtomicU64,
+    previous: Option<TabId>,
+    next: Option<TabId>,
+) {
     if previous != next {
-        *id += 1;
+        id.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -141,7 +146,12 @@ impl Review {
         let State::Ready(ready) = &self.state else {
             return;
         };
-        match Worker::new(self.session.clone(), ready.opened.clone()) {
+        match Worker::new(
+            self.session.clone(),
+            ready.opened.clone(),
+            self.checkout_trust.clone(),
+            self.request_id.clone(),
+        ) {
             Ok((worker, updates)) => {
                 self.worker = Some(worker);
                 cx.spawn(async move |this, cx| {
@@ -210,12 +220,12 @@ impl Review {
             }
             TabId::Outside(path) => (path.clone(), None),
         };
-        self.request_id += 1;
+        let request_id = self.request_id.fetch_add(1, Ordering::AcqRel) + 1;
         let request = DefinitionRequest {
             path,
             head_blob,
             press,
-            request_id: self.request_id,
+            request_id,
             origin,
         };
         if self.reloading {
@@ -241,12 +251,15 @@ impl Review {
         cx.spawn(async move |this, cx| {
             let result = result.recv().await;
             this.update(cx, |this, cx| {
-                let Some(origin) = request.current_origin(this.request_id) else {
+                let latest = this.request_id.load(Ordering::Acquire);
+                let Some(origin) = request.current_origin(latest) else {
                     return;
                 };
                 match result {
-                    Ok(reply) if reply.is_current(this.request_id) => {
-                        this.apply_definition(reply.targets, origin, cx);
+                    Ok(reply) if reply.is_current(latest) => {
+                        if let DefinitionOutcome::Complete(targets) = reply.outcome {
+                            this.apply_definition(targets, origin, cx);
+                        }
                     }
                     Err(_) => {
                         this.note = Some(BannerSpec::note("LSP が停止"));
@@ -327,7 +340,7 @@ impl Review {
             return;
         }
         let root = ready.opened.worktree.clone();
-        let request_id = self.request_id;
+        let request_id = self.request_id.load(Ordering::Acquire);
         let read_path = path.clone();
         let task = cx
             .background_executor()
@@ -335,7 +348,7 @@ impl Review {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                if this.request_id != request_id {
+                if this.request_id.load(Ordering::Acquire) != request_id {
                     return;
                 }
                 match result {
@@ -413,7 +426,7 @@ impl Review {
                     && ready.outside.iter().any(|tab| tab.path == path)
                 {
                     invalidate_on_tab_change(
-                        &mut self.request_id,
+                        &self.request_id,
                         ready.active_tab(),
                         Some(TabId::Outside(path.clone())),
                     );
@@ -441,7 +454,7 @@ impl Review {
         }
         if ready.selected_outside.as_ref() == Some(&path) {
             invalidate_on_tab_change(
-                &mut self.request_id,
+                &self.request_id,
                 Some(TabId::Outside(path)),
                 ready.selected.map(TabId::Pr),
             );
@@ -457,7 +470,7 @@ impl Review {
         let Some((tab, row)) = self.history.pop() else {
             return;
         };
-        self.request_id += 1;
+        self.request_id.fetch_add(1, Ordering::AcqRel);
         match tab {
             TabId::Pr(index) => self.open_pr_at(index, PrScroll(row as u32), cx),
             TabId::Outside(path) => {
@@ -591,7 +604,7 @@ impl Review {
     fn set_trust(&mut self, allow: bool, cx: &mut Context<Self>) {
         self.confirm_trust = false;
         self.trust_save_failed = false;
-        self.request_id += 1;
+        self.request_id.fetch_add(1, Ordering::AcqRel);
         if self.reloading {
             self.queued_lsp.push(QueuedLsp::Trust(allow));
         } else {
@@ -640,7 +653,9 @@ impl Review {
         for request in std::mem::take(&mut self.queued_lsp) {
             match request {
                 QueuedLsp::Trust(allow) => self.send_trust(allow, cx),
-                QueuedLsp::Definition(mut request) if request.request_id == self.request_id => {
+                QueuedLsp::Definition(mut request)
+                    if request.request_id == self.request_id.load(Ordering::Acquire) =>
+                {
                     let State::Ready(ready) = &self.state else {
                         continue;
                     };
@@ -715,22 +730,28 @@ mod tests {
 
     #[test]
     fn switching_tabs_discards_a_late_definition_reply_even_after_switching_back() {
-        let mut latest = 1;
+        let latest = AtomicU64::new(1);
         let first = TabId::Pr(0);
         let other = TabId::Outside("other.ts".into());
-        let request = pressed_definition(latest, first.clone(), 17);
-        invalidate_on_tab_change(&mut latest, Some(first.clone()), Some(other.clone()));
-        invalidate_on_tab_change(&mut latest, Some(other), Some(first));
-        assert!(request.current_origin(latest).is_none());
+        let request = pressed_definition(latest.load(Ordering::Acquire), first.clone(), 17);
+        invalidate_on_tab_change(&latest, Some(first.clone()), Some(other.clone()));
+        invalidate_on_tab_change(&latest, Some(other), Some(first));
+        assert!(
+            request
+                .current_origin(latest.load(Ordering::Acquire))
+                .is_none()
+        );
     }
 
     #[test]
     fn accepted_definition_keeps_the_tab_and_line_from_the_press() {
-        let mut latest = 1;
+        let latest = AtomicU64::new(1);
         let tab = TabId::Pr(0);
-        let request = pressed_definition(latest, tab.clone(), 17);
-        invalidate_on_tab_change(&mut latest, Some(tab.clone()), Some(tab.clone()));
-        let origin = request.current_origin(latest).unwrap();
+        let request = pressed_definition(latest.load(Ordering::Acquire), tab.clone(), 17);
+        invalidate_on_tab_change(&latest, Some(tab.clone()), Some(tab.clone()));
+        let origin = request
+            .current_origin(latest.load(Ordering::Acquire))
+            .unwrap();
         let mut history = JumpHistory::default();
         assert_eq!(origin.name.as_ref(), "first.ts");
         history.push(origin.tab, origin.line);

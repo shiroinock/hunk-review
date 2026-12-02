@@ -1,7 +1,7 @@
 //! LSP の要求と checkout を作業スレッドで直列に扱う。
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -11,8 +11,8 @@ use hunk_review_core::config::Config;
 use hunk_review_core::hunk::Status as Change;
 use hunk_review_core::lsp::trust_store::{Source, TrustStore, trusted_repos};
 use hunk_review_core::lsp::{
-    FileChangeType, FileEvent, Language, LspManager, Reason, Status, Target, Trust, decide,
-    file_uri, with_pr_input,
+    FileChangeType, FileEvent, Language, LspManager, Reason, Status, Target, Trust, TrustInput,
+    decide, file_uri, with_pr_input,
 };
 use hunk_review_core::session::{self, Context, Opened};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -22,7 +22,12 @@ const JOIN_LIMIT: Duration = Duration::from_secs(10);
 
 pub struct Definition {
     pub request_id: u64,
-    pub targets: Result<Vec<Target>>,
+    pub outcome: DefinitionOutcome,
+}
+
+pub enum DefinitionOutcome {
+    Complete(Result<Vec<Target>>),
+    Stale,
 }
 
 impl Definition {
@@ -45,7 +50,10 @@ pub enum Request {
         next: Box<Opened>,
         reply: async_channel::Sender<Result<Opened>>,
     },
-    WatchedFiles(Vec<FileEvent>),
+    WatchedFiles {
+        changes: Vec<FileEvent>,
+        reopen: bool,
+    },
     SetTrust {
         allow: bool,
         selected: Option<PathBuf>,
@@ -218,10 +226,53 @@ pub struct Worker {
     snapshot: Arc<Mutex<Option<Snapshot>>>,
 }
 
+/// 失敗した checkout の信頼制約を、worker の作り直し後も保持する。
+#[derive(Default)]
+pub struct CheckoutTrust(Mutex<Option<Reason>>);
+
+impl CheckoutTrust {
+    fn restriction(&self) -> Option<Reason> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn effective(&self, input: &TrustInput<'_>) -> Trust {
+        self.restriction()
+            .map_or_else(|| decide(input), Trust::Untrusted)
+    }
+
+    fn checkout<T>(
+        &self,
+        input: &TrustInput<'_>,
+        checkout: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if let Trust::Untrusted(reason) = decide(input) {
+            *self.0.lock().unwrap() = Some(reason);
+        }
+        let result = checkout();
+        if result.is_ok() {
+            self.clear();
+        }
+        result
+    }
+
+    pub fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+pub fn recovery_checkout(session: &Context, next: &Opened, trust: &CheckoutTrust) -> Result<()> {
+    let (config, _) = trust_config(session, next);
+    with_pr_input(&next.pr, &next.info, &next.files, &config, |input| {
+        trust.checkout(input, || session::open_checkout(session, next))
+    })
+}
+
 impl Worker {
     pub fn new(
         session: Arc<Context>,
         opened: Arc<Opened>,
+        checkout_trust: Arc<CheckoutTrust>,
+        latest_definition: Arc<AtomicU64>,
     ) -> Result<(Self, async_channel::Receiver<()>)> {
         let snapshot = Arc::new(Mutex::new(None));
         let (changed, updates) = async_channel::bounded(1);
@@ -231,8 +282,10 @@ impl Worker {
                 runner: session.runner.with_stop(stopping.clone()),
                 ..(*session).clone()
             });
-            let mut backend = Backend::new(session, opened, shared, changed);
-            receive(rx, &stopping, |request| backend.handle(request));
+            let mut backend = Backend::new(session, opened, checkout_trust, shared, changed);
+            receive(rx, &stopping, &latest_definition, |request| {
+                backend.handle(request)
+            });
         })?;
         Ok((Self { thread, snapshot }, updates))
     }
@@ -256,12 +309,28 @@ impl Drop for Worker {
     }
 }
 
-fn receive(rx: mpsc::Receiver<Request>, stopping: &AtomicBool, mut handle: impl FnMut(Request)) {
+fn receive(
+    rx: mpsc::Receiver<Request>,
+    stopping: &AtomicBool,
+    latest_definition: &AtomicU64,
+    mut handle: impl FnMut(Request),
+) {
     while !stopping.load(Ordering::Acquire)
         && let Ok(request) = rx.recv()
     {
         if stopping.load(Ordering::Acquire) || matches!(request, Request::Shutdown) {
             break;
+        }
+        if let Request::Definition {
+            request_id, reply, ..
+        } = &request
+            && *request_id != latest_definition.load(Ordering::Acquire)
+        {
+            let _ = reply.try_send(Definition {
+                request_id: *request_id,
+                outcome: DefinitionOutcome::Stale,
+            });
+            continue;
         }
         handle(request);
     }
@@ -271,6 +340,7 @@ struct Backend {
     session: Arc<Context>,
     opened: Arc<Opened>,
     config: Config,
+    checkout_trust: Arc<CheckoutTrust>,
     source: Option<Source>,
     manager: Result<LspManager>,
     snapshot: Arc<Mutex<Option<Snapshot>>>,
@@ -281,15 +351,17 @@ impl Backend {
     fn new(
         session: Arc<Context>,
         opened: Arc<Opened>,
+        checkout_trust: Arc<CheckoutTrust>,
         snapshot: Arc<Mutex<Option<Snapshot>>>,
         changed: async_channel::Sender<()>,
     ) -> Self {
         let (config, source) = trust_config(&session, &opened);
-        let manager = make_manager(&session, &opened, &config);
+        let manager = make_manager(&session, &opened, &config, &checkout_trust);
         let backend = Self {
             session,
             opened,
             config,
+            checkout_trust,
             source,
             manager,
             snapshot,
@@ -300,9 +372,10 @@ impl Backend {
     }
 
     fn publish(&self, starting: Option<Language>) {
-        let trust = match &self.manager {
-            Ok(manager) => manager.trust().clone(),
-            Err(_) => with_pr_input(
+        let trust = match (self.checkout_trust.restriction(), &self.manager) {
+            (Some(reason), _) => Trust::Untrusted(reason),
+            (None, Ok(manager)) => manager.trust().clone(),
+            (None, Err(_)) => with_pr_input(
                 &self.opened.pr,
                 &self.opened.info,
                 &self.opened.files,
@@ -333,6 +406,9 @@ impl Backend {
         };
         let status = |language| match &self.manager {
             Ok(manager) => manager.status(language),
+            Err(_) if language == Language::Ruby && self.checkout_trust.restriction().is_some() => {
+                Status::Off
+            }
             Err(error) => Status::Failed(format!("{error:#}")),
         };
         *self.snapshot.lock().unwrap() = Some(Snapshot {
@@ -374,7 +450,7 @@ impl Backend {
                 }
                 let _ = reply.try_send(Definition {
                     request_id,
-                    targets,
+                    outcome: DefinitionOutcome::Complete(targets),
                 });
             }
             Request::DidOpen(path) => self.did_open(&path),
@@ -389,7 +465,7 @@ impl Backend {
                 let result = self.checkout(*next);
                 let _ = reply.try_send(result);
             }
-            Request::WatchedFiles(changes) => self.watched_files(changes),
+            Request::WatchedFiles { changes, reopen } => self.watched_files(changes, reopen),
             Request::SetTrust {
                 allow,
                 selected,
@@ -441,16 +517,15 @@ impl Backend {
     fn refresh_trust(&mut self) {
         let opened = &self.opened;
         let (config, source) = trust_config(&self.session, opened);
-        let trust = with_pr_input(&opened.pr, &opened.info, &opened.files, &config, decide);
-        // 別リポジトリの変更で、checkout 失敗時に下げた信頼を元に戻さない。
-        let unchanged_permission = source == self.source && trust == Trust::Trusted;
-        if !unchanged_permission
-            && !self
-                .manager
-                .as_ref()
-                .is_ok_and(|manager| manager.trust() == &trust)
+        let trust = with_pr_input(&opened.pr, &opened.info, &opened.files, &config, |input| {
+            self.checkout_trust.effective(input)
+        });
+        if !self
+            .manager
+            .as_ref()
+            .is_ok_and(|manager| manager.trust() == &trust)
         {
-            self.manager = make_manager(&self.session, opened, &config);
+            self.manager = make_manager(&self.session, opened, &config, &self.checkout_trust);
         }
         self.config = config;
         self.source = source;
@@ -466,14 +541,22 @@ impl Backend {
     }
 
     fn checkout(&mut self, next: Opened) -> Result<Opened> {
-        let changes = watched_changes(&self.session, &self.opened, &next)?;
+        let (changes, reopen) = match watched_changes(&self.session, &self.opened, &next) {
+            Ok(changes) => (changes, false),
+            Err(error) => {
+                eprintln!("LSP のファイル変更を取得できない: {error:#}");
+                (Vec::new(), true)
+            }
+        };
         // 他の窓で控えを変えた場合も、新しい head を読む前に反映する。
         let (config, source) = trust_config(&self.session, &next);
         with_pr_input(&next.pr, &next.info, &next.files, &config, |input| {
-            if let Ok(manager) = &mut self.manager {
-                manager.retrust(input);
-            }
-            session::open_checkout(&self.session, &next)?;
+            self.checkout_trust.checkout(input, || {
+                if let Ok(manager) = &mut self.manager {
+                    manager.retrust(input);
+                }
+                session::open_checkout(&self.session, &next)
+            })?;
             match &mut self.manager {
                 Ok(manager) => {
                     manager.commit_retrust(input);
@@ -492,35 +575,50 @@ impl Backend {
                         }
                     }
                 }
-                Err(_) => self.manager = make_manager(&self.session, &next, &config),
+                Err(_) => {
+                    self.manager = make_manager(&self.session, &next, &config, &self.checkout_trust)
+                }
             }
             Ok::<_, anyhow::Error>(())
         })?;
         self.opened = Arc::new(next.clone());
         self.config = config;
         self.source = source;
-        self.handle(Request::WatchedFiles(changes));
+        self.handle(Request::WatchedFiles { changes, reopen });
         Ok(next)
     }
 
-    fn watched_files(&mut self, changes: Vec<FileEvent>) {
-        if !changes.is_empty()
-            && let Ok(manager) = &mut self.manager
-            && let Err(error) = manager.did_change_watched_files(changes)
-        {
+    fn watched_files(&mut self, changes: Vec<FileEvent>, reopen: bool) {
+        let Ok(manager) = &mut self.manager else {
+            return;
+        };
+        let result = if reopen {
+            manager.reopen_documents()
+        } else if !changes.is_empty() {
+            manager.did_change_watched_files(changes)
+        } else {
+            Ok(())
+        };
+        if let Err(error) = result {
             eprintln!("LSP のファイル変更を送れない: {error:#}");
         }
     }
 }
 
-fn make_manager(session: &Context, opened: &Opened, config: &Config) -> Result<LspManager> {
+fn make_manager(
+    session: &Context,
+    opened: &Opened,
+    config: &Config,
+    checkout_trust: &CheckoutTrust,
+) -> Result<LspManager> {
     let result = with_pr_input(&opened.pr, &opened.info, &opened.files, config, |input| {
-        LspManager::new(
+        LspManager::new_restricted(
             &session.runner,
             &opened.worktree,
             &session.dirs,
             config,
             input,
+            checkout_trust.restriction(),
         )
     });
     if let Err(error) = &result {
@@ -610,6 +708,8 @@ impl ReloadHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diff_mode::tests::TempDir;
+    use hunk_review_core::{config::Dirs, proc::Runner};
 
     struct FakeManager(mpsc::Sender<()>);
 
@@ -624,7 +724,7 @@ mod tests {
         let (dropped, check) = mpsc::channel();
         let worker = spawn(move |rx, stopping| {
             let _manager = FakeManager(dropped);
-            receive(rx, &stopping, |_| ());
+            receive(rx, &stopping, &AtomicU64::new(0), |_| ());
         })
         .unwrap();
         let registry = Mutex::new(Registry {
@@ -646,7 +746,7 @@ mod tests {
         let (dropped, check) = mpsc::channel();
         let worker = spawn(move |rx, stopping| {
             let _manager = FakeManager(dropped);
-            receive(rx, &stopping, |_| {
+            receive(rx, &stopping, &AtomicU64::new(0), |_| {
                 started.send(()).unwrap();
                 blocked.recv().unwrap();
             });
@@ -663,17 +763,22 @@ mod tests {
     }
 
     #[test]
-    fn discards_outdated_definition_replies() {
+    fn skips_obsolete_definition_before_calling_backend() {
+        let latest = Arc::new(AtomicU64::new(10));
+        let worker_latest = latest.clone();
+        let (unblock, waiting) = mpsc::channel();
         let worker = spawn(move |rx, stopping| {
-            receive(rx, &stopping, |request| {
+            waiting.recv().unwrap();
+            receive(rx, &stopping, &worker_latest, |request| {
                 if let Request::Definition {
                     request_id, reply, ..
                 } = request
                 {
+                    assert_eq!(request_id, 11);
                     reply
                         .try_send(Definition {
                             request_id,
-                            targets: Ok(vec![]),
+                            outcome: DefinitionOutcome::Complete(Ok(vec![])),
                         })
                         .unwrap();
                 }
@@ -682,6 +787,7 @@ mod tests {
         .unwrap();
         let (reply, results) = async_channel::bounded(2);
         for request_id in [10, 11] {
+            latest.store(request_id, Ordering::Release);
             worker
                 .tx
                 .send(Request::Definition {
@@ -693,9 +799,68 @@ mod tests {
                 })
                 .unwrap();
         }
-        assert!(!results.recv_blocking().unwrap().is_current(11));
-        assert!(results.recv_blocking().unwrap().is_current(11));
+        drop(reply);
+        unblock.send(()).unwrap();
+        let stale = results.recv_blocking().unwrap();
+        assert!(!stale.is_current(11));
+        assert!(matches!(stale.outcome, DefinitionOutcome::Stale));
+        let current = results.recv_blocking().unwrap();
+        assert!(current.is_current(11));
+        assert!(matches!(
+            current.outcome,
+            DefinitionOutcome::Complete(Ok(_))
+        ));
         worker.shutdown();
         assert!(worker.join_until(Instant::now() + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn failed_checkout_keeps_recreated_manager_untrusted_until_success() {
+        let dir = TempDir::new();
+        let dirs = Dirs {
+            config: dir.0.join("config"),
+            cache: dir.0.join("cache"),
+            state: dir.0.join("state"),
+        };
+        let runner = Runner::with(None, &[], dir.0.clone(), None);
+        let config = Config::default();
+        let repos = ["github.com/owner/repo".into()];
+        let old = TrustInput {
+            base: ("github.com", "owner", "repo"),
+            trusted_repos: &repos,
+            is_cross_repository: false,
+            changed_paths: &[],
+            changed_symlinks: &[],
+        };
+        let changes = ["Gemfile".into()];
+        let next = TrustInput {
+            changed_paths: &changes,
+            ..old.clone()
+        };
+        let trust = CheckoutTrust::default();
+        let recreate = || {
+            LspManager::new_restricted(&runner, &dir.0, &dirs, &config, &old, trust.restriction())
+                .unwrap()
+        };
+        assert_eq!(recreate().trust(), &Trust::Trusted);
+        assert!(
+            trust
+                .checkout::<()>(&next, || anyhow::bail!("checkout 失敗"))
+                .is_err()
+        );
+        let downgraded = Trust::Untrusted(Reason::DependencyDefinition("Gemfile".into()));
+        assert_eq!(trust.effective(&old), downgraded);
+        assert_eq!(recreate().trust(), &downgraded);
+        assert_eq!(recreate().status(Language::Ruby), Status::Off);
+
+        // 次の候補が信頼できても、checkout の成功までは戻さない。
+        assert!(
+            trust
+                .checkout::<()>(&old, || anyhow::bail!("checkout 失敗"))
+                .is_err()
+        );
+        assert_eq!(recreate().trust(), &downgraded);
+        trust.checkout(&old, || Ok(())).unwrap();
+        assert_eq!(recreate().trust(), &Trust::Trusted);
     }
 }
