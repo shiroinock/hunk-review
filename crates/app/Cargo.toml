@@ -17,6 +17,7 @@ gpui_platform.workspace = true
 hunk-review-core.workspace = true
 lievre-gpui.workspace = true
 signal-hook = "=0.3.18"
+unicode-width = "=0.2.3"
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

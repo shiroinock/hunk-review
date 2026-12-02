@@ -19,7 +19,7 @@ use lievre_gpui::ui::code_view::{CodeView, CodeViewEvent};
 use lievre_gpui::ui::status_bar::{KeyHint, StatusBar, StatusItem};
 
 use super::{FileState, Ready, Review, State, top_row};
-use crate::history::TabId;
+use crate::history::{JumpOrigin, TabId};
 use crate::jump::{self, Action, BannerSpec};
 use crate::lsp_worker::{DefinitionOutcome, Request, Worker};
 
@@ -128,9 +128,10 @@ pub(super) fn invalidate_on_tab_change(
     }
 }
 
-struct JumpOrigin {
-    tab: TabId,
-    line: usize,
+#[derive(Clone, Copy)]
+pub(super) struct PrJump {
+    pub scroll: PrScroll,
+    pub caret: Position,
 }
 
 fn head_line_at_row(rows: &[lievre_gpui::core::diff::Row], row: usize) -> usize {
@@ -172,8 +173,7 @@ impl Ready {
         Some(BannerSpec::outside(Some(self.tab_name(&tab.source))))
     }
 
-    fn jump_origin(&self, cx: &Context<Review>) -> Option<JumpOrigin> {
-        let tab = self.active_tab()?;
+    fn jump_origin(&self, tab: TabId, caret: Position, cx: &Context<Review>) -> Option<JumpOrigin> {
         let line = match &tab {
             TabId::Pr(i) => match self.files.get(i) {
                 Some(FileState::Shown { view, .. }) => {
@@ -183,7 +183,7 @@ impl Ready {
             },
             TabId::Outside(_) => top_row(&self.selected_outside()?.view.read(cx).scroll),
         };
-        Some(JumpOrigin { tab, line })
+        Some(JumpOrigin { tab, line, caret })
     }
 }
 
@@ -234,10 +234,10 @@ impl Review {
         let (Some(_), State::Ready(ready)) = (&self.worker, &self.state) else {
             return;
         };
-        let Some(origin) = ready.jump_origin(cx) else {
+        let Some((tab, at)) = self.active_caret() else {
             return;
         };
-        let Some((tab, at)) = self.active_caret() else {
+        let Some(origin) = ready.jump_origin(tab.clone(), at, cx) else {
             return;
         };
         let Some(press) = self
@@ -329,7 +329,14 @@ impl Review {
             }
             Action::OpenPr { index, line } => {
                 self.push_origin(origin);
-                self.open_pr_at(index, PrScroll(line), cx);
+                self.open_pr_at(
+                    index,
+                    PrJump {
+                        scroll: PrScroll(line),
+                        caret: Position::new(line as usize, 0),
+                    },
+                    cx,
+                );
             }
             Action::OpenOutside { path, line } => {
                 self.open_outside(path, line as usize, origin, cx);
@@ -338,29 +345,29 @@ impl Review {
     }
 
     fn push_origin(&mut self, origin: JumpOrigin) -> TabId {
-        let JumpOrigin { tab, line } = origin;
+        let tab = origin.tab.clone();
         if let TabId::Outside(path) = &tab
             && let State::Ready(ready) = &self.state
             && !ready.outside.iter().any(|tab| tab.path == *path)
         {
             return tab;
         }
-        self.history.push(tab.clone(), line);
+        self.history.push(origin);
         tab
     }
 
-    fn open_pr_at(&mut self, index: usize, scroll: PrScroll, cx: &mut Context<Self>) {
+    fn open_pr_at(&mut self, index: usize, jump: PrJump, cx: &mut Context<Self>) {
         let State::Ready(ready) = &mut self.state else {
             return;
         };
         match ready.files.get(&index) {
             Some(FileState::Shown { view, .. }) => {
-                view.scroll_to(scroll, cx);
-                self.prepare_pr_cursor(index, Some(scroll), cx);
+                view.scroll_to(jump.scroll, cx);
+                self.prepare_pr_cursor(index, Some(jump), cx);
             }
             Some(FileState::Failed(_) | FileState::Binary) => {}
             _ => {
-                ready.jump_scroll.insert(index, scroll);
+                ready.jump_scroll.insert(index, jump);
             }
         }
         self.open_file(index, cx);
@@ -527,19 +534,27 @@ impl Review {
 
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
         self.clear_all_hover(cx);
-        let Some((tab, row)) = self.history.pop() else {
+        let Some(JumpOrigin { tab, line, caret }) = self.history.pop() else {
             return;
         };
         self.request_id.fetch_add(1, Ordering::AcqRel);
         match tab {
-            TabId::Pr(index) => self.open_pr_at(index, PrScroll(row as u32), cx),
+            TabId::Pr(index) => self.open_pr_at(
+                index,
+                PrJump {
+                    scroll: PrScroll(line as u32),
+                    caret,
+                },
+                cx,
+            ),
             TabId::Outside(path) => {
                 self.select_tab(TabId::Outside(path.clone()), cx);
                 if let State::Ready(ready) = &self.state
                     && let Some(tab) = ready.selected_outside()
                 {
-                    tab.view.update(cx, |view, cx| view.scroll_to_line(row, cx));
-                    self.set_cursor(TabId::Outside(path), Some(Position::new(row, 0)), cx);
+                    tab.view
+                        .update(cx, |view, cx| view.scroll_to_line(line, cx));
+                    self.set_cursor(TabId::Outside(path), Some(caret), cx);
                 }
             }
         }
@@ -921,6 +936,131 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stage4_key_fixes_navigation_and_selection(cx: &mut TestAppContext) {
+        use crate::review::DiffView;
+        use crate::review_progress::Hunks;
+        use hunk_review_core::hunk::{Layout, Text};
+        use lievre_gpui::core::code::Selection;
+        use lievre_gpui::ui::unified::UnifiedDiff;
+
+        let temp = TempDir::new();
+        let (worker, requests) = Worker::fake_requests();
+        cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+        let (review, cx) = cx.add_window_view(|_, cx| {
+            let mut review = hover_review(&temp.0, worker, cx);
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            let base = Text::new(b"a\nb\nold\nc\na\nb\nold2\n".to_vec());
+            let head = Text::new(b"a\nb\nnew\nc\na\nb\nnew2\n".to_vec());
+            let diff = lievre_gpui::core::diff::diff(
+                "a\nb\nold\nc\na\nb\nold2\n",
+                "a\nb\nnew\nc\na\nb\nnew2\n",
+                0,
+            );
+            let span = Layout::whole(b"pr.ts", &base, &head).hunks.remove(0);
+            for index in 0..3 {
+                if index > 0 {
+                    let opened = Arc::get_mut(&mut ready.opened).unwrap();
+                    let mut file = opened.files[0].clone();
+                    file.raw.new_path = format!("{index}.ts").into_bytes();
+                    file.binary = index == 1;
+                    ready.progress.push(FileProgress::new(&file, None));
+                    opened.files.push(file);
+                }
+                let state = if index == 1 {
+                    FileState::Binary
+                } else {
+                    ready.resolve_hunks(index, Hunks::Known(vec![span.clone(), span.clone()]));
+                    let view = cx.new(|cx| UnifiedDiff::new(diff.clone(), cx));
+                    let subscription = cx.subscribe(&view, |_, _, _, _| {});
+                    FileState::Shown {
+                        view: DiffView::Unified(view),
+                        _subscription: subscription,
+                    }
+                };
+                ready.files.insert(index, state);
+            }
+            ready.selected_outside = None;
+            review
+        });
+        let tab = TabId::Pr(0);
+        let assert_caret = |cx: &VisualTestContext, tab, line, byte| {
+            assert_eq!(
+                cx.read(|cx| review.read(cx).active_caret()),
+                Some((tab, Position::new(line, byte)))
+            );
+        };
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.caret_pressed(tab.clone(), Some(Position::new(1, 0)), false, cx);
+            })
+        });
+        cx.simulate_keystrokes("j");
+        assert_caret(cx, tab.clone(), 2, 0);
+        cx.simulate_keystrokes("]");
+        assert!(cx.read(|cx| review.read(cx).active_caret().is_none()));
+        cx.simulate_keystrokes("n");
+        assert_caret(cx, TabId::Pr(2), 2, 0);
+        cx.update(|_, cx| {
+            review.update(cx, |review, _| {
+                review.history.push(JumpOrigin {
+                    tab: tab.clone(),
+                    line: 0,
+                    caret: Position::new(6, 2),
+                });
+            })
+        });
+        cx.simulate_keystrokes("ctrl--");
+        assert_caret(cx, tab.clone(), 6, 2);
+        cx.simulate_keystrokes("k");
+        assert_caret(cx, tab.clone(), 2, 0);
+        let view = cx.read(|cx| {
+            let State::Ready(ready) = &review.read(cx).state else {
+                unreachable!()
+            };
+            let Some(FileState::Shown {
+                view: DiffView::Unified(view),
+                ..
+            }) = ready.files.get(&0)
+            else {
+                unreachable!()
+            };
+            view.clone()
+        });
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select(
+                    Some(Selection {
+                        anchor: Position::new(0, 0),
+                        head: Position::new(1, 1),
+                    }),
+                    cx,
+                )
+            });
+        });
+        cx.simulate_keystrokes("right");
+        assert_caret(cx, tab.clone(), 2, 1);
+        assert!(cx.read(|cx| review.read(cx).caret_is_selection(cx)));
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.select(Some(Selection::caret(Position::new(2, 1))), cx)
+            });
+            review.update(cx, |review, cx| {
+                review.caret_pressed(tab.clone(), None, true, cx);
+                review.restore_caret_after_press(cx);
+            })
+        });
+        assert_caret(cx, tab, 2, 1);
+        assert!(cx.read(|cx| view.read(cx).selection().unwrap().is_empty()));
+        assert!(
+            !requests
+                .try_iter()
+                .any(|request| matches!(request, Request::Definition { .. }))
+        );
+    }
+
+    #[gpui::test]
     fn stage4_keys_review_in_both_views(cx: &mut TestAppContext) {
         use gpui::Focusable;
         use hunk_review_core::hunk::{Hunk, LineKind::*};
@@ -1087,7 +1227,7 @@ mod tests {
             cx.simulate_keystrokes("] [ right down down");
             assert_caret(cx, &file0, 2, 0);
             assert!(cx.read(|cx| review.read(cx).caret_is_selection(cx)));
-            cx.simulate_keystrokes("up up w b right right");
+            cx.simulate_keystrokes("up up");
             assert_caret(cx, &file0, 0, 4);
             cx.simulate_keystrokes("f12");
             let request = requests
@@ -1180,7 +1320,7 @@ mod tests {
                 assert!(cx.read(|cx| review.read(cx).note.is_none()));
             }
             cx.simulate_keystrokes("ctrl--");
-            assert_caret(cx, &file0, 0, 0);
+            assert_caret(cx, &file0, 0, 4);
             cx.simulate_keystrokes("v");
             cx.read(|cx| {
                 let review = review.read(cx);
@@ -1352,7 +1492,11 @@ mod tests {
         assert!(cx.debug_bounds("status-back").is_none());
         cx.update(|_, cx| {
             review.update(cx, |review, cx| {
-                review.history.push(TabId::Pr(0), 0);
+                review.history.push(JumpOrigin {
+                    tab: TabId::Pr(0),
+                    line: 0,
+                    caret: Position::new(0, 0),
+                });
                 cx.notify();
             })
         });
@@ -1390,7 +1534,11 @@ mod tests {
             head_blob: Some("head-blob".into()),
             press: Press { line: 24, col: 3 },
             request_id,
-            origin: JumpOrigin { tab, line },
+            origin: JumpOrigin {
+                tab,
+                line,
+                caret: Position::new(line + 1, 3),
+            },
         }
     }
 
@@ -1419,8 +1567,15 @@ mod tests {
             .current_origin(latest.load(Ordering::Acquire))
             .unwrap();
         let mut history = JumpHistory::default();
-        history.push(origin.tab, origin.line);
-        assert_eq!(history.pop(), Some((tab, 17)));
+        history.push(origin);
+        assert_eq!(
+            history.pop(),
+            Some(JumpOrigin {
+                tab,
+                line: 17,
+                caret: Position::new(18, 3)
+            })
+        );
     }
 
     #[test]
@@ -1442,10 +1597,14 @@ mod tests {
             row(Some(3), Some(2)),
         ];
         let mut history = JumpHistory::default();
-        history.push(TabId::Pr(1), head_line_at_row(&before, 1));
+        history.push(JumpOrigin {
+            tab: TabId::Pr(1),
+            line: head_line_at_row(&before, 1),
+            caret: Position::new(1, 0),
+        });
         history.reload();
         history.remap_pr(|index| index.checked_sub(1));
-        let (tab, line) = history.pop().unwrap();
+        let JumpOrigin { tab, line, .. } = history.pop().unwrap();
         assert_eq!((tab, line), (TabId::Pr(0), 1));
 
         let after = FileDiff {

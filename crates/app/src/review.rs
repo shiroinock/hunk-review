@@ -42,7 +42,7 @@ use crate::scroll_anchor::ScrollAnchor;
 mod definition;
 mod hover;
 mod keys;
-use definition::{OutsideTab, PrScroll, QueuedLsp, invalidate_on_tab_change};
+use definition::{OutsideTab, PrJump, PrScroll, QueuedLsp, invalidate_on_tab_change};
 use hover::{KeyHover, PointerHover, diff_hover_position};
 use keys::{Cursor, Key, Navigation};
 
@@ -187,7 +187,7 @@ pub struct Ready {
     pub files: HashMap<usize, FileState>,
     outside: Vec<OutsideTab>,
     selected_outside: Option<PathBuf>,
-    jump_scroll: HashMap<usize, PrScroll>,
+    jump_scroll: HashMap<usize, PrJump>,
     navigation: HashMap<usize, Navigation>,
     scroll_anchors: HashMap<Vec<u8>, Arc<ScrollAnchor>>,
     progress: Vec<FileProgress>,
@@ -284,6 +284,7 @@ pub struct Review {
     body_height: Rc<Cell<gpui::Pixels>>,
     checkout_trust: Arc<CheckoutTrust>,
     cursors: HashMap<TabId, Cursor>,
+    pressed_caret: Option<TabId>,
     deferred_navigation: Option<keys::Command>,
     history: JumpHistory,
     note: Option<BannerSpec>,
@@ -412,6 +413,7 @@ impl Review {
             body_height: Rc::default(),
             checkout_trust: Arc::new(CheckoutTrust::default()),
             cursors: HashMap::new(),
+            pressed_caret: None,
             deferred_navigation: None,
             history: JumpHistory::default(),
             note: None,
@@ -469,10 +471,10 @@ impl Review {
                     Ok(opened) => {
                         this.checkout_trust.clear();
                         this.history.reload();
-                        this.cursors.clear();
+                        this.pressed_caret = None;
                         this.confirm_trust = false;
                         this.note = None;
-                        let (tabs, selected, scroll_anchors, navigation) = match &mut this.state {
+                        let (tabs, selected, scroll_anchors) = match &mut this.state {
                             State::Ready(ready) => {
                                 let by_path: HashMap<_, _> = opened
                                     .files
@@ -496,20 +498,20 @@ impl Review {
                                     ready.selected,
                                 );
                                 let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
-                                let navigation = std::mem::take(&mut ready.navigation)
+                                this.cursors = std::mem::take(&mut this.cursors)
                                     .into_iter()
-                                    .filter_map(|(old, mut position)| {
+                                    .filter_map(|(tab, cursor)| {
+                                        let TabId::Pr(old) = tab else { return None };
                                         let new = *by_path
                                             .get(ready.opened.files.get(old)?.raw.path())?;
-                                        position.reloaded();
-                                        Some((new, position))
+                                        Some((TabId::Pr(new), Cursor::new(cursor.position)))
                                     })
                                     .collect();
-                                (tabs, selected, scroll_anchors, navigation)
+                                (tabs, selected, scroll_anchors)
                             }
                             _ => {
                                 let (tabs, selected) = restore_tabs(&[], &opened.files, &[], None);
-                                (tabs, selected, HashMap::new(), HashMap::new())
+                                (tabs, selected, HashMap::new())
                             }
                         };
                         // Read at the swap, after any clicks on the still-visible previous head.
@@ -537,7 +539,7 @@ impl Review {
                             outside: Vec::new(),
                             selected_outside: None,
                             jump_scroll: HashMap::new(),
-                            navigation,
+                            navigation: HashMap::new(),
                             scroll_anchors,
                             progress,
                             scanning: !order.is_empty(),
@@ -771,7 +773,7 @@ impl Review {
                             .scroll_anchors
                             .remove(ready.opened.files[index].raw.path());
                         let viewed = ready.viewed(index);
-                        let top = jump_scroll.and_then(|scroll| scroll.row(&diff)).or(top);
+                        let top = jump_scroll.and_then(|jump| jump.scroll.row(&diff)).or(top);
                         let save_viewed =
                             move |this: &mut Self,
                                   mark: Option<(usize, bool)>,
@@ -1297,6 +1299,7 @@ impl Render for Review {
             .track_focus(&focus)
             .flex()
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.pressed_caret = None;
                 this.clear_note(cx);
                 this.clear_all_hover(cx);
             }))

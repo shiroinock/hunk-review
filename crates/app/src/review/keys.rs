@@ -1,12 +1,13 @@
 use gpui::{
     App, Context, Modifiers, Pixels, Point, ScrollStrategy, UniformListScrollHandle, point, px,
 };
-use lievre_gpui::core::code::{Position, Selection};
+use lievre_gpui::core::code::{Position, Selection, TAB};
 use lievre_gpui::core::diff::FileDiff;
 use lievre_gpui::ui::code_view::{CodeView, ROW};
 use lievre_gpui::ui::split::Side;
+use unicode_width::UnicodeWidthChar;
 
-use super::{DiffView, FileState, PrScroll, Ready, Review, State};
+use super::{DiffView, FileState, PrJump, Ready, Review, State};
 use crate::diff_mode::DiffMode;
 use crate::history::TabId;
 use crate::jump::BannerSpec;
@@ -106,16 +107,21 @@ pub(super) struct Navigation {
     reveal: bool,
 }
 
-impl Navigation {
-    pub fn reloaded(&mut self) {
-        self.reveal = false;
-    }
-}
-
 pub(super) struct Cursor {
     // Head line and UTF-8 byte column, even in split mode.
-    position: Position,
+    pub(super) position: Position,
     drawn: Option<Selection>,
+    preferred_column: Option<usize>,
+}
+
+impl Cursor {
+    pub(super) fn new(position: Position) -> Self {
+        Self {
+            position,
+            drawn: None,
+            preferred_column: None,
+        }
+    }
 }
 
 fn clamp_hunk(index: usize, len: usize) -> Option<usize> {
@@ -182,66 +188,114 @@ fn word_byte(text: &str, byte: usize, direction: Direction) -> Option<usize> {
     let word = |ch: char| ch.is_alphanumeric() || ch == '_';
     match direction {
         Direction::Next => {
-            let ch = text.get(byte..)?.chars().next()?;
-            let rest = &text[byte + ch.len_utf8()..];
-            Some(if word(ch) {
-                text.len() - rest.trim_start_matches(word).len()
-            } else {
-                byte + ch.len_utf8()
-            })
+            let suffix = &text[byte..];
+            let next = match suffix.chars().next()? {
+                ch if ch.is_whitespace() => suffix,
+                ch if word(ch) => suffix.trim_start_matches(word),
+                ch => &suffix[ch.len_utf8()..],
+            }
+            .trim_start();
+            (!next.is_empty()).then_some(text.len() - next.len())
         }
         Direction::Previous => {
-            let ch = text.get(..byte)?.chars().next_back()?;
-            let rest = &text[..byte - ch.len_utf8()];
+            let prefix = text[..byte].trim_end();
+            let ch = prefix.chars().next_back()?;
             Some(if word(ch) {
-                rest.trim_end_matches(word).len()
+                prefix.trim_end_matches(word).len()
             } else {
-                rest.len()
+                prefix.len() - ch.len_utf8()
             })
         }
+    }
+}
+
+fn visual_advance(column: usize, ch: char) -> usize {
+    column
+        + if ch == '\t' {
+            TAB - column % TAB
+        } else {
+            ch.width().unwrap_or(0)
+        }
+}
+
+fn visual_byte(text: &str, column: usize) -> usize {
+    let mut current = 0;
+    for (byte, ch) in text.char_indices() {
+        current = visual_advance(current, ch);
+        if current > column {
+            return byte;
+        }
+    }
+    text.len()
+}
+
+fn adjacent_line(line: usize, direction: Direction) -> Option<usize> {
+    match direction {
+        Direction::Next => line.checked_add(1),
+        Direction::Previous => line.checked_sub(1),
     }
 }
 
 fn move_caret<'a>(
     at: Position,
     motion: Motion,
+    preferred_column: &mut Option<usize>,
     text: impl Fn(usize) -> Option<&'a str>,
 ) -> Option<Position> {
     let current = text(at.line)?;
     let byte = column_at(current, at.column);
-    let (direction, column) = match motion {
-        Motion::Left => (
-            Direction::Previous,
-            current[..byte].char_indices().next_back().map(|(i, _)| i),
-        ),
-        Motion::Right => (
-            Direction::Next,
-            current[byte..]
-                .chars()
-                .next()
-                .map(|ch| byte + ch.len_utf8()),
-        ),
-        Motion::Up => (Direction::Previous, None),
-        Motion::Down => (Direction::Next, None),
-        Motion::Word(direction) => (direction, word_byte(current, byte, direction)),
-    };
-    if let Some(column) = column {
-        return Some(Position::new(at.line, column));
+    if matches!(motion, Motion::Up | Motion::Down) {
+        let column = *preferred_column
+            .get_or_insert_with(|| current[..byte].chars().fold(0, visual_advance));
+        let direction = if motion == Motion::Up {
+            Direction::Previous
+        } else {
+            Direction::Next
+        };
+        let line = adjacent_line(at.line, direction)?;
+        return Some(Position::new(line, visual_byte(text(line)?, column)));
     }
-    let next = match direction {
-        Direction::Next => at.line.checked_add(1)?,
-        Direction::Previous => at.line.checked_sub(1)?,
-    };
-    let text = text(next)?;
-    let column = match motion {
-        Motion::Up | Motion::Down => text
+    *preferred_column = None;
+    if let Motion::Word(direction) = motion {
+        let (mut line, mut from) = (at.line, byte);
+        loop {
+            let content = text(line)?;
+            if let Some(column) = word_byte(content, from, direction) {
+                return Some(Position::new(line, column));
+            }
+            line = adjacent_line(line, direction)?;
+            let next = text(line)?;
+            if direction == Direction::Next {
+                let start = next.trim_start();
+                if !start.is_empty() {
+                    return Some(Position::new(line, next.len() - start.len()));
+                }
+                from = 0;
+            } else {
+                from = next.len();
+            }
+        }
+    }
+    match motion {
+        Motion::Left => current[..byte]
             .char_indices()
-            .nth(current[..byte].chars().count())
-            .map_or(text.len(), |(byte, _)| byte),
-        _ if direction == Direction::Previous => text.len(),
-        _ => 0,
-    };
-    Some(Position::new(next, column))
+            .next_back()
+            .map(|(column, _)| Position::new(at.line, column))
+            .or_else(|| {
+                let line = at.line.checked_sub(1)?;
+                Some(Position::new(line, text(line)?.len()))
+            }),
+        Motion::Right => current[byte..]
+            .chars()
+            .next()
+            .map(|ch| Position::new(at.line, byte + ch.len_utf8()))
+            .or_else(|| {
+                let line = at.line.checked_add(1)?;
+                text(line)?;
+                Some(Position::new(line, 0))
+            }),
+        _ => unreachable!(),
+    }
 }
 
 #[derive(Clone)]
@@ -358,22 +412,35 @@ fn hunk_caret(diff: &FileDiff, hunk: usize) -> Option<Position> {
     ))
 }
 
+fn clamp_pr_caret(diff: &FileDiff, at: Position) -> Option<Position> {
+    let last = diff
+        .rows
+        .iter()
+        .rev()
+        .find_map(|row| row.new)?
+        .checked_sub(1)? as usize;
+    let line = at.line.min(last);
+    let row = diff.row_of_new(u32::try_from(line).ok()?.checked_add(1)?)?;
+    Some(Position::new(
+        line,
+        column_at(&diff.rows[row].text, at.column),
+    ))
+}
+
 fn hunk_at(diff: &FileDiff, line: usize) -> Option<usize> {
     if diff.hunks.is_empty() {
         return None;
     }
     let row = diff.row_of_new(u32::try_from(line).ok()?.checked_add(1)?)?;
-    Some(
-        diff.hunks
-            .partition_point(|hunk| {
-                if hunk.new_len > 0 {
-                    hunk.new_start as usize <= line + 1
-                } else {
-                    hunk.rows.start <= row
-                }
-            })
-            .saturating_sub(1),
-    )
+    diff.hunks
+        .partition_point(|hunk| {
+            if hunk.new_len > 0 {
+                hunk.new_start as usize <= line + 1
+            } else {
+                hunk.rows.start <= row
+            }
+        })
+        .checked_sub(1)
 }
 
 impl Review {
@@ -435,7 +502,18 @@ impl Review {
                         )
                     })
                     .collect();
-                let next = next_hunk(&counts, file, hunk, direction);
+                let before_first =
+                    match (ready.files.get(&file), self.cursors.get(&TabId::Pr(file))) {
+                        (Some(FileState::Shown { view, .. }), Some(cursor)) => {
+                            hunk_at(view.diff(cx), cursor.position.line).is_none()
+                        }
+                        _ => false,
+                    };
+                let next = if before_first && counts[file] > 0 && direction == Direction::Next {
+                    Some((file, 0))
+                } else {
+                    next_hunk(&counts, file, hunk, direction)
+                };
                 if ready.scanning && next.is_none_or(|(next, _)| next != file) {
                     self.defer_navigation(command, cx);
                 } else if let Some((file, hunk)) = next {
@@ -452,10 +530,9 @@ impl Review {
             Command::Unviewed => {
                 if ready.scanning {
                     self.defer_navigation(command, cx);
-                } else if let Some((file, hunk)) = next_unviewed(
-                    (0..ready.progress.len()).map(|i| ready.viewed(i)),
-                    current.filter(|(i, _)| !ready.viewed(*i).is_empty()),
-                ) {
+                } else if let Some((file, hunk)) =
+                    next_unviewed((0..ready.progress.len()).map(|i| ready.viewed(i)), current)
+                {
                     self.reveal_hunk(file, hunk, cx);
                 } else {
                     let label = if ready.progress.iter().any(|file| file.hunks.is_pending()) {
@@ -526,7 +603,7 @@ impl Review {
     pub(super) fn prepare_pr_cursor(
         &mut self,
         file: usize,
-        jump: Option<PrScroll>,
+        jump: Option<PrJump>,
         cx: &mut Context<Self>,
     ) {
         let State::Ready(ready) = &mut self.state else {
@@ -534,27 +611,29 @@ impl Review {
         };
         let tab = TabId::Pr(file);
         let Some(Pane::Diff(view)) = ready.pane(&tab) else {
+            if matches!(
+                ready.files.get(&file),
+                Some(FileState::Binary | FileState::Failed(_))
+            ) {
+                self.cursors.remove(&tab);
+            }
             return;
         };
         let nav = ready.navigation.entry(file).or_default();
         let diff = view.diff(cx);
         nav.hunk = clamp_hunk(nav.hunk, diff.hunks.len()).unwrap_or(0);
         let reveal = std::mem::take(&mut nav.reveal);
-        if self.cursors.contains_key(&tab) && jump.is_none() && !reveal {
-            self.draw_cursor(&tab, cx);
-            return;
-        }
-        let caret = match jump {
-            Some(line) => line
-                .row(diff)
-                .and_then(|i| diff.rows[i].new)
-                .map(|line| Position::new((line - 1) as usize, 0)),
-            None => hunk_caret(diff, nav.hunk),
+        let old = self.cursors.get(&tab).map(|cursor| cursor.position);
+        let caret = if let Some(jump) = jump {
+            clamp_pr_caret(diff, jump.caret)
+        } else if reveal {
+            hunk_caret(diff, nav.hunk)
+        } else {
+            old.and_then(|at| clamp_pr_caret(diff, at))
+                .or_else(|| hunk_caret(diff, nav.hunk))
         };
-        if jump.is_some()
-            && let Some(hunk) = caret.and_then(|at| hunk_at(diff, at.line))
-        {
-            nav.hunk = hunk;
+        if jump.is_some() || (old.is_some() && !reveal) {
+            nav.hunk = caret.and_then(|at| hunk_at(diff, at.line)).unwrap_or(0);
         }
         if reveal {
             let offset = (f32::from(self.body_height.get()) / (ROW * 4.0)).round() as usize;
@@ -569,16 +648,26 @@ impl Review {
             pane.scroll(cx)
                 .scroll_to_item_strict_with_offset(row, ScrollStrategy::Top, offset);
         }
-        self.set_cursor(tab, caret, cx);
+        if jump.is_some()
+            && let Some(pane) = self.pane(&tab)
+        {
+            pane.select(None, cx);
+        }
+        if jump.is_some() || reveal || caret != old {
+            self.set_cursor(tab, caret, cx);
+        } else {
+            self.draw_cursor(&tab, cx);
+        }
     }
 
     pub(super) fn set_cursor(&mut self, tab: TabId, at: Option<Position>, cx: &mut Context<Self>) {
         if let Some(position) = at {
-            let cursor = self.cursors.entry(tab.clone()).or_insert(Cursor {
-                position,
-                drawn: None,
-            });
+            let cursor = self
+                .cursors
+                .entry(tab.clone())
+                .or_insert_with(|| Cursor::new(position));
             cursor.position = position;
+            cursor.preferred_column = None;
             self.draw_cursor(&tab, cx);
         } else if let Some(cursor) = self.cursors.remove(&tab)
             && let Some(pane) = self.pane(&tab)
@@ -637,8 +726,8 @@ impl Review {
     }
 
     pub(super) fn restore_caret_after_press(&mut self, cx: &mut Context<Self>) {
-        if let State::Ready(ready) = &self.state
-            && let Some(tab) = ready.active_tab()
+        if let Some(tab) = self.pressed_caret.take()
+            && matches!(&self.state, State::Ready(ready) if ready.active_tab().as_ref() == Some(&tab))
         {
             self.draw_cursor(&tab, cx);
         }
@@ -655,17 +744,17 @@ impl Review {
         {
             return;
         }
-        if let Some(position) = at {
-            self.update_current_hunk(&tab, position.line, cx);
-            // Lievre owns the selection until the pointer is released.
-            self.cursors.insert(
-                tab,
-                Cursor {
-                    position,
-                    drawn: None,
-                },
-            );
-        }
+        self.pressed_caret = None;
+        let Some(position) = at else {
+            if let Some(cursor) = self.cursors.get_mut(&tab) {
+                cursor.drawn = None;
+            }
+            return;
+        };
+        self.update_current_hunk(&tab, position.line, cx);
+        // Lievre owns the selection until the pointer is released.
+        self.pressed_caret = Some(tab.clone());
+        self.cursors.insert(tab, Cursor::new(position));
         if jump {
             self.definition_at_caret(cx);
         }
@@ -674,9 +763,9 @@ impl Review {
     fn update_current_hunk(&mut self, tab: &TabId, line: usize, cx: &App) {
         if let (&TabId::Pr(index), State::Ready(ready)) = (tab, &mut self.state)
             && let Some(FileState::Shown { view, .. }) = ready.files.get(&index)
-            && let Some(hunk) = hunk_at(view.diff(cx), line)
         {
-            ready.navigation.entry(index).or_default().hunk = hunk;
+            ready.navigation.entry(index).or_default().hunk =
+                hunk_at(view.diff(cx), line).unwrap_or(0);
         }
     }
 
@@ -685,13 +774,18 @@ impl Review {
             return;
         };
         let Some(pane) = self.pane(&tab) else { return };
-        let Some(at) = move_caret(at, motion, |line| pane.line(line, cx).map(|(_, text)| text))
-        else {
-            return;
-        };
-        self.ensure_caret_visible(&tab, at, cx);
-        self.update_current_hunk(&tab, at.line, cx);
-        self.set_cursor(tab, Some(at), cx);
+        let mut preferred = self.cursors[&tab].preferred_column;
+        let next = move_caret(at, motion, &mut preferred, |line| {
+            pane.line(line, cx).map(|(_, text)| text)
+        });
+        if !self.caret_is_selection(cx) && pane.selection(cx).is_some() {
+            pane.select(None, cx);
+        }
+        let next = next.unwrap_or(at);
+        self.ensure_caret_visible(&tab, next, cx);
+        self.update_current_hunk(&tab, next.line, cx);
+        self.set_cursor(tab.clone(), Some(next), cx);
+        self.cursors.get_mut(&tab).unwrap().preferred_column = preferred;
     }
 
     pub(super) fn ensure_caret_visible(&self, tab: &TabId, at: Position, cx: &mut Context<Self>) {
@@ -714,6 +808,11 @@ impl Review {
             return None;
         };
         let tab = ready.active_tab()?;
+        if let TabId::Pr(index) = tab
+            && !matches!(ready.files.get(&index), Some(FileState::Shown { .. }))
+        {
+            return None;
+        }
         let position = self.cursors.get(&tab)?.position;
         Some((tab, position))
     }
@@ -847,7 +946,7 @@ mod tests {
         ] {
             let lines = ["\tあ_x()", "", "z"];
             assert_eq!(
-                move_caret(Position::new(at.0, at.1), motion, |line| lines
+                move_caret(Position::new(at.0, at.1), motion, &mut None, |line| lines
                     .get(line)
                     .copied()),
                 expected.map(|(line, byte)| Position::new(line, byte))
@@ -870,5 +969,53 @@ mod tests {
         let unchanged = diff("\tあ\n", "\tあ\n", 1);
         assert_eq!(hunk_at(&unchanged, 0), None);
         assert_eq!(hunk_caret(&unchanged, 0), Some(Position::new(0, 1)));
+    }
+
+    #[test]
+    fn stage4_key_fixes_words_and_visual_column() {
+        let lines = ["\tあ_x  !", "", "   one   two", "\t字 more"];
+        let text = |line| lines.get(line).copied();
+        let mut preferred = None;
+        let at = Position::new(0, 4);
+        let blank = move_caret(at, Motion::Down, &mut preferred, text).unwrap();
+        assert_eq!(blank, Position::new(1, 0));
+        assert_eq!(preferred, Some(6));
+        let below = move_caret(blank, Motion::Down, &mut preferred, text).unwrap();
+        assert_eq!(below, Position::new(2, 6));
+        assert_eq!(
+            move_caret(below, Motion::Up, &mut preferred, text),
+            Some(blank)
+        );
+        assert_eq!(
+            move_caret(blank, Motion::Up, &mut preferred, text),
+            Some(at)
+        );
+        let punctuation = move_caret(at, Motion::Word(Next), &mut preferred, text).unwrap();
+        assert_eq!(punctuation, Position::new(0, 8));
+        assert_eq!(preferred, None);
+        let one = move_caret(punctuation, Motion::Word(Next), &mut preferred, text).unwrap();
+        assert_eq!(one, Position::new(2, 3));
+        assert_eq!(
+            move_caret(one, Motion::Word(Previous), &mut preferred, text),
+            Some(punctuation)
+        );
+        assert_eq!(
+            move_caret(one, Motion::Word(Next), &mut preferred, text),
+            Some(Position::new(2, 9))
+        );
+    }
+
+    #[test]
+    fn stage4_key_fixes_line_mapping_and_empty_file_order() {
+        use lievre_gpui::core::diff::diff;
+
+        let new = diff("a\nb\nc\nd\nz", "a\nb\nc\nd\n\tあ", 0);
+        assert_eq!(hunk_at(&new, 2), None);
+        let at = clamp_pr_caret(&new, Position::new(99, 3)).unwrap();
+        assert_eq!(at, Position::new(4, 1));
+        assert_eq!(hunk_at(&new, at.line), Some(0));
+        let marks = || [vec![false], vec![], vec![false]];
+        assert_eq!(next_unviewed(marks(), Some((1, 0))), Some((2, 0)));
+        assert_eq!(next_unviewed(marks(), Some((2, 0))), Some((0, 0)));
     }
 }
