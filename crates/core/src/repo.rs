@@ -193,31 +193,7 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
     ensure!(!common.contains(&0), "git-common-dir が読めない");
     let common = Path::new(OsStr::from_bytes(common));
     ensure!(common.is_absolute(), "git-common-dir が絶対 path でない");
-    let shallow = runner
-        .run(
-            &discover
-                .clone()
-                .args(["rev-parse", "--is-shallow-repository"]),
-        )
-        .map_err(|_| anyhow::anyhow!("浅い clone か確かめられない"))?;
-    ensure!(shallow == b"false\n", "浅い clone は使えない");
-    for args in [
-        ["config", "--get", "extensions.partialclone"],
-        [
-            "config",
-            "--get-regexp",
-            r"^remote\..*\.(promisor|partialclonefilter)$",
-        ],
-    ] {
-        match runner.run(&discover.clone().args(args)) {
-            Ok(_) => bail!("部分 clone は使えない"),
-            Err(error)
-                if error
-                    .downcast_ref::<CommandFailure>()
-                    .is_some_and(|e| e.code == Some(1)) => {}
-            Err(_) => bail!("部分 clone か確かめられない"),
-        }
-    }
+    ensure_complete_clone(runner, git, common)?;
     let origin = runner
         .run(
             &git.local("git remote", None)
@@ -250,6 +226,32 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
         "objects の path に改行か NUL がある"
     );
     Ok(objects)
+}
+
+fn ensure_complete_clone(runner: &Runner, git: &Git, common: &Path) -> Result<()> {
+    let command = |label| git.local(label, None).arg("--git-dir").arg(common);
+    let shallow = runner
+        .run(&command("git rev-parse").args(["rev-parse", "--is-shallow-repository"]))
+        .map_err(|_| anyhow::anyhow!("浅い clone か確かめられない"))?;
+    ensure!(shallow == b"false\n", "浅い clone は使えない");
+    for args in [
+        ["config", "--get", "extensions.partialclone"],
+        [
+            "config",
+            "--get-regexp",
+            r"^remote\..*\.(promisor|partialclonefilter)$",
+        ],
+    ] {
+        match runner.run(&command("git config").args(args)) {
+            Ok(_) => bail!("部分 clone は使えない"),
+            Err(error)
+                if error
+                    .downcast_ref::<CommandFailure>()
+                    .is_some_and(|e| e.code == Some(1)) => {}
+            Err(_) => bail!("部分 clone か確かめられない"),
+        }
+    }
+    Ok(())
 }
 
 fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -414,6 +416,12 @@ impl Repo {
         )
     }
 
+    fn reject_alternate(&self, runner: &Runner, worktree: &Path, reason: &str) -> anyhow::Error {
+        let message = format!("{reason}。{}", self.alternate_repair(worktree));
+        runner.warn(&message);
+        anyhow::anyhow!("{message}")
+    }
+
     pub(crate) fn explain_missing(
         &self,
         runner: &Runner,
@@ -441,9 +449,31 @@ impl Repo {
         path: Option<&Path>,
         worktree: &Path,
     ) -> Result<()> {
-        let Some(path) = path else { return Ok(()) };
         let alternates = self.alternates();
         let mut lines = read_optional(&alternates)?.unwrap_or_default();
+        let existing = lines
+            .split(|&byte| byte == b'\n')
+            .filter(|line| !line.is_empty() && !line.starts_with(b"#"));
+        for line in existing.clone() {
+            // 相対の行は Git と同じくキャッシュの objects から解決する。
+            let objects = self.git_dir.join("objects").join(OsStr::from_bytes(line));
+            let checked = (|| {
+                let objects = objects
+                    .canonicalize()
+                    .context("借り先の objects を開けない")?;
+                ensure!(
+                    objects.file_name() == Some(OsStr::new("objects")) && objects.is_dir(),
+                    "借り先の objects を開けない"
+                );
+                let common = objects.parent().context("借り先の git-common-dir が無い")?;
+                ensure_complete_clone(runner, git, common)
+            })();
+            if let Err(error) = checked {
+                let reason = format!("手元の clone を使えない ({objects:?}) {error}");
+                return Err(self.reject_alternate(runner, worktree, &reason));
+            }
+        }
+        let Some(path) = path else { return Ok(()) };
         let result = clone_objects(runner, git, path, pr).and_then(|objects| {
             ensure!(
                 !objects.starts_with(self.git_dir.canonicalize()?),
@@ -455,10 +485,8 @@ impl Repo {
             Ok(objects) => objects,
             Err(error) => {
                 let reason = format!("手元の clone を使えない ({path:?}) {error}");
-                if lines.split(|&b| b == b'\n').any(|line| !line.is_empty()) {
-                    let message = format!("{reason}。{}", self.alternate_repair(worktree));
-                    runner.warn(&message);
-                    bail!("{message}");
+                if existing.clone().next().is_some() {
+                    return Err(self.reject_alternate(runner, worktree, &reason));
                 }
                 runner.warn(&reason);
                 return Ok(());

@@ -447,6 +447,63 @@ fn stage4_rejects_new_partial_clone_when_cache_already_borrows_objects() {
 }
 
 #[test]
+fn stage4_rejects_partial_clone_on_a_different_alternates_row() {
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (mut context, local) = clone_session(&f, &pr);
+    let opened = open(&context, &pr).unwrap();
+    let repo = opened.repo.git_dir.clone();
+    let worktrees = opened.worktree.parent().unwrap().to_owned();
+    drop(opened);
+
+    let earlier = f._tmp.path().join("other-clone");
+    fixture_git(
+        f._tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            f.origin.to_str().unwrap(),
+            earlier.to_str().unwrap(),
+        ],
+    );
+    fixture_git(&earlier, &["remote", "set-url", "origin", &pr.https_url()]);
+    context.config.clones.insert(pr.repo_arg(), earlier.clone());
+    drop(open(&context, &pr).unwrap());
+    let rows = std::fs::read_to_string(repo.join("objects/info/alternates")).unwrap();
+    let first = local.join(".git/objects").canonicalize().unwrap();
+    let second = earlier.join(".git/objects").canonicalize().unwrap();
+    assert_eq!(
+        rows.lines().collect::<Vec<_>>(),
+        [first.to_str().unwrap(), second.to_str().unwrap()]
+    );
+
+    fixture_git(
+        &earlier,
+        &["config", "remote.another.partialclonefilter", "blob:none"],
+    );
+    let before = git_snapshot(&repo);
+    let log_path = f.dirs.log().join("hunk-review.log");
+    let before_log = std::fs::read_to_string(&log_path).unwrap();
+    context.config.clones.insert(pr.repo_arg(), local);
+    for _ in 0..2 {
+        let error = open(&context, &pr).unwrap_err().to_string();
+        assert!(error.contains("部分 clone は使えない"), "{error}");
+        assert!(error.contains(second.to_str().unwrap()), "{error}");
+        assert!(error.contains(repo.to_str().unwrap()), "{error}");
+        assert!(error.contains(worktrees.to_str().unwrap()), "{error}");
+        context.config.clones.remove(&pr.repo_arg());
+    }
+    let log = std::fs::read_to_string(log_path).unwrap();
+    let added_log = log.strip_prefix(&before_log).unwrap();
+    assert!(added_log.contains("部分 clone は使えない"), "{added_log}");
+    assert!(!added_log.contains("git fetch"), "{added_log}");
+    assert_eq!(git_snapshot(&repo), before);
+    assert!(worktrees.join("pr-1").is_dir());
+}
+
+#[test]
 fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
     use hunk_review_core::repo::MissingAlternate;
     use hunk_review_core::session::open;
