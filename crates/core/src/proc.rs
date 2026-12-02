@@ -5,16 +5,18 @@
 //! - The `PATH` the children get (and the one programs are looked up in) has no empty or
 //!   relative entries and nothing inside the cache, where the PR's code is checked out, so a
 //!   `#!/usr/bin/env node` cannot pick a `bin/node` from the PR.
-//! - A program is found once and started by its absolute path; one that resolves into the
-//!   cache is refused.
+//! - A program is found once and started by its absolute path. Executables in excluded
+//!   directories, including the cache and the PR worktree, are refused.
 //! - The working directory is fixed (an empty directory unless the caller names one).
 //! - The log keeps only the command's name and its exit code; error text shown to the user has
 //!   anything shaped like a GitHub token masked.
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -143,8 +145,16 @@ impl Runner {
         &self.empty
     }
 
+    /// Excludes directories from executable lookup and rejects explicit paths inside them.
+    pub(crate) fn excluding(&self, dirs: &[PathBuf]) -> Self {
+        let mut runner = self.clone();
+        runner.forbidden.extend(dirs.iter().map(|p| canonical(p)));
+        runner.path = clean_path(Some(&self.path_var()), &runner.forbidden);
+        runner
+    }
+
     /// `program` as an absolute path: a name is looked up in the cleaned `PATH`, a path must
-    /// already be absolute. Refused when it is (or links to) something inside the cache.
+    /// already be absolute. Refuses paths into excluded directories, including symlinks.
     pub fn resolve(&self, program: &str) -> Result<PathBuf> {
         let found = if program.contains('/') {
             let path = PathBuf::from(program);
@@ -162,8 +172,13 @@ impl Runner {
             bail!("{program} が見つからない");
         };
         let real = canonical(&found);
-        if self.forbidden.iter().any(|f| real.starts_with(f)) {
-            bail!("{program}: キャッシュの中のものは起こさない");
+        let parent = found.parent().map(canonical);
+        if self.forbidden.iter().any(|f| {
+            found.starts_with(f)
+                || real.starts_with(f)
+                || parent.as_ref().is_some_and(|p| p.starts_with(f))
+        }) {
+            bail!("{program}: worktree やキャッシュの中のものは起こさない");
         }
         Ok(found)
     }
@@ -182,13 +197,8 @@ impl Runner {
     /// Runs `command` and returns its standard output. A failure carries the label, the exit
     /// code and the end of standard error, with tokens masked.
     pub fn run(&self, command: &Command) -> Result<Vec<u8>> {
-        let (program, args) = command.argv.split_first().context("空のコマンド")?;
-        let mut child = std::process::Command::new(program);
+        let mut child = self.process(command)?;
         child
-            .args(args)
-            .current_dir(command.cwd.as_deref().unwrap_or(&self.empty))
-            .env_clear()
-            .envs(self.environment(&command.env))
             .stdin(if command.stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -214,21 +224,82 @@ impl Runner {
         }
         self.log(&command.label, output.status.code());
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail: Vec<&str> = stderr.trim_end().lines().rev().take(6).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            bail!(
-                "{} が失敗した(終わりのコード {}){}{}",
-                command.label,
-                output
-                    .status
-                    .code()
-                    .map_or_else(|| "なし".to_string(), |c| c.to_string()),
-                if tail.is_empty() { "" } else { ": " },
-                redact(&tail.join("\n"))
-            );
+            return Err(command_failure(
+                &command.label,
+                output.status,
+                &output.stderr,
+            ));
         }
         Ok(output.stdout)
+    }
+
+    fn process(&self, command: &Command) -> Result<std::process::Command> {
+        let (program, args) = command.argv.split_first().context("空のコマンド")?;
+        let mut process = std::process::Command::new(program);
+        process
+            .args(args)
+            .current_dir(command.cwd.as_deref().unwrap_or(&self.empty))
+            .env_clear()
+            .envs(self.environment(&command.env));
+        Ok(process)
+    }
+
+    /// A server has its own process group so a forced stop also stops its children.
+    pub(crate) fn spawn_server(&self, command: &Command) -> Result<Child> {
+        self.process(command)?
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("{} を起こせない", command.label))
+    }
+
+    /// Runs a command that does not need to exchange data with its parent.
+    pub(crate) fn run_quiet(&self, command: &Command, timeout: Duration) -> Result<()> {
+        // A file lets the child write while we poll without waiting for pipe EOF.
+        let mut stderr = tempfile::tempfile().context("標準エラーの一時ファイルを作れない")?;
+        let capture = stderr.try_clone().context("標準エラーを記録できない")?;
+        let mut child = self
+            .process(command)?
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(capture)
+            .spawn()
+            .with_context(|| format!("{} を起こせない", command.label))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    // The group can outlive its leader, even on a successful exit.
+                    kill_group(&mut child);
+                    self.log(&command.label, status.code());
+                    if status.success() {
+                        return Ok(());
+                    }
+                    let mut output = Vec::new();
+                    if let Ok(metadata) = stderr.metadata()
+                        && stderr.rewind().is_ok()
+                    {
+                        let _ = stderr.take(metadata.len()).read_to_end(&mut output);
+                    }
+                    return Err(command_failure(&command.label, status, &output));
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    kill_group(&mut child);
+                    self.log(&command.label, None);
+                    bail!("{} が時間切れ", command.label);
+                }
+                Err(error) => {
+                    kill_group(&mut child);
+                    return Err(error).with_context(|| format!("{} が終わらない", command.label));
+                }
+            }
+        }
     }
 
     /// The child's environment: the inherited one with `PATH` replaced and `env` applied.
@@ -281,6 +352,28 @@ impl Runner {
         let code = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
         let _ = writeln!(file, "{time} {label} {code}");
     }
+}
+
+fn command_failure(label: &str, status: ExitStatus, stderr: &[u8]) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut tail: Vec<&str> = stderr.trim_end().lines().rev().take(6).collect();
+    tail.reverse();
+    anyhow::anyhow!(
+        "{label} が失敗した(終わりのコード {}){}{}",
+        status
+            .code()
+            .map_or_else(|| "なし".to_string(), |c| c.to_string()),
+        if tail.is_empty() { "" } else { ": " },
+        redact(&tail.join("\n"))
+    )
+}
+
+pub(crate) fn kill_group(child: &mut Child) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    // The group may already be gone (ESRCH).
+    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    let _ = child.wait();
 }
 
 /// The entries of `path` that are absolute and not inside `forbidden` (canonical paths).
@@ -423,7 +516,10 @@ mod tests {
             None,
         );
         assert_eq!(runner.resolve("tool").unwrap(), good);
-        assert!(runner.resolve("node").is_err());
+        assert_eq!(
+            runner.resolve("node").unwrap_err().to_string(),
+            "node: worktree やキャッシュの中のものは起こさない",
+        );
         assert!(runner.resolve(evil.to_str().unwrap()).is_err());
         assert!(runner.resolve("bin/tool").is_err());
         assert!(runner.resolve("missing").is_err());
@@ -468,5 +564,49 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, "sh が失敗した(終わりのコード 3): token ghp_…");
+    }
+
+    #[test]
+    fn quiet_npm_kills_grandchildren_on_success_failure_and_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = Runner::with(None, &[], tmp.path().into(), None);
+        let npm = tmp.path().join("npm");
+        // The grandchild beats a counter into a file; a killed one stops (no `ps` needed, which
+        // the Nix sandbox does not allow).
+        std::fs::write(
+            &npm,
+            r#"
+/bin/sh -c 'n=0; while :; do n=$((n+1)); echo $n > "$1"; done' sh "$1" &
+while [ ! -s "$1" ]; do :; done
+case "$2" in
+    timeout) while :; do :; done ;;
+    *) exit "$2" ;;
+esac
+"#,
+        )
+        .unwrap();
+
+        for (exit, expected_error) in [
+            ("0", None),
+            ("1", Some("npm ci が失敗した(終わりのコード 1)")),
+            ("timeout", Some("npm ci が時間切れ")),
+        ] {
+            let marker = tmp.path().join(exit);
+            let command = Command::new("npm ci", PathBuf::from("/bin/sh"))
+                .arg(&npm)
+                .arg(&marker)
+                .arg(exit);
+            let actual_error = runner
+                .run_quiet(&command, Duration::from_secs(2))
+                .err()
+                .map(|error| error.to_string());
+            assert_eq!(actual_error.as_deref(), expected_error);
+
+            std::thread::sleep(Duration::from_millis(200));
+            let before = std::fs::read_to_string(&marker).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let after = std::fs::read_to_string(&marker).unwrap();
+            assert_eq!(before, after, "grandchild survived npm {exit}");
+        }
     }
 }

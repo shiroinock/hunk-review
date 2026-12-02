@@ -66,6 +66,10 @@ impl Dirs {
     pub fn log(&self) -> PathBuf {
         self.state.join("log")
     }
+
+    pub fn npm(&self) -> PathBuf {
+        self.cache.join("npm")
+    }
 }
 
 /// `[ui] theme`.
@@ -112,13 +116,41 @@ pub struct Git {
     pub fetch_auth: FetchAuth,
 }
 
-/// `config.toml`. Tables for later stages (`[lsp]`, `[trust]`) are read without complaint.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Trust {
+    pub repos: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Ruby {
+    pub command: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct TypeScript {
+    pub command: Vec<String>,
+    pub tsserver: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Lsp {
+    pub ruby: Ruby,
+    pub typescript: TypeScript,
+}
+
+/// `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub ui: Ui,
     pub gh: Gh,
     pub git: Git,
+    pub trust: Trust,
+    pub lsp: Lsp,
 }
 
 impl Config {
@@ -178,7 +210,32 @@ mod tests {
         assert_eq!(config.ui.theme, Theme::Ink);
         assert_eq!(config.gh.wrapper[0], "ghtkn");
         assert_eq!(config.git.fetch_auth, FetchAuth::Gh);
+        assert_eq!(config.trust.repos, ["github.com/o/r"]);
         assert_eq!(Config::parse("").unwrap(), Config::default());
         assert!(Config::parse("[ui]\ntheme = \"dark\"").is_err());
+    }
+
+    #[test]
+    fn reads_language_servers() {
+        let config = Config::parse(
+            r#"
+            [lsp.ruby]
+            command = ["solargraph", "stdio"]
+            [lsp.typescript]
+            command = ["/bin/typescript-language-server", "--stdio"]
+            tsserver = "/opt/typescript/lib/tsserver.js"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.lsp.ruby.command, ["solargraph", "stdio"]);
+        assert_eq!(
+            config.lsp.typescript.command,
+            ["/bin/typescript-language-server", "--stdio"]
+        );
+        assert_eq!(
+            config.lsp.typescript.tsserver.as_deref(),
+            Some("/opt/typescript/lib/tsserver.js")
+        );
+        assert!(Config::parse("[lsp.typescript]\ncommand = \"ts-ls\"").is_err());
     }
 }

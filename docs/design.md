@@ -345,7 +345,7 @@ lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の 
 - PR ごとに worktree を切る:`$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/pr-<番号>`。head の commit を detached で取り出す。
 - 取り方:`git fetch origin +refs/heads/<base の名前>:refs/hunk-review/base/<base の名前> +refs/pull/<番号>/head:refs/hunk-review/pr/<番号>`。行き先のある refspec で取り、head の commit を ref で残す(gc で消えない)。フォークからの PR でも `refs/pull/<番号>/head` で取れる。
 - merge-base と worktree には、gh から取った `baseRefOid`・`headRefOid` を使う(取った ref がその commit を含むことを確かめる)。
-- push があったら:読み込み直すで fetch し、checkout の前に、新しい head で信頼を決め直す(「8. LSP」の信頼の条件)。当たらなくなったら、Ruby の言語サーバーと worktree の tsserver を止め、信頼していないときの形で起こし直す。そのあと worktree を新しい head に `git checkout --detach` する。言語サーバーには、変わったファイルを `didChangeWatchedFiles` で知らせ、開いている文書のうち中身が変わったものは `didClose`・`didOpen` で送り直す(足りなければ起こし直す)。
+- push があったら:読み込み直すで fetch し、`LspManager::retrust` を呼んで新しい head の信頼を判定し、信頼が外れたら先に言語サーバーを止める(「8. LSP」の信頼の条件)。そのあと worktree を新しい head に `git checkout --detach` し、成功したら同じ入力で `LspManager::commit_retrust` を呼ぶ。言語サーバーには、変わったファイルを `didChangeWatchedFiles` で知らせ、開いている文書のうち中身が変わったものは `didClose`・`didOpen` で送り直す(足りなければ起こし直す)。
 - ユーザーの手元の clone には触らない。手元の clone を使いたいとき(大きいリポジトリで取り直しを省きたいとき)は、設定でその clone を指し、そこから worktree を切る(後の段)。
 - 古い worktree は、PR が閉じたら(または 30 日使わなければ)消す。`git worktree prune` も流す。
 
@@ -427,7 +427,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 ### クライアント
 
 - gpui には LSP のクライアントが無いので、自前で作る(hunk-review の core)。`lsp-types` と、標準入出力の `Content-Length` の枠を読み書きする小さな層で足りる。要る要求は `initialize`・`initialized`・`textDocument/didOpen`・`textDocument/didClose`・`workspace/didChangeWatchedFiles`・`textDocument/definition`・`textDocument/hover`・`shutdown`・`exit` から始める。
-- 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。`rootUri` は worktree。プロセスの cwd は worktree の外(空のディレクトリ)にする。asdf・mise などの shim が、PR の `.tool-versions` を読んで PR の `node` を起こさないように。
+- 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。全言語で `rootUri` と `workspaceFolders` に worktree の URI を送り、フォルダー名には worktree のディレクトリ名を使う。プロセスの cwd は原則として worktree の外(空のディレクトリ)にする。asdf・mise などの shim が、PR の `.tool-versions` を読んで PR の `node` を起こさないように。信頼した Ruby だけは、ruby-lsp が bundle の組み立てに `Dir.pwd` を使うため、cwd を worktree にする。`.tool-versions`・`.ruby-version`・mise の設定を変える PR には信頼を当てず、信頼していない形では Ruby の言語サーバーを起こさない。
 - lievre の CodeView は、押した位置(行と字の位置)のイベントを出すだけにし、LSP を知らない。hunk-review が位置を UTF-16 の桁に直して `textDocument/definition` を投げ、行き先のタブを開く。hover も同じく、CodeView の「位置の上に止まった」イベントから hunk-review が投げ、結果を lievre の浮き出し(後の段で足す)に渡す。
 - 差分の表示では、head の側の行(1列では文脈の行と足した行、左右では右の欄)だけをジャンプの元にする(消した行と左の欄は base の版なので、ジャンプしない)。
 
@@ -474,6 +474,22 @@ repos = ["github.com/owner/repo"]
 - 信頼は base のリポジトリに付くが、読むのは head のコードなので、フォークからの PR(`isCrossRepository` が true)には信頼を当てない。信頼したリポジトリでも、フォークの PR は信頼していないときと同じに扱う。
 - 依存の定義のファイル(`Gemfile`・`Gemfile.lock`・`*.gemspec`・`package.json`・`package-lock.json` など)を変える PR(renovate・dependabot など)にも、信頼を当てない。新しい版の第三者のコードが、レビューの前に動くため。
 - 信頼したときは、言語サーバーを起こす前に依存を入れる(`npm ci --ignore-scripts`。ジャンプに要るのは `node_modules` の中のファイルだけ。Ruby は ruby-lsp が `bundle install` を流す)。
+
+### 段 3a で決めたこと(core:クライアントと信頼の判定)
+
+- **起こし方と止め方**:言語ごとに1つ、1つの PR の worktree につき1つ(上の決まりのまま)。起こすのは、その言語の最初の `definition`(または文書を開くとき)まで遅らせる。止めるのは、`shutdown` → `exit` を待ち(3 秒)、返らなければ kill。PR を閉じる・アプリを閉じる・信頼が外れたときに止める。落ちたサーバーは、次の要求で1回だけ起こし直す。サーバーの起動や初期化が失敗した場合も、その要求は失敗を返し、次の要求で1回だけ起動を再試行する。
+  - アプリは終了時に `LspManager` を drop する(シグナルで落ちるときも)。core はサーバーを別のプロセスグループで起こすので、アプリの側で `SIGINT`・`SIGTERM` のときに drop を通す(段 3b)。
+- **環境**:cwd は空のディレクトリ(`Runner` の `empty`)にし、信頼した Ruby だけは worktree にする。環境は `Runner::environment` で、`PATH` を掃除したものに替え、さらに `GH_*`・`GITHUB_*`・`NODE_OPTIONS`・`NODE_PATH`・`RUBYOPT`・`RUBYLIB`・`BUNDLE_*` を外す。`HOME` と XDG はそのまま(サーバーの設定・キャッシュのため)。`npm` は `npm_config_cache` を `$XDG_CACHE_HOME/hunk-review/npm` にする。
+- **時間切れ**:`initialize` は 30 秒(信頼した Ruby は bundle の組み立てを含むので 180 秒)、`definition` は 5 秒、`shutdown` は 3 秒。時間切れの要求には `$/cancelRequest` を送る。`npm ci` は 5 分。成功・失敗・時間切れのいずれでも、取り残した子孫を止めるためにプロセスグループに `SIGKILL` を送り、既にグループが無い場合の `ESRCH` は無視する。
+- **`definition` の行き先の分け方**:`file:` の URI だけを見て、worktree の実体の path に直す(symlink で外に出るものは「外」)。分け方は4つ。`InPr`(worktree の中で、PR で変わったファイル)、`InRepo`(worktree の中の、変わっていないファイル)、`Dependency`(worktree の中で、`node_modules`・`vendor/bundle`・`.bundle`・`.ruby-lsp` の下)、`Outside`(worktree の外、`file:` でない URI、または読めないもの。開かず、「外」とだけ返す)。サーバーが入れた TypeScript の `lib.*.d.ts`(worktree の外)も `Outside`。PR の外のタブ(段 3b)は、`InRepo` と `Dependency` を worktree から読んで開く。
+- **信頼の判定の入力**:base のリポジトリ(host/owner/repo、大文字小文字を区別しない)、設定の `[trust] repos`、`isCrossRepository`、merge-base から今の head までの変更の path(名前の変更は古い path も)、symlink を変えた path。出力は `Trusted` か `Untrusted(理由)`(理由は `NotConfigured`・`CrossRepository`・`DependencyDefinition(path)`)。純粋な関数にする。
+- **依存の定義のファイル**(どの深さでも、名前は ASCII の大文字小文字を区別しない):`Gemfile`・`Gemfile.*`(`Gemfile.lock` など)・`*.gemfile`・`gems.*`(`gems.rb`・`gems.locked` など)・`gemfiles/` の下・`*.gemspec`・`.bundle/` の下(`config` や `plugin/` など)・`vendor/cache/` の下・`vendor/bundle/` の下・`.ruby-version`・`.tool-versions`・`.nvmrc`・`.node-version`・`.envrc`・`package.json`・`package-lock.json`・`npm-shrinkwrap.json`・`yarn.lock`・`pnpm-lock.yaml`・`bun.lock`・`bun.lockb`・`.npmrc`・`.yarnrc`・`.yarnrc.yml`・`.pnpmfile.cjs`・`.pnp.cjs`・`.pnp.loader.mjs`。言語サーバーが読み込む設定の `tsconfig*.json`・`jsconfig*.json`・`.solargraph.yml`・`.ruby-lsp/` の下・`ruby_lsp/` の下の `addon.rb` も同じに扱う。TypeScript の SDK やプラグインの読み込み元になる `node_modules`・`.vscode/pnpify`・`.yarn`・`.pnpm` と、それらの下のファイルも同じに扱う。symlink を追加・変更・削除する PR にも信頼を当てない。差分の変更前または変更後の mode が `120000` なら、理由に path と symlink であることを含める。
+  - ツール設定は、path のどの要素(ファイル名・ディレクトリ名)でも `mise*`・`.mise*`・`.rtx*`・`.rubocop*`・`.standard*` に当たるか、要素名が `rubocop`・`.streerc`・`.prototools`・`.proto` と同じなら依存の定義として扱う。`mise.<env>.toml`・`.mise.local.toml`・`mise/config.<env>.toml`・`.mise/` の下・`.rtx.local.toml`・`.config/rubocop/config.yml`・`.standard.yml`・`.proto/` の下などが当たる。安全側に倒して拡張子を問わないため、`docs/mise-en-place.md` のような通常のファイルや、一致する名前のディレクトリ配下のファイルも信頼を外す。理由には一致した変更の path を含める。
+- `eval_gemfile`・`require_relative`・`.rubocop.yml` の `require:` や `inherit_from` では任意の名前のファイルを読めるため、名前の一覧で網羅することはできない。信頼の前提は、base のリポジトリの持ち主を信頼すること。依存の定義の変更を止める判定は、最もありふれた経路を塞ぐために使う。
+- **push のあとの決め直し**:新しい head の変更で入力を作り直し、checkout の前に `retrust(new_input)` を呼ぶ。`Trusted` → `Untrusted` のときは Ruby と TypeScript のサーバーをその場で止め、信頼していない形に切り替える(Ruby は `off`)。checkout が成功したら、ファイル変更の通知を送る前に、同じ入力で `commit_retrust(new_input)` を呼び、信頼と変更 path を確定する。`Untrusted` → `Trusted`(依存の定義を戻した、など)なら、このときに信頼していない形で起動した TypeScript のサーバーを止め、両言語の失敗状態を消し、次の要求で信頼した形で起こす。`Trusted` のままなら、このときに lock の再確認を予約する。checkout が失敗したら `commit_retrust` は呼ばず、信頼を下げた場合はその状態を保つ。判定は累積の差分(merge-base から head)で見るので、前の push で依存の定義を変えていれば、そのあとの push でも `Untrusted` のまま。
+- **依存を入れる**:信頼したときだけ、TypeScript の言語サーバーの前に `npm ci --ignore-scripts --no-audit --no-fund`(cwd は worktree。`package.json` と `npm-shrinkwrap.json` または `package-lock.json` があるときに流す。両方の lock があれば `npm-shrinkwrap.json` を使う。`node_modules/.hunk-review-lock` に使った lock の sha256 を控え、同じなら流さない)。`Trusted` のまま新しい head に切り替えるときも、次に TypeScript の文書を開くか定義を引くときに lock の sha256 を確かめる。入れ直す場合は `npm ci` の前に動いている TypeScript の言語サーバーを止め、インストールが終わってから tsserver の場所を選び直して起動する。依存の準備が失敗したら、動いている TypeScript の言語サーバーを止め、その要求は失敗を返す。次の要求で依存の準備からやり直す。Ruby は ruby-lsp が自分で `bundle install` を流すので、こちらでは何も入れない。
+- **tsserver の場所**:設定の `[lsp.typescript] tsserver`(`tsserver.js` の path)→ 信頼していて worktree の `node_modules/typescript/lib/tsserver.js` があればそれ → 環境変数 `HUNK_REVIEW_TSSERVER`(nix の wrapper が `typescript_5` の `tsserver.js` を `--set-default` する)。TypeScript の `initializationOptions` には `disableAutomaticTypingAcquisition` を常に送る(信頼していなければ `true`、信頼していれば `false`)。tsserver の候補が無く起動できる場合は、`tsserver` キーだけを省く。
+- **wrapper**:`--suffix PATH` に `ruby-lsp`・`typescript-language-server`・`nodejs`(`npm` と tsserver を動かす)、`--set-default HUNK_REVIEW_TSSERVER`。`git`・`gh` は `--prefix` のまま。
 
 ## 9. コメント(後の段。つなぎ口だけ決める)
 

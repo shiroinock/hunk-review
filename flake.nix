@@ -45,9 +45,13 @@
             rust-analyzer
             git
             gh
+            typescript-language-server
+            typescript_5
+            nodejs
             nixfmt
           ];
           LIEVRE_FONT_DIR = fonts;
+          HUNK_REVIEW_TSSERVER = "${pkgs.typescript_5}/lib/node_modules/typescript/lib/tsserver.js";
         };
         formatter = pkgs.nixfmt-tree;
       }

@@ -33,10 +33,27 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 [git]
 # git fetch の認証。"auto"(非公開のリポジトリだけ gh の包みと credential を通す)・"gh"・"none"
 fetch_auth = "auto"
+
+[trust]
+# 信頼したリポジトリだけ、Ruby の言語サーバーと worktree の node_modules の tsserver を許す
+repos = ["github.com/owner/repo"]
+
+[lsp.ruby]
+command = ["ruby-lsp"]                       # 省くと PATH から探す
+[lsp.typescript]
+command = ["typescript-language-server", "--stdio"]
+# tsserver = "/abs/path/to/tsserver.js"      # 省くと nix の wrapper が入れる typescript_5
 ```
 
 - アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、起こしたコマンドの名前と終わりのコードだけを残す。
 - git・gh は、シェルを通さず、掃除した `PATH`(相対・空の項目と、キャッシュの中を除く)から探した絶対の path で起こす。fetch のほかの git は利用者の設定を切り、PR の `.gitattributes` を読まない。
+
+## LSP(段 3a:core だけ。画面は段 3b)
+
+- 信頼していないリポジトリでは、Ruby の言語サーバーを起こさない(`ruby-lsp off`)。TypeScript は worktree の外の tsserver で起こす。
+- `[trust] repos` のリポジトリでも、フォークからの PR と、依存の定義(`Gemfile`・`package.json`・lock・`tsconfig*.json` など)を変える PR は信頼しない。信頼したときだけ `npm ci --ignore-scripts` を流す。
+- 試験は `cargo test --workspace` に入っていて、`typescript-language-server` と `HUNK_REVIEW_TSSERVER` があれば実のサーバーで定義へのジャンプも確かめる(`nix build`・`nix develop` では有る。ネットは使わない)。
+- 手元の試験(ネットが要るので `nix flake check` には入れない):信頼したリポジトリの小さな TS の PR で `npm ci --ignore-scripts` が通り、`node_modules` の中の定義へ飛べること。
 
 ## 作る
 
