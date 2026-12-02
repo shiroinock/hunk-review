@@ -13,8 +13,10 @@ nix run github:shiroinock/hunk-review -- 123            # 手元の clone の中
 ```
 
 - `--theme system|paper|ink`:外観。既定は OS に従う(開いたまま切り替わる)。
+- `hunk-review <PR> --clone <path>` で、開く PR のリポジトリに今回だけ手元の clone を指定する。設定ファイルへの保存は行わず、キャッシュの alternates に追記した行は残る。
+- `hunk-review --clean [--dry-run]` で、窓を開かずに古い worktree を掃除する。`--dry-run` は候補と理由を表示する。
 - PR の情報は `gh pr view` で取る。gh にログインしておく(`gh auth login`)。
-- 中身は手元の git で読む。キャッシュの clone と PR ごとの worktree を `$XDG_CACHE_HOME/hunk-review/` に作る。手元の clone には触らない。
+- 中身は手元の git で読む。キャッシュの clone と PR ごとの worktree を `$XDG_CACHE_HOME/hunk-review/` に作る。手元の clone を指定したときは object だけ借りる。手元には書かない。
 - 差分の左の溝で hunk に見た印を付けると、ファイルの一覧とタブに進みが出る。印は `$XDG_STATE_HOME/hunk-review/marks/<host>/<owner>/<repo>/pr-<番号>.json` に保存する。`XDG_STATE_HOME` の既定は `~/.local/state`。
 - push のあとに `再読込` を押すと、新しい head の差分を読み込む。開いたタブはファイルの path で引き継ぎ、スクロール位置も保つ。中身が変わっていない hunk に見た印が残る。同じ中身の hunk の数が変わったら、その hunk は見ていないに戻る。
 
@@ -34,6 +36,13 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 # git fetch の認証。"auto"(非公開のリポジトリだけ gh の包みと credential を通す)・"gh"・"none"
 fetch_auth = "auto"
 
+[clones]
+"github.com/owner/repo" = "~/git/repo"       # ~ と $HOME を展開。絶対 path が要る
+
+[cleanup]
+unused_days = 30                            # 0 で未使用の日数による掃除を無効にする
+closed = true                               # 終了・マージ済みの PR は最終使用から1日で掃除
+
 [trust]
 # 信頼したリポジトリだけ、Ruby の言語サーバーと worktree の node_modules の tsserver を許す
 repos = ["github.com/owner/repo"]
@@ -45,8 +54,9 @@ command = ["typescript-language-server", "--stdio"]
 # tsserver = "/abs/path/to/tsserver.js"      # 省くと nix の wrapper が入れる typescript_5
 ```
 
-- アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、起こしたコマンドの名前と終わりのコードだけを残す。
+- アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、コマンドの名前と終わりのコード、worktree の掃除や手元の clone の利用結果を残す。
 - git・gh は、シェルを通さず、掃除した `PATH`(相対・空の項目と、キャッシュの中を除く)から探した絶対の path で起こす。fetch のほかの git は利用者の設定を切り、PR の `.gitattributes` を読まない。
+- 手元の clone の指定を外したり替えたりしても、キャッシュは以前の alternates から引き続き object を借りる。「手元の clone の object が無い」と出たら、該当する窓を閉じ、標準エラーに出る `$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git` と `$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/` を両方消す。次に PR を開くと取り直す。
 
 ## LSP
 

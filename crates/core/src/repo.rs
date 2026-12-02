@@ -9,6 +9,11 @@
 //!   files are checked out), and with no hooks. The fetch keeps the user's settings (proxies,
 //!   CAs) but not their credential helpers.
 //! - The user's own clones are never touched.
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -16,7 +21,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::config::Dirs;
 use crate::hunk::{self, FileChange, Mode};
 use crate::pr::{Gh, PrInfo, PrRef};
-use crate::proc::{Command, Env, Runner};
+use crate::proc::{Command, CommandFailure, Env, Runner};
 
 /// git's empty tree (SHA-1): the attributes are read from here, so there are none.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -70,6 +75,7 @@ impl Git {
                 ("GIT_ATTR_SOURCE".into(), EMPTY_TREE.into()),
                 ("GIT_TERMINAL_PROMPT".into(), "0".into()),
                 ("GIT_OPTIONAL_LOCKS".into(), "0".into()),
+                ("LC_ALL".into(), "C".into()),
             ],
             ..Default::default()
         }
@@ -121,6 +127,212 @@ pub struct Repo {
     pub git_dir: PathBuf,
 }
 
+/// SSH と HTTPS の origin をリポジトリ名で照合する。
+pub fn remote_matches(url: &str, host: &str, owner: &str, repo: &str) -> bool {
+    let url = url.trim();
+    let parsed;
+    let (remote_host, path) = if url.contains("://") {
+        let Ok(value) = url::Url::parse(url) else {
+            return false;
+        };
+        parsed = value;
+        if !matches!(parsed.scheme(), "https" | "ssh")
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+        {
+            return false;
+        }
+        (
+            parsed.host_str().unwrap_or_default(),
+            parsed.path().trim_start_matches('/'),
+        )
+    } else if let Some((remote_host, path)) = url
+        .strip_prefix("git@")
+        .and_then(|rest| rest.split_once(':'))
+    {
+        (remote_host, path)
+    } else {
+        return false;
+    };
+    let Some((remote_owner, remote_repo)) = path.trim_end_matches('/').split_once('/') else {
+        return false;
+    };
+    remote_host.eq_ignore_ascii_case(host)
+        && remote_owner.eq_ignore_ascii_case(owner)
+        && (remote_repo.eq_ignore_ascii_case(repo)
+            || remote_repo.eq_ignore_ascii_case(&format!("{repo}.git")))
+}
+
+fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<PathBuf> {
+    ensure!(path.is_absolute(), "相対の path は使えない");
+    let path = path.canonicalize().context("ディレクトリを開けない")?;
+    let mut discover = git.local("git rev-parse", None).cwd(&path);
+    if let Some(parent) = path.parent() {
+        // Git に path の親のリポジトリを拾わせない。
+        let mut ceiling = OsStr::new(":").to_os_string();
+        ceiling.push(parent);
+        if !parent.as_os_str().as_bytes().contains(&b':') {
+            let mut env = Git::local_env();
+            env.set.push(("GIT_CEILING_DIRECTORIES".into(), ceiling));
+            discover = discover.env(env);
+        } else {
+            ensure!(
+                path.join(".git").exists() || path.join("HEAD").is_file(),
+                "clone のルートが要る"
+            );
+        }
+    }
+    let common = runner
+        .run(
+            &discover
+                .clone()
+                .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        )
+        .map_err(|_| anyhow::anyhow!("git のリポジトリを開けない"))?;
+    let common = common.strip_suffix(b"\n").unwrap_or(&common);
+    ensure!(!common.contains(&0), "git-common-dir が読めない");
+    let common = Path::new(OsStr::from_bytes(common));
+    ensure!(common.is_absolute(), "git-common-dir が絶対 path でない");
+    let shallow = runner
+        .run(
+            &discover
+                .clone()
+                .args(["rev-parse", "--is-shallow-repository"]),
+        )
+        .map_err(|_| anyhow::anyhow!("浅い clone か確かめられない"))?;
+    ensure!(shallow == b"false\n", "浅い clone は使えない");
+    for args in [
+        ["config", "--get", "extensions.partialclone"],
+        [
+            "config",
+            "--get-regexp",
+            r"^remote\..*\.(promisor|partialclonefilter)$",
+        ],
+    ] {
+        match runner.run(&discover.clone().args(args)) {
+            Ok(_) => bail!("部分 clone は使えない"),
+            Err(error)
+                if error
+                    .downcast_ref::<CommandFailure>()
+                    .is_some_and(|e| e.code == Some(1)) =>
+            {
+                ()
+            }
+            Err(_) => bail!("部分 clone か確かめられない"),
+        }
+    }
+    let origin = runner
+        .run(
+            &git.local("git remote", None)
+                .cwd(&path)
+                .args(["remote", "get-url", "origin"]),
+        )
+        .map_err(|_| anyhow::anyhow!("origin の URL が読めない"))?;
+    // URL は userinfo を含む場合があるので表示しない。
+    ensure!(
+        remote_matches(
+            &String::from_utf8_lossy(&origin),
+            &pr.host,
+            &pr.owner,
+            &pr.repo
+        ),
+        "origin が {} と一致しない",
+        pr.repo_arg()
+    );
+    let objects = common
+        .join("objects")
+        .canonicalize()
+        .context("objects を開けない")?;
+    ensure!(objects.is_dir(), "objects がディレクトリでない");
+    ensure!(
+        !objects
+            .as_os_str()
+            .as_bytes()
+            .iter()
+            .any(|&byte| matches!(byte, 0 | b'\n' | b'\r')),
+        "objects の path に改行か NUL がある"
+    );
+    Ok(objects)
+}
+
+fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("一時ファイルの場所が無い")?;
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.persist(path)?;
+    Ok(())
+}
+
+pub(crate) fn lock_file(path: &Path, create_new: bool) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(create_new)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("lock が通常のファイルでない"));
+    }
+    Ok(file)
+}
+
+/// Git がオブジェクトを読めなくなったときの診断だけで判定する。
+/// リモート ref が無い場合や、認証・接続の失敗とは区別する。
+pub(crate) fn missing_objects(error: &anyhow::Error) -> bool {
+    error.chain().any(|err| {
+        let message = err.to_string().to_ascii_lowercase();
+        [
+            "bad object ",
+            "missing blob ",
+            "missing tree ",
+            "missing commit ",
+            "unable to read tree ",
+            "unable to read object ",
+            "could not get object info",
+            "not a valid object name ",
+            "does not have all necessary objects",
+            "did not send all necessary objects",
+        ]
+        .iter()
+        .any(|text| message.contains(text))
+            || message
+                .lines()
+                .any(|line| line.contains("git cat-file ") && line.ends_with(": bad file"))
+            || message.lines().any(|line| {
+                ["unable to read ", "could not read "].iter().any(|prefix| {
+                    line.split_once(prefix)
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .is_some_and(crate::pr::is_oid)
+                })
+            })
+    })
+}
+
+/// alternates のあるキャッシュで、Git がオブジェクトを読めなかった。
+#[derive(Debug)]
+pub struct MissingAlternate;
+
+impl MissingAlternate {
+    pub const MESSAGE: &str = "手元の clone の object が無い";
+}
+
+impl std::fmt::Display for MissingAlternate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(Self::MESSAGE)
+    }
+}
+
+impl std::error::Error for MissingAlternate {}
+
 /// Where the PR's base and head are kept, so gc never drops them.
 pub fn base_ref(branch: &str) -> String {
     // A digest of the name: two branches never nest (`release` and `release/1.2` cannot both
@@ -151,6 +363,109 @@ impl Repo {
             .join(&pr.owner)
             .join(&pr.repo)
             .join(format!("pr-{}", pr.number))
+    }
+
+    /// cache clone の作成、alternates の更新、worktree の変更を直列にする。
+    pub(crate) fn cache_lock(path: &Path) -> Result<File> {
+        let parent = path.parent().context("cache clone の親が無い")?;
+        let mut name = path
+            .file_name()
+            .context("cache clone の名前が無い")?
+            .to_os_string();
+        fs::create_dir_all(parent)?;
+        name.push(".lock");
+        let lock = parent.join(name);
+        let file = match lock_file(&lock, true) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => lock_file(&lock, false)?,
+            result => result?,
+        };
+        file.lock()?;
+        Ok(file)
+    }
+
+    pub(crate) fn cache_exists(dirs: &Dirs, git_dir: &Path) -> Result<bool> {
+        let mut path = dirs.cache.clone();
+        for part in git_dir.strip_prefix(&path)?.iter() {
+            path.push(part);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) => ensure!(
+                    meta.is_dir(),
+                    "キャッシュの clone の場所がディレクトリでない"
+                ),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(true)
+    }
+
+    fn alternates(&self) -> PathBuf {
+        self.git_dir.join("objects/info/alternates")
+    }
+
+    fn has_alternates(&self) -> bool {
+        self.alternates()
+            .metadata()
+            .is_ok_and(|metadata| metadata.len() > 0)
+    }
+
+    pub(crate) fn explain_missing(
+        &self,
+        runner: &Runner,
+        worktree: &Path,
+        error: anyhow::Error,
+    ) -> anyhow::Error {
+        if missing_objects(&error) && self.has_alternates() {
+            runner.warn(&format!(
+                "{}。窓を閉じ、キャッシュの clone ({:?}) と worktrees のリポジトリ ({:?}) を両方消す。次に開くとき取り直す",
+                MissingAlternate::MESSAGE,
+                self.git_dir,
+                worktree.parent().unwrap_or(worktree),
+            ));
+            return MissingAlternate.into();
+        }
+        error
+    }
+
+    /// 手元の clone を確かめてから、無ければ alternates にその行を足す。
+    /// 呼び出し側で cache clone の変更を直列にする。
+    pub fn configure_alternate(
+        &self,
+        runner: &Runner,
+        git: &Git,
+        pr: &PrRef,
+        path: Option<&Path>,
+    ) -> Result<()> {
+        let Some(path) = path else { return Ok(()) };
+        let result = clone_objects(runner, git, path, pr).and_then(|objects| {
+            ensure!(
+                !objects.starts_with(self.git_dir.canonicalize()?),
+                "cache clone 自身は使えない"
+            );
+            Ok(objects)
+        });
+        let objects = match result {
+            Ok(objects) => objects,
+            Err(error) => {
+                runner.warn(&format!("手元の clone を使えない ({path:?}) {error}"));
+                return Ok(());
+            }
+        };
+        let line = objects.as_os_str().as_bytes();
+        let alternates = self.alternates();
+        let mut lines = read_optional(&alternates)?.unwrap_or_default();
+        if lines
+            .split(|&b| b == b'\n')
+            .any(|existing| existing == line)
+        {
+            return Ok(());
+        }
+        if !lines.is_empty() && !lines.ends_with(b"\n") {
+            lines.push(b'\n');
+        }
+        lines.extend_from_slice(line);
+        lines.push(b'\n');
+        atomic_write(&alternates, &lines)
     }
 
     /// Opens the bare clone at `git_dir`, making an empty one (no template, so no hooks) when
@@ -223,11 +538,35 @@ impl Repo {
             .arg(url)
             .arg(format!("+refs/heads/{base}:{}", base_ref(base)))
             .arg(format!("+refs/pull/{number}/head:{}", head_ref(number)));
+        // 回復の判定には Git の英語の診断を使う。
+        let mut env = Git::fetch_env();
+        env.set.push(("LC_ALL".into(), "C".into()));
+        cmd = cmd.env(env);
         runner.run(&cmd.wrapped(&wrapper)).map(|_| ())
     }
 
     fn git(&self, git: &Git, label: &str) -> Command {
         git.local(label, Some(&self.git_dir))
+    }
+
+    pub(crate) fn remove_worktree(&self, runner: &Runner, git: &Git, path: &Path) -> Result<()> {
+        if runner
+            .run(
+                &self
+                    .git(git, "git worktree")
+                    .args(["worktree", "remove", "--force", "--"])
+                    .arg(path),
+            )
+            .is_err()
+        {
+            match fs::remove_dir_all(path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        runner.run(&self.git(git, "git worktree").args(["worktree", "prune"]))?;
+        Ok(())
     }
 
     /// Whether `oid` is a commit that `reference` contains.
@@ -258,6 +597,14 @@ impl Repo {
 
     /// Checks the fetched refs hold the commits gh named.
     pub fn check_fetched(&self, runner: &Runner, git: &Git, info: &PrInfo) -> Result<()> {
+        for reference in [head_ref(info.number), base_ref(&info.base_ref_name)] {
+            // rev_parse と contains は真偽だけを返すため、先にオブジェクトの欠損を拾う。
+            runner.run(
+                &self
+                    .git(git, "git cat-file")
+                    .args(["cat-file", "-t", &reference]),
+            )?;
+        }
         // The head must be exactly gh's: a push after gh answered (even a fast-forward) means
         // the facts are stale, and the caller asks gh again.
         ensure!(
@@ -352,16 +699,20 @@ impl Repo {
     ) -> Result<()> {
         ensure!(path.starts_with(root), "worktree の場所がキャッシュの外");
         // A worktree whose clone is gone (the cache cleared in part) is made again.
-        if path.join(".git").exists()
-            && runner
-                .run(
-                    &git.local("git checkout", None)
-                        .cwd(path)
-                        .args(["checkout", "--quiet", "--force", "--detach", head]),
-                )
-                .is_ok()
-        {
-            return Ok(());
+        if path.join(".git").exists() {
+            let checkout = runner.run(
+                &git.local("git checkout", None)
+                    .cwd(path)
+                    .args(["checkout", "--quiet", "--force", "--detach", head]),
+            );
+            match checkout {
+                Ok(_) => return Ok(()),
+                // オブジェクトが欠けている場合は既存の worktree を残す。
+                Err(error) if missing_objects(&error) && self.has_alternates() => {
+                    return Err(error);
+                }
+                Err(_) => (),
+            }
         }
         // The directory goes first, so prune drops its registration (with a lock left by a
         // checkout that was cut off) and `worktree add` is not refused.
@@ -408,5 +759,41 @@ mod tests {
         );
         assert!(parse_version("git version 2.39.5").unwrap() < MIN_GIT);
         assert_eq!(parse_version("nope"), None);
+    }
+
+    #[test]
+    fn stage4_matches_origin_and_detects_missing_objects() {
+        for url in [
+            "https://EXAMPLE.com/O/R",
+            "https://user:token@example.com/o/R.GIT",
+            "git@EXAMPLE.COM:o/r.git",
+            "ssh://git@EXAMPLE.COM/O/R.git",
+        ] {
+            assert!(remote_matches(url, "example.com", "o", "r"), "{url}");
+        }
+        for url in [
+            "git@example.com:wrong/r",
+            "https://example.com/o/other.git",
+            "https://example.com@other.com/o/r",
+            "ssh://git@example.com",
+            "/example.com/o/r",
+        ] {
+            assert!(!remote_matches(url, "example.com", "o", "r"), "{url}");
+        }
+        for message in [
+            "fatal: bad object abc",
+            "fatal: unable to read tree abc",
+            "fatal: git cat-file: could not get object info",
+            "missing tree abc",
+        ] {
+            assert!(missing_objects(&anyhow::anyhow!("{message}")), "{message}");
+        }
+        for message in [
+            "couldn't find remote ref refs/pull/3/head",
+            "Authentication failed",
+            "unable to read askpass response",
+        ] {
+            assert!(!missing_objects(&anyhow::anyhow!("{message}")), "{message}");
+        }
     }
 }

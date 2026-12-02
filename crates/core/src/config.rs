@@ -2,6 +2,7 @@
 //!
 //! Nothing is written next to the program (the Nix store is read-only), and macOS uses the XDG
 //! places too, not `~/Library`.
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -142,6 +143,22 @@ pub struct Lsp {
     pub typescript: TypeScript,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Cleanup {
+    pub unused_days: u64,
+    pub closed: bool,
+}
+
+impl Default for Cleanup {
+    fn default() -> Self {
+        Self {
+            unused_days: 30,
+            closed: true,
+        }
+    }
+}
+
 /// `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -151,11 +168,48 @@ pub struct Config {
     pub git: Git,
     pub trust: Trust,
     pub lsp: Lsp,
+    pub clones: BTreeMap<String, PathBuf>,
+    pub cleanup: Cleanup,
 }
 
 impl Config {
     pub fn parse(text: &str) -> Result<Self> {
-        Ok(toml::from_str(text)?)
+        Self::parse_with_home(text, std::env::var_os("HOME").as_deref().map(Path::new))
+    }
+
+    fn parse_with_home(text: &str, home: Option<&Path>) -> Result<Self> {
+        let mut config: Self = toml::from_str(text)?;
+        for (key, path) in std::mem::take(&mut config.clones) {
+            let parts: Vec<_> = key.split('/').collect();
+            let [host, owner, repo] = parts.as_slice() else {
+                bail!("[clones] {key}: host/owner/repo が要る");
+            };
+            let pr = crate::pr::PrRef::checked(host, owner, repo, "1")
+                .with_context(|| format!("[clones] {key}: host/owner/repo が要る"))?;
+            let text = path.to_string_lossy();
+            let expanded = ["~", "$HOME"].iter().find_map(|prefix| {
+                let rest = text.strip_prefix(prefix)?;
+                if rest.is_empty() {
+                    Some(rest)
+                } else {
+                    rest.strip_prefix('/')
+                }
+            });
+            let path = match expanded {
+                Some(rest) => {
+                    let home = home.with_context(|| format!("[clones] {key}: HOME が無い"))?;
+                    home.join(rest.trim_start_matches('/'))
+                }
+                None => path,
+            };
+            if !path.is_absolute() {
+                bail!("[clones] {key}: 相対の path は使えない");
+            }
+            if config.clones.insert(pr.repo_arg(), path).is_some() {
+                bail!("[clones] {key}: 同じリポジトリの設定がある");
+            }
+        }
+        Ok(config)
     }
 
     /// Reads `path`; a missing file is the defaults.
@@ -237,5 +291,42 @@ mod tests {
             Some("/opt/typescript/lib/tsserver.js")
         );
         assert!(Config::parse("[lsp.typescript]\ncommand = \"ts-ls\"").is_err());
+    }
+
+    #[test]
+    fn stage4_reads_clone_and_cleanup_settings() {
+        let config = Config::parse_with_home(
+            r#"
+            [clones]
+            "GitHub.COM/O/R" = "~/git/r"
+            "github.com/o/second" = "$HOME/git/second"
+            "github.com/o/third" = "/git/$HOME/third"
+            [cleanup]
+            unused_days = 0
+            closed = false
+            "#,
+            Some(Path::new("/home/u")),
+        )
+        .unwrap();
+        assert_eq!(config.clones["github.com/o/r"], Path::new("/home/u/git/r"));
+        assert_eq!(
+            config.clones["github.com/o/second"],
+            Path::new("/home/u/git/second")
+        );
+        assert_eq!(
+            config.clones["github.com/o/third"],
+            Path::new("/git/$HOME/third")
+        );
+        assert_eq!(config.cleanup.unused_days, 0);
+        assert!(!config.cleanup.closed);
+        assert_eq!(
+            Config::parse("").unwrap().cleanup,
+            Cleanup {
+                unused_days: 30,
+                closed: true
+            }
+        );
+        let error = Config::parse("[clones]\n\"GitHub.com/o/r\" = \"git/r\"").unwrap_err();
+        assert!(error.to_string().contains("GitHub.com/o/r"));
     }
 }

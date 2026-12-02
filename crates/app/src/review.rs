@@ -13,6 +13,7 @@ use gpui::{
 use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
 use hunk_review_core::marks::{MarkTarget, Marks, Progress};
 use hunk_review_core::pr::PrRef;
+use hunk_review_core::repo::MissingAlternate;
 use hunk_review_core::session::{self, Context as Session, FileView, Opened};
 use lievre_gpui::core::diff::{FileDiff, Hunk, Kind, Row, SplitRow};
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
@@ -251,7 +252,8 @@ pub struct Review {
     /// A switch invalidates file loads and view events while the PR scan keeps running.
     view_generation: u64,
     reloading: bool,
-    reload_failed: bool,
+    reload_error: Option<&'static str>,
+    cleanup_started: bool,
     worker: Option<Worker>,
     lsp_enabled: bool,
     queued_lsp: Vec<QueuedLsp>,
@@ -367,7 +369,8 @@ impl Review {
             generation: 0,
             view_generation: 0,
             reloading: false,
-            reload_failed: false,
+            reload_error: None,
+            cleanup_started: false,
             worker: None,
             lsp_enabled,
             queued_lsp: Vec::new(),
@@ -389,14 +392,23 @@ impl Review {
         let pr = self.pr.clone();
         let worker = self.worker.as_ref().map(Worker::reload_handle);
         let prepare_only = worker.is_some();
+        let previous = match &self.state {
+            State::Ready(ready) => Some(ready.opened.clone()),
+            _ => None,
+        };
         let start = Instant::now();
         let checkout_session = session.clone();
         let checkout_trust = self.checkout_trust.clone();
         let task = cx.background_executor().spawn(async move {
-            if prepare_only {
-                session::open_prepare(&session, &pr)
-            } else {
-                session::open(&session, &pr)
+            match previous {
+                Some(previous) => {
+                    let next = previous.reload_prepare(&session)?;
+                    if !prepare_only {
+                        session::open_checkout(&session, &next)?;
+                    }
+                    Ok(next)
+                }
+                None => session::open(&session, &pr),
             }
         });
         cx.spawn(async move |this, cx| {
@@ -430,6 +442,10 @@ impl Review {
                 let reloaded = result.is_ok();
                 match result {
                     Ok(opened) => {
+                        if !this.cleanup_started {
+                            this.cleanup_started = true;
+                            hunk_review_core::cleanup::start(this.session.clone());
+                        }
                         this.checkout_trust.clear();
                         this.history.reload();
                         this.presses.clear();
@@ -507,7 +523,11 @@ impl Review {
                     }
                     Err(e) if matches!(this.state, State::Ready(_)) => {
                         eprintln!("再読込失敗: {e:#}");
-                        this.reload_failed = true;
+                        this.reload_error = Some(if e.is::<MissingAlternate>() {
+                            MissingAlternate::MESSAGE
+                        } else {
+                            "再読込失敗"
+                        });
                         if restart_worker {
                             this.start_lsp(cx);
                         }
@@ -551,14 +571,7 @@ impl Review {
                 let source = opened.clone();
                 let result = cx
                     .background_executor()
-                    .spawn(async move {
-                        session::load_file(
-                            &session.runner,
-                            &session.git,
-                            &source.repo,
-                            &source.files[index],
-                        )
-                    })
+                    .spawn(async move { source.load_file(&session, &source.files[index]) })
                     .await;
                 let hunks = match result {
                     Ok(FileView::Text { layout, .. }) => Hunks::Known(layout.hunks),
@@ -595,7 +608,7 @@ impl Review {
     fn reload(&mut self, cx: &mut Context<Self>) {
         if !self.reloading {
             self.reloading = true;
-            self.reload_failed = false;
+            self.reload_error = None;
             self.request_id.fetch_add(1, Ordering::AcqRel);
             self.clear_note(cx);
             self.load(cx);
@@ -662,7 +675,7 @@ impl Review {
         // Reading, laying out and coloring both versions in full all happen off the UI thread.
         let task = cx.background_executor().spawn(async move {
             let change = &opened.files[index];
-            let view = session::load_file(&session.runner, &session.git, &opened.repo, change)?;
+            let view = opened.load_file(&session, change)?;
             Ok::<_, anyhow::Error>(match view {
                 FileView::Binary => Loaded::Binary,
                 FileView::Text {
@@ -1018,13 +1031,10 @@ impl Review {
                     ),
             )
             .children(
-                [
-                    self.reload_failed.then_some("再読込失敗"),
-                    ready.marks_error,
-                ]
-                .into_iter()
-                .flatten()
-                .map(|error| div().text_color(hsla(p.danger)).child(error)),
+                [self.reload_error, ready.marks_error]
+                    .into_iter()
+                    .flatten()
+                    .map(|error| div().text_color(hsla(p.danger)).child(error)),
             )
             .child(
                 div()
