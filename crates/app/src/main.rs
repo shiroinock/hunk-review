@@ -8,6 +8,7 @@
 //! Settings: $XDG_CONFIG_HOME/hunk-review/config.toml. Clones and worktrees:
 //! $XDG_CACHE_HOME/hunk-review. Log and marks: $XDG_STATE_HOME/hunk-review.
 mod capture;
+mod diff_mode;
 mod review;
 mod review_progress;
 mod scroll_anchor;

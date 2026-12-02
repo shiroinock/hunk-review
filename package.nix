@@ -44,7 +44,7 @@ rustPlatform.buildRustPackage {
     lockFile = ./Cargo.lock;
     # lievre-gpui is a git dependency (not on crates.io). Raise this with the rev in Cargo.toml.
     outputHashes = {
-      "lievre-gpui-0.0.0" = "sha256-POiGhbRwuNTQHmIktb7638Extxr4RUbTr1J0ZJA0FTc=";
+      "lievre-gpui-0.0.0" = "sha256-d6W+utzA6nfX05AGjkesp4s8yNpehjfI3xRguF/V7ow=";
     };
   };
   cargoBuildFlags = [ "--workspace" ];

@@ -12,7 +12,7 @@ publish = false
 [workspace.dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
-lievre-gpui = { git = "https://github.com/shiroinock/lievre", rev = "d5f2369614bbcababe2cd65ccc8c2f9956e144a0", features = ["lang-typescript", "lang-ruby"] }
+lievre-gpui = { git = "https://github.com/shiroinock/lievre", rev = "c0d7c0202af477bd373635b407a3f02844e00303", features = ["lang-typescript", "lang-ruby"] }
 hunk-review-core = { path = "crates/core" }
 
 [profile.release]
