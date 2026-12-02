@@ -64,6 +64,11 @@ GitHub の小さな公開リポジトリに、定義を呼ぶ行を変えた PR 
 
 worktree は `${XDG_CACHE_HOME:-$HOME/.cache}/hunk-review/worktrees` の下にある。これらの手順には GitHub や依存の取得先への接続が要るため、`nix flake check` には入れない。
 
+### 限界
+
+- symlink の下にある PR ファイルへの定義ジャンプは、実体のパスで判定するため PR 外のタブで開くことがある。
+- UTF-8 でないパス名は、定義ジャンプで PR のファイルとして照合できないことがある。
+
 ## 作る
 
 ```sh

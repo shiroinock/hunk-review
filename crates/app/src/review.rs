@@ -36,7 +36,7 @@ use crate::review_progress::{
 use crate::scroll_anchor::ScrollAnchor;
 
 mod definition;
-use definition::{OutsideTab, PrScroll, Press, QueuedLsp, outside_name};
+use definition::{OutsideTab, PrScroll, Press, QueuedLsp, invalidate_on_tab_change, outside_name};
 
 #[derive(Clone)]
 pub enum DiffView {
@@ -635,6 +635,11 @@ impl Review {
         if index >= ready.opened.files.len() {
             return;
         }
+        invalidate_on_tab_change(
+            &mut self.request_id,
+            ready.active_tab(),
+            Some(TabId::Pr(index)),
+        );
         if !ready.tabs.contains(&index) {
             ready.tabs.push(index);
         }
@@ -1218,10 +1223,16 @@ impl Render for Review {
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 this.clear_note(cx);
                 let key = &event.keystroke;
-                if key.key == "f12" {
+                if key.key == "f12" && !key.modifiers.modified() {
                     this.definition_at_press(cx);
                     cx.stop_propagation();
-                } else if key.key == "-" && key.modifiers.control {
+                } else if key.key == "-"
+                    && key.modifiers
+                        == (gpui::Modifiers {
+                            control: true,
+                            ..Default::default()
+                        })
+                {
                     this.go_back(cx);
                     cx.stop_propagation();
                 }

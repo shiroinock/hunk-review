@@ -54,13 +54,28 @@ impl PrScroll {
 }
 
 pub(super) enum QueuedLsp {
-    Definition {
-        path: PathBuf,
-        head_blob: Option<String>,
-        press: Press,
-        request_id: u64,
-    },
+    Definition(DefinitionRequest),
     Trust(bool),
+}
+
+pub(super) struct DefinitionRequest {
+    path: PathBuf,
+    head_blob: Option<String>,
+    press: Press,
+    request_id: u64,
+    origin: JumpOrigin,
+}
+
+impl DefinitionRequest {
+    fn current_origin(self, latest: u64) -> Option<JumpOrigin> {
+        (self.request_id == latest).then_some(self.origin)
+    }
+}
+
+pub(super) fn invalidate_on_tab_change(id: &mut u64, previous: Option<TabId>, next: Option<TabId>) {
+    if previous != next {
+        *id += 1;
+    }
 }
 
 struct JumpOrigin {
@@ -182,62 +197,63 @@ impl Review {
         let (Some(_), State::Ready(ready)) = (&self.worker, &self.state) else {
             return;
         };
-        let Some(tab) = ready.active_tab() else {
+        let Some(origin) = ready.jump_origin(cx) else {
             return;
         };
-        let Some(press) = self.presses.get(&tab).cloned() else {
+        let Some(press) = self.presses.get(&origin.tab).cloned() else {
             return;
         };
-        let (path, head_blob) = match tab {
+        let (path, head_blob) = match &origin.tab {
             TabId::Pr(index) => {
-                let file = &ready.opened.files[index];
+                let file = &ready.opened.files[*index];
                 (file.path().into(), Some(file.raw.new_oid.clone()))
             }
-            TabId::Outside(path) => (path, None),
+            TabId::Outside(path) => (path.clone(), None),
         };
         self.request_id += 1;
+        let request = DefinitionRequest {
+            path,
+            head_blob,
+            press,
+            request_id: self.request_id,
+            origin,
+        };
         if self.reloading {
             self.queued_lsp
-                .retain(|request| !matches!(request, QueuedLsp::Definition { .. }));
-            self.queued_lsp.push(QueuedLsp::Definition {
-                path,
-                head_blob,
-                press,
-                request_id: self.request_id,
-            });
+                .retain(|request| !matches!(request, QueuedLsp::Definition(_)));
+            self.queued_lsp.push(QueuedLsp::Definition(request));
             cx.notify();
         } else {
-            self.send_definition(path, press, self.request_id, cx);
+            self.send_definition(request, cx);
         }
     }
 
-    fn send_definition(
-        &self,
-        path: PathBuf,
-        press: Press,
-        request_id: u64,
-        cx: &mut Context<Self>,
-    ) {
+    fn send_definition(&self, request: DefinitionRequest, cx: &mut Context<Self>) {
         let Some(worker) = &self.worker else { return };
         let (reply, result) = async_channel::bounded(1);
         worker.send(Request::Definition {
-            path,
-            line: press.line,
-            utf16_col: press.col,
-            request_id,
+            path: request.path.clone(),
+            line: request.press.line,
+            utf16_col: request.press.col,
+            request_id: request.request_id,
             reply,
         });
         cx.spawn(async move |this, cx| {
             let result = result.recv().await;
-            this.update(cx, |this, cx| match result {
-                Ok(reply) if reply.is_current(this.request_id) => {
-                    this.apply_definition(reply.targets, cx);
+            this.update(cx, |this, cx| {
+                let Some(origin) = request.current_origin(this.request_id) else {
+                    return;
+                };
+                match result {
+                    Ok(reply) if reply.is_current(this.request_id) => {
+                        this.apply_definition(reply.targets, origin, cx);
+                    }
+                    Err(_) => {
+                        this.note = Some(BannerSpec::note("LSP が停止"));
+                        cx.notify();
+                    }
+                    _ => {}
                 }
-                Err(_) if request_id == this.request_id => {
-                    this.note = Some(BannerSpec::note("LSP が停止"));
-                    cx.notify();
-                }
-                _ => {}
             })
             .ok();
         })
@@ -247,6 +263,7 @@ impl Review {
     fn apply_definition(
         &mut self,
         result: Result<Vec<hunk_review_core::lsp::Target>>,
+        origin: JumpOrigin,
         cx: &mut Context<Self>,
     ) {
         let State::Ready(ready) = &self.state else {
@@ -259,19 +276,17 @@ impl Review {
                 cx.notify();
             }
             Action::OpenPr { index, line } => {
-                let origin = ready.jump_origin(cx);
                 self.push_origin(origin);
                 self.open_pr_at(index, PrScroll(line), cx);
             }
             Action::OpenOutside { path, line } => {
-                let origin = ready.jump_origin(cx);
                 self.open_outside(path, line as usize, origin, cx);
             }
         }
     }
 
-    fn push_origin(&mut self, origin: Option<JumpOrigin>) -> Option<SharedString> {
-        let JumpOrigin { tab, line, name } = origin?;
+    fn push_origin(&mut self, origin: JumpOrigin) -> Option<SharedString> {
+        let JumpOrigin { tab, line, name } = origin;
         if let TabId::Outside(path) = &tab
             && let State::Ready(ready) = &self.state
             && !ready.outside.iter().any(|tab| tab.path == *path)
@@ -300,7 +315,7 @@ impl Review {
         &mut self,
         path: PathBuf,
         line: usize,
-        origin: Option<JumpOrigin>,
+        origin: JumpOrigin,
         cx: &mut Context<Self>,
     ) {
         let State::Ready(ready) = &self.state else {
@@ -397,6 +412,11 @@ impl Review {
                 if let State::Ready(ready) = &mut self.state
                     && ready.outside.iter().any(|tab| tab.path == path)
                 {
+                    invalidate_on_tab_change(
+                        &mut self.request_id,
+                        ready.active_tab(),
+                        Some(TabId::Outside(path.clone())),
+                    );
                     if !self.reloading
                         && let Some(worker) = &self.worker
                     {
@@ -420,6 +440,11 @@ impl Review {
             worker.send(Request::DidClose(path.clone()));
         }
         if ready.selected_outside.as_ref() == Some(&path) {
+            invalidate_on_tab_change(
+                &mut self.request_id,
+                Some(TabId::Outside(path)),
+                ready.selected.map(TabId::Pr),
+            );
             ready.selected_outside = None;
             if let Some(index) = ready.selected {
                 self.open_file(index, cx);
@@ -615,33 +640,38 @@ impl Review {
         for request in std::mem::take(&mut self.queued_lsp) {
             match request {
                 QueuedLsp::Trust(allow) => self.send_trust(allow, cx),
-                QueuedLsp::Definition {
-                    path,
-                    head_blob,
-                    press,
-                    request_id,
-                } if request_id == self.request_id => {
+                QueuedLsp::Definition(mut request) if request.request_id == self.request_id => {
                     let State::Ready(ready) = &self.state else {
                         continue;
                     };
                     // 再読込後も同じ文書にだけ、押したときの位置を渡す。
-                    let same_document = match head_blob {
-                        Some(oid) => ready.opened.files.iter().any(|file| {
-                            file.raw.has_new()
-                                && file.raw.new_oid == oid
-                                && Path::new(&file.path()) == path.as_path()
-                        }),
-                        None => !reloaded && ready.outside.iter().any(|tab| tab.path == path),
+                    let same_document = match &request.head_blob {
+                        Some(oid) => ready
+                            .opened
+                            .files
+                            .iter()
+                            .position(|file| {
+                                file.raw.has_new()
+                                    && &file.raw.new_oid == oid
+                                    && Path::new(&file.path()) == request.path.as_path()
+                            })
+                            .is_some_and(|index| {
+                                request.origin.tab = TabId::Pr(index);
+                                true
+                            }),
+                        None => {
+                            !reloaded && ready.outside.iter().any(|tab| tab.path == request.path)
+                        }
                     };
                     if !same_document {
                         self.note = Some(BannerSpec::note("位置を再指定"));
                     } else if self.worker.is_none() {
                         self.note = Some(BannerSpec::note("LSP が停止"));
                     } else {
-                        self.send_definition(path, press, request_id, cx);
+                        self.send_definition(request, cx);
                     }
                 }
-                QueuedLsp::Definition { .. } => {}
+                QueuedLsp::Definition(_) => {}
             }
         }
     }
@@ -668,6 +698,44 @@ mod tests {
     use super::*;
     use crate::history::JumpHistory;
     use lievre_gpui::core::diff::{FileDiff, Kind, Row};
+
+    fn pressed_definition(request_id: u64, tab: TabId, line: usize) -> DefinitionRequest {
+        DefinitionRequest {
+            path: "first.ts".into(),
+            head_blob: Some("head-blob".into()),
+            press: Press { line: 24, col: 3 },
+            request_id,
+            origin: JumpOrigin {
+                tab,
+                line,
+                name: "first.ts".into(),
+            },
+        }
+    }
+
+    #[test]
+    fn switching_tabs_discards_a_late_definition_reply_even_after_switching_back() {
+        let mut latest = 1;
+        let first = TabId::Pr(0);
+        let other = TabId::Outside("other.ts".into());
+        let request = pressed_definition(latest, first.clone(), 17);
+        invalidate_on_tab_change(&mut latest, Some(first.clone()), Some(other.clone()));
+        invalidate_on_tab_change(&mut latest, Some(other), Some(first));
+        assert!(request.current_origin(latest).is_none());
+    }
+
+    #[test]
+    fn accepted_definition_keeps_the_tab_and_line_from_the_press() {
+        let mut latest = 1;
+        let tab = TabId::Pr(0);
+        let request = pressed_definition(latest, tab.clone(), 17);
+        invalidate_on_tab_change(&mut latest, Some(tab.clone()), Some(tab.clone()));
+        let origin = request.current_origin(latest).unwrap();
+        let mut history = JumpHistory::default();
+        assert_eq!(origin.name.as_ref(), "first.ts");
+        history.push(origin.tab, origin.line);
+        assert_eq!(history.pop(), Some((tab, 17)));
+    }
 
     #[test]
     fn history_resolves_the_head_line_after_diff_rows_move() {

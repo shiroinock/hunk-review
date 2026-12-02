@@ -51,6 +51,7 @@ pub enum Request {
         selected: Option<PathBuf>,
         reply: async_channel::Sender<Result<()>>,
     },
+    RefreshTrust,
     Shutdown,
 }
 
@@ -189,6 +190,12 @@ fn stop_for_signal(registry: &Mutex<Registry>, signal: i32, limit: Duration) -> 
 
 pub fn shutdown_all() {
     stop_all(&REGISTRY, JOIN_LIMIT);
+}
+
+fn broadcast_trust_refresh() {
+    for worker in &REGISTRY.lock().unwrap().threads {
+        let _ = worker.tx.send(Request::RefreshTrust);
+    }
 }
 
 fn stop_all(registry: &Mutex<Registry>, limit: Duration) {
@@ -390,12 +397,17 @@ impl Backend {
             } => {
                 let result = self.set_trust(allow);
                 let saved = result.is_ok();
+                if saved {
+                    broadcast_trust_refresh();
+                    self.refresh_trust();
+                }
                 self.publish(None);
                 let _ = reply.try_send(result);
                 if saved && let Some(path) = selected {
                     self.did_open(&path);
                 }
             }
+            Request::RefreshTrust => self.refresh_trust(),
             Request::Shutdown => {}
         }
         self.publish(None);
@@ -423,11 +435,25 @@ impl Backend {
         } else {
             store.remove(&repo)?;
         }
-        let (config, source) = trust_config(&self.session, &self.opened);
-        self.manager = make_manager(&self.session, &self.opened, &config);
+        Ok(())
+    }
+
+    fn refresh_trust(&mut self) {
+        let opened = &self.opened;
+        let (config, source) = trust_config(&self.session, opened);
+        let trust = with_pr_input(&opened.pr, &opened.info, &opened.files, &config, decide);
+        // 別リポジトリの変更で、checkout 失敗時に下げた信頼を元に戻さない。
+        let unchanged_permission = source == self.source && trust == Trust::Trusted;
+        if !unchanged_permission
+            && !self
+                .manager
+                .as_ref()
+                .is_ok_and(|manager| manager.trust() == &trust)
+        {
+            self.manager = make_manager(&self.session, opened, &config);
+        }
         self.config = config;
         self.source = source;
-        Ok(())
     }
 
     fn did_open(&mut self, path: &Path) {
