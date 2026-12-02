@@ -48,14 +48,18 @@ fn key_label(key: Hint) -> &'static str {
     }
 }
 
-fn status_hints(tab: Option<&TabId>, has_back: bool) -> impl Iterator<Item = (Hint, &'static str)> {
+fn status_hints(
+    tab: Option<&TabId>,
+    has_worker: bool,
+    has_back: bool,
+) -> impl Iterator<Item = (Hint, &'static str)> {
     let pr = matches!(tab, Some(TabId::Pr(_)));
     let outside = matches!(tab, Some(TabId::Outside(_)));
     [
         (pr, Hint::Hunk, "hunk"),
         (pr, Hint::Mark, "見た"),
-        (tab.is_some(), Hint::Definition, "定義"),
-        (tab.is_some(), Hint::Hover, "hover"),
+        (tab.is_some() && has_worker, Hint::Definition, "定義"),
+        (tab.is_some() && has_worker, Hint::Hover, "hover"),
         (has_back, Hint::Back, "戻る"),
         (outside, Hint::Close, "閉じる"),
     ]
@@ -647,7 +651,11 @@ impl Review {
         if self.trust_save_failed {
             bar = bar.start(StatusItem::badge("信頼の保存失敗", Tone::Danger));
         }
-        for (key, label) in status_hints(ready.active_tab().as_ref(), !self.history.is_empty()) {
+        for (key, label) in status_hints(
+            ready.active_tab().as_ref(),
+            self.worker.is_some(),
+            !self.history.is_empty(),
+        ) {
             let hint = KeyHint::new(key_label(key), label);
             bar = match key {
                 Hint::Back => bar.end(
@@ -1291,7 +1299,7 @@ mod tests {
         let pr = TabId::Pr(0);
         let outside = TabId::Outside("other.ts".into());
         let hints = |tab, back| {
-            status_hints(Some(tab), back)
+            status_hints(Some(tab), true, back)
                 .map(|(key, _)| key)
                 .collect::<Vec<_>>()
         };
@@ -1320,6 +1328,18 @@ mod tests {
                 "Ctrl+W"
             }
         );
+    }
+
+    #[test]
+    fn status_hints_hide_f12_without_worker() {
+        let pr = TabId::Pr(0);
+        let keys = |back| {
+            status_hints(Some(&pr), false, back)
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(false), [Hint::Hunk, Hint::Mark]);
+        assert_eq!(keys(true), [Hint::Hunk, Hint::Mark, Hint::Back]);
     }
 
     #[cfg(debug_assertions)]
