@@ -838,7 +838,7 @@ mod tests {
     /// a UTF-16 position, a real typescript-language-server answers, `route_reply` picks the
     /// tab, and the history takes the way back. Skips without the server on PATH.
     #[test]
-    fn a_press_jumps_to_a_definition_in_the_repo_and_back() {
+    fn a_press_jumps_to_a_definition_in_the_repo() {
         use crate::diff_mode::tests::TempDir;
         use hunk_review_core::config::{Config, Dirs};
         use hunk_review_core::lsp::{LspManager, Target, TrustInput};
@@ -903,20 +903,21 @@ mod tests {
             line: 0,
             character: 16,
         };
-        let mut targets = manager.definition("a.ts", press.line, press.col).unwrap();
-        for _ in 0..40 {
+        // tsserver answers with the import itself (or an error) until its project has loaded.
+        let mut asked = || manager.definition("a.ts", press.line, press.col);
+        let mut targets = Vec::new();
+        for _ in 0..120 {
+            targets = asked().unwrap_or_default();
             if targets.first() == Some(&expected) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
-            targets = manager.definition("a.ts", press.line, press.col).unwrap();
         }
         assert_eq!(targets, [expected]);
 
-        // b.ts is not in the PR: a tab outside it, with the origin on the way back.
+        // b.ts is not in the PR: a tab outside it. (The way back is the history's own unit test;
+        // this test does not claim it.)
         let files = ["a.ts"];
-        let mut history = JumpHistory::default();
-        history.push(TabId::Pr(0), 1);
         assert_eq!(
             jump::route_reply(Ok(&targets), &files),
             Action::OpenOutside {
@@ -924,14 +925,30 @@ mod tests {
                 line: 0
             }
         );
-        assert_eq!(history.pop(), Some((TabId::Pr(0), 1)));
         // After a push that changes b.ts too, the same press lands in a PR file: its tab.
         let both = ["a.ts".to_string(), "b.ts".to_string()];
         manager.commit_retrust(&TrustInput {
             changed_paths: &both,
             ..input
         });
-        let targets = manager.definition("a.ts", press.line, press.col).unwrap();
+        let mut targets = Vec::new();
+        for _ in 0..40 {
+            targets = manager
+                .definition("a.ts", press.line, press.col)
+                .unwrap_or_default();
+            if !targets.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+        assert_eq!(
+            targets,
+            [Target::InPr {
+                path: "b.ts".into(),
+                line: 0,
+                character: 16
+            }]
+        );
         assert_eq!(
             jump::route_reply(Ok(&targets), &["a.ts", "b.ts"]),
             Action::OpenPr { index: 1, line: 0 }

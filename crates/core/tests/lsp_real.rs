@@ -7,13 +7,18 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use hunk_review_core::config::{Config, Dirs};
 use hunk_review_core::lsp::{Language, LspManager, Reason, Status, Target, Transition, TrustInput};
 use hunk_review_core::proc::Runner;
 
+/// The three servers share the user's gem home and each builds a `.ruby-lsp` bundle: one at a time.
+static SERIAL: Mutex<()> = Mutex::new(());
+
 struct Real {
+    _serial: MutexGuard<'static, ()>,
     _tmp: tempfile::TempDir,
     worktree: PathBuf,
     dirs: Dirs,
@@ -25,6 +30,7 @@ struct Real {
 
 impl Real {
     fn new() -> Option<Self> {
+        let serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().canonicalize().unwrap();
         let dirs = Dirs {
@@ -86,6 +92,7 @@ impl Real {
         config.trust.repos.push("github.com/o/r".into());
         let marker = root.join("evil-addon-ran");
         let real = Self {
+            _serial: serial,
             _tmp: tmp,
             worktree,
             dirs,
@@ -199,7 +206,7 @@ fn trusted_ruby_jumps_to_a_definition_in_the_repo_and_builds_its_bundle() {
         "{}",
         f.ruby_lsp_starts()
     );
-    assert!(f.worktree.join(".ruby-lsp").is_dir());
+    assert!(f.worktree.join(".ruby-lsp/Gemfile").is_file());
 }
 
 #[test]
@@ -239,6 +246,7 @@ fn a_push_that_changes_a_dependency_stops_the_running_ruby_server() {
     let mut manager = f.manager(&f.input(true, false, &paths));
     definition_when_indexed(&mut manager, "a.rb", 0, 3);
     let starts = f.ruby_lsp_starts();
+    let bundles = f.bundle_calls();
     assert!(starts.contains("pr-1|"));
     assert_eq!(manager.status(Language::Ruby), Status::Ready);
 
@@ -258,7 +266,7 @@ fn a_push_that_changes_a_dependency_stops_the_running_ruby_server() {
     manager.commit_retrust(&next);
     assert!(manager.definition("a.rb", 0, 3).unwrap().is_empty());
     drop(manager);
-    assert_eq!(f.bundle_calls(), "", "push のあとに bundle が呼ばれた");
+    assert_eq!(f.bundle_calls(), bundles, "push のあとに bundle が呼ばれた");
     assert_eq!(
         f.ruby_lsp_starts(),
         starts,
