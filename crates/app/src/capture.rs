@@ -140,11 +140,11 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
             // The end of a long file too: nothing is cut after the last hunk.
             let long = cx.update(|cx| {
                 let view = handle.entity(cx).ok()?.read(cx).shown()?;
-                (view.read(cx).row_count() > 40).then_some(view)
+                (view.row_count(cx) > 40).then_some(view)
             });
             if let Some(view) = long {
                 cx.update(|cx| {
-                    view.update(cx, |v, cx| v.scroll_to_line(usize::MAX, cx));
+                    view.scroll_to_end(cx);
                     shot(format!("{i:02}-end-{}.png", Mode::Ink.name()), cx);
                 });
             }

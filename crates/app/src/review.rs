@@ -1,32 +1,134 @@
 //! The window: the PR's files on the left (lievre's FileList), the open files as tabs (Tabs),
-//! and the selected file's whole diff on the right (UnifiedDiff), every line of it.
+//! and the selected file's whole diff on the right, in one or two columns.
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, Window, div, px,
+    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
+    Styled, Subscription, UniformListScrollHandle, Window, div, px,
 };
 use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
 use hunk_review_core::marks::{MarkTarget, Marks, Progress};
 use hunk_review_core::pr::PrRef;
 use hunk_review_core::session::{self, Context as Session, FileView, Opened};
-use lievre_gpui::core::diff::{FileDiff, Hunk, Kind, Row};
+use lievre_gpui::core::diff::{FileDiff, Hunk, Kind, Row, SplitRow};
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{space, text, weight};
-use lievre_gpui::ui::button::Button;
+use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
+use lievre_gpui::ui::segmented::SegmentedControl;
+use lievre_gpui::ui::split::{SplitDiff, SplitDiffEvent};
 use lievre_gpui::ui::tabs::{Tab, Tabs};
 use lievre_gpui::ui::text::{Heading, HeadingSize};
 use lievre_gpui::ui::unified::{UnifiedDiff, UnifiedDiffEvent};
 use lievre_gpui::ui::{ActiveTheme, hsla, mono, sans};
 
+use crate::diff_mode::{self, DiffMode};
 use crate::review_progress::{
     FileProgress, Hunks, mark_target, pending_order, restore_tabs, total_label,
 };
 use crate::scroll_anchor::ScrollAnchor;
+
+#[derive(Clone)]
+pub enum DiffView {
+    Unified(Entity<UnifiedDiff>),
+    Split(Entity<SplitDiff>),
+}
+
+impl DiffView {
+    fn element(&self) -> AnyElement {
+        match self {
+            Self::Unified(view) => view.clone().into_any_element(),
+            Self::Split(view) => view.clone().into_any_element(),
+        }
+    }
+
+    fn set_viewed(&self, viewed: Vec<bool>, cx: &mut App) {
+        match self {
+            Self::Unified(view) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
+            Self::Split(view) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
+        }
+    }
+
+    fn scroll_anchor(&self, cx: &App) -> ScrollAnchor {
+        match self {
+            Self::Unified(view) => {
+                let view = view.read(cx);
+                ScrollAnchor::new(&view.diff().rows, top_row(&view.scroll))
+            }
+            Self::Split(view) => {
+                let view = view.read(cx);
+                let top = split_top_to_diff_row(view.rows(), top_row(&view.scroll));
+                ScrollAnchor::new(&view.diff().rows, top)
+            }
+        }
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn row_count(&self, cx: &App) -> usize {
+        match self {
+            Self::Unified(view) => view.read(cx).row_count(),
+            Self::Split(view) => view.read(cx).row_count(),
+        }
+    }
+
+    #[cfg(feature = "capture")]
+    pub fn scroll_to_end(&self, cx: &mut App) {
+        match self {
+            Self::Unified(view) => view.update(cx, |view, cx| view.scroll_to_line(usize::MAX, cx)),
+            Self::Split(view) => view.update(cx, |view, cx| {
+                // The last diff row may be paired above the bottom of the longer column.
+                let last = split_top_to_diff_row(view.rows(), view.row_count().saturating_sub(1));
+                view.scroll_to_line(last, cx);
+            }),
+        }
+    }
+}
+
+fn top_row(handle: &UniformListScrollHandle) -> usize {
+    let scroll = handle.0.borrow();
+    scroll.deferred_scroll_to_item.map_or_else(
+        || (-f32::from(scroll.base_handle.offset().y) / ROW) as usize,
+        |item| item.item_index,
+    )
+}
+
+fn split_top_to_diff_row(rows: &[SplitRow], top: usize) -> usize {
+    let top = top.min(rows.len().saturating_sub(1));
+    rows[top..]
+        .iter()
+        .find_map(|row| row.left.or(row.right))
+        .or_else(|| {
+            rows[..top]
+                .iter()
+                .rev()
+                .find_map(|row| row.left.or(row.right))
+        })
+        .unwrap_or(0)
+}
+
+fn unified_viewed(event: &UnifiedDiffEvent) -> Option<(usize, bool)> {
+    match *event {
+        UnifiedDiffEvent::Viewed { hunk, viewed } => Some((hunk, viewed)),
+        UnifiedDiffEvent::Pressed { .. } => None,
+    }
+}
+
+fn split_viewed(event: &SplitDiffEvent) -> Option<(usize, bool)> {
+    match *event {
+        SplitDiffEvent::Viewed { hunk, viewed } => Some((hunk, viewed)),
+        SplitDiffEvent::Pressed { .. } => None,
+    }
+}
+
+fn viewed_flags(path: &str, spans: &[HunkSpan], marks: Option<&Marks>) -> Vec<bool> {
+    spans
+        .iter()
+        .map(|span| marks.is_some_and(|marks| marks.is_viewed(&MarkTarget::new(path, span))))
+        .collect()
+}
 
 /// One file's body.
 pub enum FileState {
@@ -34,7 +136,7 @@ pub enum FileState {
     Failed(SharedString),
     Binary,
     Shown {
-        view: Entity<UnifiedDiff>,
+        view: DiffView,
         _subscription: Subscription,
     },
 }
@@ -64,14 +166,8 @@ impl Ready {
         let mut anchors = std::mem::take(&mut self.scroll_anchors);
         for &index in &self.tabs {
             if let Some(FileState::Shown { view, .. }) = self.files.get(&index) {
-                let view = view.read(cx);
-                let scroll = view.scroll.0.borrow();
-                let top = scroll.deferred_scroll_to_item.map_or_else(
-                    || (-f32::from(scroll.base_handle.offset().y) / ROW) as usize,
-                    |item| item.item_index,
-                );
                 let path = self.opened.files[index].raw.path().to_vec();
-                anchors.insert(path, Arc::new(ScrollAnchor::new(&view.diff().rows, top)));
+                anchors.insert(path, Arc::new(view.scroll_anchor(cx)));
             }
         }
         tabs.iter()
@@ -80,18 +176,11 @@ impl Ready {
     }
 
     fn viewed(&self, index: usize) -> Vec<bool> {
-        let path = self.opened.files[index].path();
-        self.progress[index]
-            .hunks
-            .spans()
-            .unwrap_or_default()
-            .iter()
-            .map(|span| {
-                self.marks
-                    .as_ref()
-                    .is_some_and(|marks| marks.is_viewed(&MarkTarget::new(&path, span)))
-            })
-            .collect()
+        viewed_flags(
+            &self.opened.files[index].path(),
+            self.progress[index].hunks.spans().unwrap_or_default(),
+            self.marks.as_ref(),
+        )
     }
 
     fn resolve_hunks(&mut self, index: usize, hunks: Hunks) {
@@ -125,6 +214,9 @@ pub struct Review {
     pr: PrRef,
     pub state: State,
     generation: u64,
+    mode: DiffMode,
+    /// A switch invalidates file loads and view events while the PR scan keeps running.
+    view_generation: u64,
     reloading: bool,
     reload_failed: bool,
     /// How long opening the PR took, and each file (read, laid out and colored), for --capture.
@@ -220,10 +312,12 @@ pub fn file_diff(layout: &Layout, old: &Text, new: &Text) -> FileDiff {
 impl Review {
     pub fn new(session: Arc<Session>, pr: PrRef, cx: &mut Context<Self>) -> Self {
         let this = Self {
+            mode: diff_mode::load(&session.dirs.state.join("diff-mode")),
             session,
             pr,
             state: State::Loading,
             generation: 0,
+            view_generation: 0,
             reloading: false,
             reload_failed: false,
             timings: Vec::new(),
@@ -380,6 +474,28 @@ impl Review {
         }
     }
 
+    fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
+        if self.mode == mode {
+            return;
+        }
+        self.mode = mode;
+        self.view_generation += 1;
+        let path = self.session.dirs.state.join("diff-mode");
+        if let Err(e) = diff_mode::save(&path, mode) {
+            eprintln!("見せ方の保存失敗 ({}): {e}", path.display());
+        }
+        if let State::Ready(ready) = &mut self.state {
+            let opened = ready.opened.clone();
+            let tabs = ready.tabs.clone();
+            ready.scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
+            ready.files.clear();
+            if let Some(selected) = ready.selected {
+                self.open_file(selected, cx);
+            }
+        }
+        cx.notify();
+    }
+
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
         let State::Ready(ready) = &mut self.state else {
@@ -404,6 +520,7 @@ impl Review {
         let opened = ready.opened.clone();
         let session = self.session.clone();
         let generation = self.generation;
+        let view_generation = self.view_generation;
         let start = Instant::now();
         // Reading, laying out and coloring both versions in full all happen off the UI thread.
         let task = cx.background_executor().spawn(async move {
@@ -441,7 +558,7 @@ impl Review {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             this.update(cx, |this, cx| {
-                if this.generation != generation {
+                if this.generation != generation || this.view_generation != view_generation {
                     return;
                 }
                 let State::Ready(ready) = &mut this.state else {
@@ -464,25 +581,57 @@ impl Review {
                             .scroll_anchors
                             .remove(ready.opened.files[index].raw.path());
                         let viewed = ready.viewed(index);
-                        let view = cx.new(|cx| {
-                            let mut view = UnifiedDiff::new(diff, cx);
-                            view.show_hunks(true, cx);
-                            view.set_viewed(viewed, cx);
-                            if let Some((base, head)) = spans {
-                                view.set_spans(base, head, cx);
+                        let save_viewed =
+                            move |this: &mut Self,
+                                  mark: Option<(usize, bool)>,
+                                  cx: &mut Context<Self>| {
+                                if let Some((hunk, viewed)) = mark
+                                    && this.generation == generation
+                                    && this.view_generation == view_generation
+                                {
+                                    this.save_mark(index, hunk, viewed, cx);
+                                }
+                            };
+                        let (view, subscription) = match this.mode {
+                            DiffMode::Unified => {
+                                let view = cx.new(|cx| {
+                                    let mut view = UnifiedDiff::new(diff, cx);
+                                    view.show_hunks(true, cx);
+                                    view.set_viewed(viewed, cx);
+                                    if let Some((base, head)) = spans {
+                                        view.set_spans(base, head, cx);
+                                    }
+                                    if let Some(top) = top {
+                                        view.scroll_to_line(top, cx);
+                                    }
+                                    view
+                                });
+                                let subscription =
+                                    cx.subscribe(&view, move |this, _, event, cx| {
+                                        save_viewed(this, unified_viewed(event), cx);
+                                    });
+                                (DiffView::Unified(view), subscription)
                             }
-                            if let Some(top) = top {
-                                view.scroll_to_line(top, cx);
+                            DiffMode::Split => {
+                                let view = cx.new(|cx| {
+                                    let mut view = SplitDiff::new(diff, cx);
+                                    view.show_hunks(true, cx);
+                                    view.set_viewed(viewed, cx);
+                                    if let Some((base, head)) = spans {
+                                        view.set_spans(base, head, cx);
+                                    }
+                                    if let Some(top) = top {
+                                        view.scroll_to_line(top, cx);
+                                    }
+                                    view
+                                });
+                                let subscription =
+                                    cx.subscribe(&view, move |this, _, event, cx| {
+                                        save_viewed(this, split_viewed(event), cx);
+                                    });
+                                (DiffView::Split(view), subscription)
                             }
-                            view
-                        });
-                        let subscription = cx.subscribe(&view, move |this, _, event, cx| {
-                            if let UnifiedDiffEvent::Viewed { hunk, viewed } = *event
-                                && this.generation == generation
-                            {
-                                this.save_mark(index, hunk, viewed, cx);
-                            }
-                        });
+                        };
                         FileState::Shown {
                             view,
                             _subscription: subscription,
@@ -536,7 +685,7 @@ impl Review {
         for (&i, state) in &ready.files {
             if let FileState::Shown { view, .. } = state {
                 let viewed = ready.viewed(i);
-                view.update(cx, |view, cx| view.set_viewed(viewed, cx));
+                view.set_viewed(viewed, cx);
             }
         }
         cx.notify();
@@ -574,8 +723,8 @@ impl Review {
     }
 
     /// The selected file's diff, when it is shown (for --capture).
-    #[cfg_attr(not(feature = "capture"), allow(dead_code))]
-    pub fn shown(&self) -> Option<Entity<UnifiedDiff>> {
+    #[cfg(feature = "capture")]
+    pub fn shown(&self) -> Option<DiffView> {
         let State::Ready(ready) = &self.state else {
             return None;
         };
@@ -609,6 +758,7 @@ impl Review {
         let p = cx.palette();
         let info = &ready.opened.info;
         let view = cx.entity();
+        let mode_view = view.clone();
         div()
             .flex()
             .flex_col()
@@ -627,13 +777,32 @@ impl Review {
                         ),
                     )
                     .child(
-                        div().flex_none().child(
-                            Button::new("reload", "再読込")
-                                .disabled(self.reloading)
-                                .on_click(move |_, _, cx| {
-                                    view.update(cx, |this, cx| this.reload(cx))
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2))
+                            .child(
+                                SegmentedControl::new(
+                                    "diff-mode",
+                                    "見せ方",
+                                    ["1列", "左右"],
+                                    self.mode.selected(),
+                                )
+                                .size(Size::Sm)
+                                .on_select(move |index, _, cx| {
+                                    if let Some(&mode) = DiffMode::OPTIONS.get(index) {
+                                        mode_view.update(cx, |this, cx| this.set_mode(mode, cx));
+                                    }
                                 }),
-                        ),
+                            )
+                            .child(
+                                Button::new("reload", "再読込")
+                                    .disabled(self.reloading)
+                                    .on_click(move |_, _, cx| {
+                                        view.update(cx, |this, cx| this.reload(cx))
+                                    }),
+                            ),
                     ),
             )
             .children(
@@ -765,7 +934,7 @@ impl Review {
             None | Some(FileState::Loading) => note("…".into()),
             Some(FileState::Binary) => note("2 進".into()),
             Some(FileState::Failed(e)) => note(e.clone()),
-            Some(FileState::Shown { view, .. }) => view.clone().into_any_element(),
+            Some(FileState::Shown { view, .. }) => view.element(),
         }
     }
 }
@@ -832,7 +1001,64 @@ impl Render for Review {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hunk_review_core::config::Dirs;
     use hunk_review_core::hunk::{Hunk as GitHunk, LineKind};
+    use hunk_review_core::pr;
+
+    use crate::diff_mode::tests::TempDir;
+
+    #[test]
+    fn split_top_maps_to_the_first_present_diff_row() {
+        let row = |left, right| SplitRow {
+            left,
+            right,
+            hunk: None,
+        };
+        let rows = [
+            row(Some(3), Some(10)),
+            row(None, None),
+            row(None, Some(11)),
+            row(Some(7), None),
+        ];
+        assert_eq!(split_top_to_diff_row(&rows, 0), 3);
+        assert_eq!(split_top_to_diff_row(&rows, 1), 11);
+        assert_eq!(split_top_to_diff_row(&rows, 2), 11);
+        assert_eq!(split_top_to_diff_row(&rows, 3), 7);
+        assert_eq!(split_top_to_diff_row(&rows, usize::MAX), 7);
+        assert_eq!(split_top_to_diff_row(&[], 0), 0);
+    }
+
+    #[test]
+    fn both_modes_share_mark_arguments_and_viewed_flags() {
+        let tmp = TempDir::new();
+        let dirs = Dirs {
+            config: tmp.0.join("config"),
+            cache: tmp.0.join("cache"),
+            state: tmp.0.join("state"),
+        };
+        let pr = pr::parse("Example.com/O/R#1", || unreachable!()).unwrap();
+        let mut marks = Marks::load(&dirs, &pr).unwrap();
+        let path = "f.txt";
+        let old = Text::new(b"before\n".to_vec());
+        let new = Text::new(b"after\n".to_vec());
+        let layout = Layout::whole(path.as_bytes(), &old, &new);
+        let flags = |marks: &Marks| viewed_flags(path, &layout.hunks, Some(marks));
+
+        assert_eq!(flags(&marks), [false]);
+        for viewed in [true, false] {
+            let unified = unified_viewed(&UnifiedDiffEvent::Viewed { hunk: 0, viewed });
+            let split = split_viewed(&SplitDiffEvent::Viewed { hunk: 0, viewed });
+            assert_eq!(unified, split);
+            assert_eq!(unified, Some((0, viewed)));
+            // The next view is initialized from these flags after the old view's mark is saved.
+            let (hunk, viewed) = if viewed { unified } else { split }.unwrap();
+            let target = mark_target(path, &layout.hunks, hunk).unwrap();
+            marks
+                .set(target, viewed, "1111111111111111111111111111111111111111")
+                .unwrap();
+            assert_eq!(flags(&marks), [viewed]);
+        }
+    }
 
     #[test]
     fn every_line_reaches_the_view() {
