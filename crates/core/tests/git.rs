@@ -386,7 +386,10 @@ esac
     write(
         dir,
         "fake-gh",
-        format!("#!/bin/sh\n/bin/cat \"{}/facts.json\"\n", dir.display(),),
+        format!(
+            "#!/bin/sh\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < \"{}/facts.json\"\n",
+            dir.display(),
+        ),
     );
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     write(
@@ -451,9 +454,11 @@ else
 fi
 : > "$turn-view"
 i=0
-while [ "$i" -lt 500 ]; do
-  [ -f "allow-$turn" ] && exec /bin/cat "$facts"
-  /bin/sleep 0.01
+while [ "$i" -lt 3000000 ]; do
+  if [ -f "allow-$turn" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$facts"
+    exit 0
+  fi
   i=$((i + 1))
 done
 exit 1
