@@ -50,6 +50,7 @@ command = ["typescript-language-server", "--stdio"]
 
 ## LSP
 
+- head 側の文字にポインタを 300 ms 止めると hover が出る。その言語の状態が `ruby-lsp ✓` または `ts-ls ✓` のときだけ問い合わせる。
 - 信頼していないリポジトリでは、Ruby の言語サーバーを起こさない(`ruby-lsp off`)。TypeScript は worktree の外の tsserver で起こす。
 - `[trust] repos` のリポジトリでも、フォークからの PR と、依存の定義(`Gemfile`・`package.json`・lock・`tsconfig*.json` など)を変える PR は信頼しない。信頼したときだけ `npm ci --ignore-scripts` を流す。
 - 試験は `cargo test --workspace` に入っていて、`typescript-language-server` と `HUNK_REVIEW_TSSERVER` があれば実のサーバーで定義へのジャンプも確かめる(`nix build`・`nix develop` では有る。ネットは使わない)。

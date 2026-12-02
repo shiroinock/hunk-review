@@ -5,6 +5,7 @@
 
 pub mod client;
 pub mod deps;
+mod hover;
 pub mod manager;
 pub mod target;
 pub mod trust;
@@ -13,6 +14,7 @@ pub mod trust_store;
 pub use lsp_types::{FileChangeType, FileEvent};
 
 pub use client::{Client, utf8_to_utf16, utf16_to_utf8};
+pub use hover::{HoverInfo, HoverPosition};
 pub use manager::{Language, LspManager, Status};
 pub use target::{Target, file_uri};
 pub use trust::{Reason, Transition, Trust, TrustInput, decide, retrust, with_pr_input};

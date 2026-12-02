@@ -18,6 +18,9 @@ hunk-review-core.workspace = true
 lievre-gpui.workspace = true
 signal-hook = "=0.3.18"
 
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 [features]
 default = []
 # --capture: writes the window to PNG with Window::render_to_image (gpui's test-support).

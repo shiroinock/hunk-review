@@ -12,7 +12,7 @@ publish = false
 [workspace.dependencies]
 gpui = { package = "gpui-pre", version = "=0.3.14" }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-features = false, features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
-lievre-gpui = { git = "https://github.com/shiroinock/lievre", rev = "f44d945278b03fb949b62a2ae95e8385f0b4908a", features = ["lang-typescript", "lang-ruby"] }
+lievre-gpui = { path = "/Users/shiroino/orca/workspaces/lievre/lievre-gpui-statusbar-popover/packages/gpui", features = ["lang-typescript", "lang-ruby"] } # DEV-ONLY: PR #98 のマージ後に git の rev へ戻す
 hunk-review-core = { path = "crates/core" }
 
 [profile.release]

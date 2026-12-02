@@ -13,13 +13,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use lsp_types::{
     DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, FileEvent,
-    GotoDefinitionParams, InitializeParams, InitializeResult, InitializedParams, Position,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri, WorkspaceFolder,
+    GotoDefinitionParams, Hover, HoverClientCapabilities, HoverParams, InitializeParams,
+    InitializeResult, InitializedParams, MarkupKind, Position, TextDocumentIdentifier,
+    TextDocumentItem, TextDocumentPositionParams, Uri, WorkspaceFolder,
 };
 use rustix::process::{Pid, test_kill_process_group};
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use super::hover::{self, HoverInfo};
 use super::target::file_uri;
 use crate::proc::{Command, Runner, kill_group, redact};
 
@@ -63,6 +65,16 @@ impl Client {
                 name: workspace_name,
             }]),
             initialization_options: options,
+            capabilities: lsp_types::ClientCapabilities {
+                text_document: Some(lsp_types::TextDocumentClientCapabilities {
+                    hover: Some(HoverClientCapabilities {
+                        content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
             ..InitializeParams::default()
         };
         let response = client.request("initialize", Some(params), initialize_timeout)?;
@@ -214,6 +226,34 @@ impl Client {
         )
     }
 
+    /// Returns no hover when cancelled. The callback is checked while waiting for the reply.
+    pub fn hover(
+        &mut self,
+        uri: Uri,
+        position: Position,
+        timeout: Duration,
+        cancelled: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<HoverInfo>> {
+        let reply = self.request_until(
+            "textDocument/hover",
+            Some(HoverParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    position,
+                },
+                work_done_progress_params: Default::default(),
+            }),
+            timeout,
+            Some(cancelled),
+        )?;
+        let Some(reply) = reply else {
+            return Ok(None);
+        };
+        let hover: Option<Hover> =
+            serde_json::from_value(reply).context("hover の答えが読めない")?;
+        Ok(hover.and_then(|hover| hover::format(hover.contents)))
+    }
+
     /// Can wait up to 3 seconds. Do not call this on the UI thread.
     pub fn shutdown(&mut self) {
         if self.stopped {
@@ -246,6 +286,21 @@ impl Client {
         params: Option<impl Serialize>,
         timeout: Duration,
     ) -> Result<Value> {
+        Ok(self
+            .request_until(method, params, timeout, None)?
+            .expect("non-cancellable request"))
+    }
+
+    fn request_until(
+        &mut self,
+        method: &str,
+        params: Option<impl Serialize>,
+        timeout: Duration,
+        mut cancelled: Option<&mut dyn FnMut() -> bool>,
+    ) -> Result<Option<Value>> {
+        if cancelled.as_mut().is_some_and(|check| check()) {
+            return Ok(None);
+        }
         anyhow::ensure!(self.is_connected(), "言語サーバーが終了した");
         self.next_id += 1;
         let id = self.next_id;
@@ -257,6 +312,10 @@ impl Client {
         self.send(packet)?;
         loop {
             let now = Instant::now();
+            if cancelled.as_mut().is_some_and(|check| check()) {
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
+                return Ok(None);
+            }
             // 終了要求が来ても、shutdown 自体には応答を待つ時間を与える。
             let stop = self.stop.as_ref().filter(|_| method != "shutdown");
             if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
@@ -268,7 +327,9 @@ impl Client {
                 let _ = self.notify("$/cancelRequest", json!({ "id": id }));
                 bail!("LSP {method} が時間切れ");
             }
-            let wait = if stop.is_some() {
+            let wait = if cancelled.is_some() {
+                left.min(Duration::from_millis(10))
+            } else if stop.is_some() {
                 left.min(Duration::from_millis(50))
             } else {
                 left
@@ -281,6 +342,10 @@ impl Client {
             if reply.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
             }
+            if cancelled.as_mut().is_some_and(|check| check()) {
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
+                return Ok(None);
+            }
             if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
                 let message = error.get("message").and_then(Value::as_str).unwrap_or("");
                 bail!("LSP {method} が失敗した: {}", redact(message));
@@ -288,6 +353,7 @@ impl Client {
             return reply
                 .get("result")
                 .cloned()
+                .map(Some)
                 .context("LSP の答えに result が無い");
         }
     }

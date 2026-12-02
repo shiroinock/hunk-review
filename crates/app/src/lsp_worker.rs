@@ -11,8 +11,8 @@ use hunk_review_core::config::Config;
 use hunk_review_core::hunk::Status as Change;
 use hunk_review_core::lsp::trust_store::{Source, TrustStore, trusted_repos};
 use hunk_review_core::lsp::{
-    FileChangeType, FileEvent, Language, LspManager, Reason, Status, Target, Trust, TrustInput,
-    decide, file_uri, with_pr_input,
+    FileChangeType, FileEvent, HoverInfo, HoverPosition, Language, LspManager, Reason, Status,
+    Target, Trust, TrustInput, decide, file_uri, with_pr_input,
 };
 use hunk_review_core::session::{self, Context, Opened};
 use signal_hook::consts::{SIGINT, SIGTERM};
@@ -36,6 +36,19 @@ impl Definition {
     }
 }
 
+pub struct HoverRequest {
+    pub path: PathBuf,
+    pub position: HoverPosition,
+    pub start: bool,
+    pub request_id: u64,
+    pub reply: async_channel::Sender<HoverReply>,
+}
+
+pub struct HoverReply {
+    pub request_id: u64,
+    pub outcome: Result<Option<HoverInfo>>,
+}
+
 pub enum Request {
     Definition {
         path: PathBuf,
@@ -44,6 +57,8 @@ pub enum Request {
         request_id: u64,
         reply: async_channel::Sender<Definition>,
     },
+    Hover(HoverRequest),
+    WakeHover,
     DidOpen(PathBuf),
     DidClose(PathBuf),
     Retrust {
@@ -89,18 +104,60 @@ impl Snapshot {
             self.status(language).label(language)
         }
     }
+
+    pub fn ready_for_hover(&self, language: Language) -> bool {
+        self.starting != Some(language) && self.status(language) == &Status::Ready
+    }
 }
 
 struct Thread {
     tx: mpsc::Sender<Request>,
+    hover: Arc<Mutex<HoverSlot>>,
     stopping: Arc<AtomicBool>,
     join: Mutex<Option<JoinHandle<()>>>,
 }
 
+#[derive(Default)]
+struct HoverSlot {
+    pending: Option<HoverRequest>,
+    wake_queued: bool,
+    revision: u64,
+}
+
 impl Thread {
+    fn send(&self, request: Request) -> Result<(), mpsc::SendError<Request>> {
+        match request {
+            Request::Hover(request) if !request.start => {
+                let mut hover = self.hover.lock().unwrap();
+                hover.revision += 1;
+                hover.pending = Some(request);
+                if !hover.wake_queued {
+                    if let Err(error) = self.tx.send(Request::WakeHover) {
+                        hover.pending = None;
+                        return Err(error);
+                    }
+                    hover.wake_queued = true;
+                }
+                Ok(())
+            }
+            request => {
+                let mut hover = self.hover.lock().unwrap();
+                hover.pending = None;
+                hover.revision += 1;
+                self.tx.send(request)
+            }
+        }
+    }
+
+    fn cancel_hover(&self) {
+        let mut hover = self.hover.lock().unwrap();
+        hover.pending = None;
+        hover.revision += 1;
+    }
+
     fn shutdown(&self) {
         if !self.stopping.swap(true, Ordering::AcqRel) {
-            let _ = self.tx.send(Request::Shutdown);
+            let _ = self.send(Request::Shutdown);
         }
     }
 
@@ -150,18 +207,21 @@ static REGISTRY: Mutex<Registry> = Mutex::new(Registry {
 });
 
 fn spawn(
-    run: impl FnOnce(mpsc::Receiver<Request>, Arc<AtomicBool>) + Send + 'static,
+    run: impl FnOnce(mpsc::Receiver<Request>, Arc<AtomicBool>, Arc<Mutex<HoverSlot>>) + Send + 'static,
 ) -> Result<Arc<Thread>> {
     let mut registry = REGISTRY.lock().unwrap();
     anyhow::ensure!(!registry.stopping, "LSP は終了中");
     let (tx, rx) = mpsc::channel();
     let stopping = Arc::new(AtomicBool::new(false));
     let worker_stopping = stopping.clone();
+    let hover = Arc::new(Mutex::new(HoverSlot::default()));
+    let worker_hover = hover.clone();
     let join = thread::Builder::new()
         .name("hunk-review-lsp".into())
-        .spawn(move || run(rx, worker_stopping))?;
+        .spawn(move || run(rx, worker_stopping, worker_hover))?;
     let worker = Arc::new(Thread {
         tx,
+        hover,
         stopping,
         join: Mutex::new(Some(join)),
     });
@@ -206,7 +266,7 @@ pub fn shutdown_all() {
 
 fn broadcast_trust_refresh() {
     for worker in &REGISTRY.lock().unwrap().threads {
-        let _ = worker.tx.send(Request::RefreshTrust);
+        let _ = worker.send(Request::RefreshTrust);
     }
 }
 
@@ -288,15 +348,19 @@ impl Worker {
         let snapshot = Arc::new(Mutex::new(None));
         let (changed, updates) = async_channel::bounded(1);
         let shared = snapshot.clone();
-        let thread = spawn(move |rx, stopping| {
+        let thread = spawn(move |rx, stopping, hover| {
             let session = Arc::new(Context {
                 runner: session.runner.with_stop(stopping.clone()),
                 ..(*session).clone()
             });
             let mut backend = Backend::new(session, opened, checkout_trust, shared, changed);
-            receive(rx, &stopping, &latest_definition, |request| {
-                backend.handle(request)
-            });
+            receive(
+                rx,
+                &stopping,
+                &latest_definition,
+                &hover,
+                |request, cancelled| backend.handle(request, cancelled),
+            );
         })?;
         Ok((Self { thread, snapshot }, updates))
     }
@@ -306,11 +370,41 @@ impl Worker {
     }
 
     pub fn send(&self, request: Request) {
-        let _ = self.thread.tx.send(request);
+        let _ = self.thread.send(request);
+    }
+
+    pub fn cancel_hover(&self) {
+        self.thread.cancel_hover();
     }
 
     pub fn snapshot(&self) -> Option<Snapshot> {
         self.snapshot.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake_hover() -> (Self, impl FnMut() -> Option<HoverRequest>) {
+        let (tx, rx) = mpsc::channel();
+        let hover = Arc::new(Mutex::new(HoverSlot::default()));
+        let thread = Arc::new(Thread {
+            tx,
+            hover: hover.clone(),
+            stopping: Arc::new(AtomicBool::new(false)),
+            join: Mutex::new(None),
+        });
+        let snapshot = Arc::new(Mutex::new(Some(Snapshot {
+            statuses: [Status::Off, Status::Ready],
+            starting: None,
+            trust: Trust::Untrusted(Reason::NotConfigured),
+            source: None,
+        })));
+        let take_hover = move || {
+            let mut slot = hover.lock().unwrap();
+            if matches!(rx.try_recv(), Ok(Request::WakeHover)) {
+                slot.wake_queued = false;
+            }
+            slot.pending.take()
+        };
+        (Self { thread, snapshot }, take_hover)
     }
 }
 
@@ -324,13 +418,56 @@ fn receive(
     rx: mpsc::Receiver<Request>,
     stopping: &AtomicBool,
     latest_definition: &AtomicU64,
-    mut handle: impl FnMut(Request),
+    hover: &Mutex<HoverSlot>,
+    mut handle: impl FnMut(Request, &mut dyn FnMut() -> bool),
 ) {
-    while !stopping.load(Ordering::Acquire)
-        && let Ok(request) = rx.recv()
-    {
+    let mut deferred = None;
+    while !stopping.load(Ordering::Acquire) {
+        let request = if let Some(request) = deferred.take() {
+            request
+        } else {
+            let mut slot = hover.lock().unwrap();
+            match rx.try_recv() {
+                Ok(request) => request,
+                Err(mpsc::TryRecvError::Empty) => {
+                    if let Some(request) = slot.pending.take() {
+                        let revision = slot.revision;
+                        drop(slot);
+                        let mut cancelled = || {
+                            let mut slot = hover.lock().unwrap();
+                            if stopping.load(Ordering::Acquire) || deferred.is_some() {
+                                return true;
+                            }
+                            // Preserve any ordinary request for the next loop iteration.
+                            match rx.try_recv() {
+                                Ok(Request::WakeHover) => {
+                                    slot.wake_queued = false;
+                                    slot.revision != revision
+                                }
+                                Ok(request) => {
+                                    deferred = Some(request);
+                                    true
+                                }
+                                Err(mpsc::TryRecvError::Empty) => slot.revision != revision,
+                                Err(mpsc::TryRecvError::Disconnected) => true,
+                            }
+                        };
+                        handle(Request::Hover(request), &mut cancelled);
+                        continue;
+                    }
+                    drop(slot);
+                    let Ok(request) = rx.recv() else { break };
+                    request
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        };
         if stopping.load(Ordering::Acquire) || matches!(request, Request::Shutdown) {
             break;
+        }
+        if matches!(request, Request::WakeHover) {
+            hover.lock().unwrap().wake_queued = false;
+            continue;
         }
         if let Request::Definition {
             request_id, reply, ..
@@ -343,7 +480,7 @@ fn receive(
             });
             continue;
         }
-        handle(request);
+        handle(request, &mut || false);
     }
 }
 
@@ -433,7 +570,7 @@ impl Backend {
         }
     }
 
-    fn handle(&mut self, request: Request) {
+    fn handle(&mut self, request: Request, cancelled: &mut dyn FnMut() -> bool) {
         match request {
             Request::Definition {
                 path,
@@ -453,6 +590,32 @@ impl Backend {
                 let _ = reply.try_send(Definition {
                     request_id,
                     outcome: DefinitionOutcome::Complete(targets),
+                });
+            }
+            Request::Hover(request) => {
+                let timeout = if request.start {
+                    self.starting(&request.path);
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(2)
+                };
+                let outcome = match &mut self.manager {
+                    Ok(manager) => manager.hover(
+                        &request.path,
+                        request.position,
+                        request.start,
+                        timeout,
+                        cancelled,
+                    ),
+                    Err(_) if !request.start => Ok(None),
+                    Err(error) => Err(anyhow::anyhow!("{error:#}")),
+                };
+                if let Err(error) = &outcome {
+                    eprintln!("hover 失敗: {error:#}");
+                }
+                let _ = request.reply.try_send(HoverReply {
+                    request_id: request.request_id,
+                    outcome,
                 });
             }
             Request::DidOpen(path) => self.did_open(&path),
@@ -486,7 +649,7 @@ impl Backend {
                 }
             }
             Request::RefreshTrust => self.refresh_trust(),
-            Request::Shutdown => {}
+            Request::Shutdown | Request::WakeHover => {}
         }
         self.publish(None);
     }
@@ -590,7 +753,7 @@ impl Backend {
         self.opened = Arc::new(next.clone());
         self.config = config;
         self.source = source;
-        self.handle(Request::WatchedFiles { changes, reopen });
+        self.handle(Request::WatchedFiles { changes, reopen }, &mut || false);
         Ok(next)
     }
 
@@ -696,7 +859,6 @@ impl ReloadHandle {
     pub async fn reload(&self, next: &Opened) -> Option<Result<Opened>> {
         let (reply, result) = async_channel::bounded(1);
         self.0
-            .tx
             .send(Request::Retrust {
                 next: Box::new(next.clone()),
                 reply,
@@ -753,9 +915,9 @@ mod tests {
     #[test]
     fn signal_stops_and_joins_registered_worker() {
         let (dropped, check) = mpsc::channel();
-        let worker = spawn(move |rx, stopping| {
+        let worker = spawn(move |rx, stopping, hover| {
             let _manager = FakeManager(dropped);
-            receive(rx, &stopping, &AtomicU64::new(0), |_| ());
+            receive(rx, &stopping, &AtomicU64::new(0), &hover, |_, _| ());
         })
         .unwrap();
         let registry = Mutex::new(Registry {
@@ -775,9 +937,9 @@ mod tests {
         let (started, waiting) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
         let (dropped, check) = mpsc::channel();
-        let worker = spawn(move |rx, stopping| {
+        let worker = spawn(move |rx, stopping, hover| {
             let _manager = FakeManager(dropped);
-            receive(rx, &stopping, &AtomicU64::new(0), |_| {
+            receive(rx, &stopping, &AtomicU64::new(0), &hover, |_, _| {
                 started.send(()).unwrap();
                 blocked.recv().unwrap();
             });
@@ -797,7 +959,7 @@ mod tests {
     fn recovery_timeout_detaches_and_unregisters_a_busy_worker() {
         let (release, blocked) = mpsc::channel();
         let (dropped, check) = mpsc::channel();
-        let worker = spawn(move |_, _| {
+        let worker = spawn(move |_, _, _| {
             let _manager = FakeManager(dropped);
             blocked.recv().unwrap();
         })
@@ -823,9 +985,9 @@ mod tests {
         let latest = Arc::new(AtomicU64::new(10));
         let worker_latest = latest.clone();
         let (unblock, waiting) = mpsc::channel();
-        let worker = spawn(move |rx, stopping| {
+        let worker = spawn(move |rx, stopping, hover| {
             waiting.recv().unwrap();
-            receive(rx, &stopping, &worker_latest, |request| {
+            receive(rx, &stopping, &worker_latest, &hover, |request, _| {
                 if let Request::Definition {
                     request_id, reply, ..
                 } = request
@@ -868,6 +1030,73 @@ mod tests {
         ));
         worker.shutdown();
         assert!(worker.join_until(Instant::now() + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn hover_slot_replaces_pending_work_and_definition_cancels_active_hover() {
+        let timeout = Duration::from_secs(1);
+        let (unblock, waiting) = mpsc::channel();
+        let (events, observed) = mpsc::channel();
+        let latest = Arc::new(AtomicU64::new(1));
+        let worker_latest = latest.clone();
+        let worker = spawn(move |rx, stopping, hover| {
+            waiting.recv_timeout(timeout).unwrap();
+            receive(
+                rx,
+                &stopping,
+                &worker_latest,
+                &hover,
+                |request, cancelled| match request {
+                    Request::Definition { request_id, .. } => {
+                        events.send(("definition", request_id)).unwrap();
+                    }
+                    Request::Hover(request) => {
+                        events.send(("hover", request.request_id)).unwrap();
+                        if request.request_id == 3 {
+                            let deadline = Instant::now() + timeout;
+                            while !cancelled() {
+                                assert!(Instant::now() < deadline);
+                                thread::sleep(Duration::from_millis(1));
+                            }
+                            events.send(("cancelled", request.request_id)).unwrap();
+                        }
+                    }
+                    _ => unreachable!(),
+                },
+            );
+        })
+        .unwrap();
+        let hover = |request_id| {
+            Request::Hover(HoverRequest {
+                path: "a.ts".into(),
+                position: HoverPosition { line: 0, byte: 0 },
+                start: false,
+                request_id,
+                reply: async_channel::bounded(1).0,
+            })
+        };
+        let definition = |request_id| Request::Definition {
+            path: "a.ts".into(),
+            line: 0,
+            utf16_col: 0,
+            request_id,
+            reply: async_channel::bounded(1).0,
+        };
+        for request in [hover(1), definition(1), hover(2), hover(3)] {
+            assert!(worker.send(request).is_ok());
+        }
+        unblock.send(()).unwrap();
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), ("definition", 1));
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), ("hover", 3));
+
+        latest.store(2, Ordering::Release);
+        assert!(worker.send(definition(2)).is_ok());
+        assert!(worker.send(hover(4)).is_ok());
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), ("cancelled", 3));
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), ("definition", 2));
+        assert_eq!(observed.recv_timeout(timeout).unwrap(), ("hover", 4));
+        worker.shutdown();
+        assert!(worker.join_until(Instant::now() + timeout));
     }
 
     #[test]
