@@ -2,7 +2,7 @@ use gpui::{
     App, Context, Modifiers, Pixels, Point, ScrollStrategy, UniformListScrollHandle, point, px,
 };
 use lievre_gpui::core::code::{Position, Selection, TAB};
-use lievre_gpui::core::diff::FileDiff;
+use lievre_gpui::core::diff::{FileDiff, Hunk, Row};
 use lievre_gpui::ui::code_view::{CodeView, ROW};
 use lievre_gpui::ui::split::Side;
 use unicode_width::UnicodeWidthChar;
@@ -408,14 +408,49 @@ impl Ready {
 
 fn hunk_caret(diff: &FileDiff, hunk: usize) -> Option<Position> {
     let row = match diff.hunks.get(hunk) {
-        Some(hunk) if hunk.new_len > 0 => &diff.rows[diff.row_of_new(hunk.new_start.max(1))?],
-        Some(hunk) => nearest_head_row(diff, hunk.rows.start)?.1,
+        Some(hunk) => first_hunk_head_row(diff, hunk)
+            .or_else(|| nearest_head_row(diff, hunk.rows.start).map(|(_, row)| row))?,
         None => diff.rows.iter().find(|row| row.new.is_some())?,
     };
     Some(Position::new(
         row.new?.checked_sub(1)? as usize,
         row.text.len() - row.text.trim_start().len(),
     ))
+}
+
+fn first_hunk_head_row<'a>(diff: &'a FileDiff, hunk: &Hunk) -> Option<&'a Row> {
+    if hunk.new_len == 0 {
+        return None;
+    }
+    diff.rows.get(diff.row_of_new(hunk.new_start.max(1))?)
+}
+
+fn head_row_for_press(diff: &FileDiff, row: usize) -> (Option<usize>, Option<&Row>) {
+    let clicked = diff.rows.get(row);
+    let hunk = clicked.and_then(|row| {
+        row.hunk.or_else(|| {
+            let old = row.old?;
+            diff.hunks
+                .iter()
+                .position(|hunk| old >= hunk.old_start && old - hunk.old_start < hunk.old_len)
+        })
+    });
+    if let Some(clicked) = clicked.filter(|row| row.new.is_some()) {
+        return (hunk, Some(clicked));
+    }
+    let head = hunk.and_then(|index| {
+        let hunk = &diff.hunks[index];
+        hunk.rows
+            .clone()
+            .filter(|&i| diff.rows[i].new.is_some())
+            .min_by_key(|&i| (i.abs_diff(row), i < row))
+            .map(|i| &diff.rows[i])
+            .or_else(|| first_hunk_head_row(diff, hunk))
+    });
+    (
+        hunk,
+        head.or_else(|| nearest_head_row(diff, row).map(|(_, row)| row)),
+    )
 }
 
 fn clamp_pr_caret(diff: &FileDiff, at: Position) -> Option<Position> {
@@ -433,7 +468,7 @@ fn clamp_pr_caret(diff: &FileDiff, at: Position) -> Option<Position> {
     ))
 }
 
-fn nearest_head_row(diff: &FileDiff, row: usize) -> Option<(usize, &lievre_gpui::core::diff::Row)> {
+fn nearest_head_row(diff: &FileDiff, row: usize) -> Option<(usize, &Row)> {
     let row = row.min(diff.rows.len());
     let after = diff.rows[row..]
         .iter()
@@ -833,19 +868,26 @@ impl Review {
             self.caret_pressed(tab, Some(head), jump, cx);
         } else if matches!(&self.state, State::Ready(ready) if ready.active_tab().as_ref() == Some(&tab))
         {
-            let nearest = match self.pane(&tab) {
+            let (hunk, position) = match self.pane(&tab) {
                 Some(Pane::Diff(view)) => {
-                    nearest_head_row(view.diff(cx), clicked.line).and_then(|(_, row)| {
+                    let (hunk, row) = head_row_for_press(view.diff(cx), clicked.line);
+                    let position = row.and_then(|row| {
                         Some(Position::new(
                             row.new?.checked_sub(1)? as usize,
                             column_at(&row.text, clicked.column),
                         ))
-                    })
+                    });
+                    (hunk, position)
                 }
-                _ => None,
+                _ => (None, None),
             };
             self.caret_pressed(tab.clone(), None, false, cx);
-            if let Some(position) = nearest {
+            if let (&TabId::Pr(index), Some(hunk), State::Ready(ready)) =
+                (&tab, hunk, &mut self.state)
+            {
+                ready.navigation.entry(index).or_default().hunk = Some(hunk);
+            }
+            if let Some(position) = position {
                 self.cursors.insert(tab, Cursor::new(position));
             }
         }
@@ -1174,5 +1216,31 @@ mod tests {
         assert_eq!(next(9), Some(12));
         assert_eq!(previous(12), Some(9));
         assert_eq!(previous(5), Some(3));
+    }
+
+    #[test]
+    fn stage4_delete_press_prefers_head_rows_in_the_hunk() {
+        use lievre_gpui::core::diff::{Kind, diff};
+
+        let before = "old1\na\nb\nc\nd\nremove1\nremove2\nremove3\nz";
+        let changed = diff(before, "new1\na\nb\nc\nd\nreplacement\nz", 1);
+        let deleted = diff(before, "new1\na\nb\nc\nd\nz", 1);
+        for (diff, expected) in [(&changed, "replacement"), (&deleted, "d")] {
+            let clicked = diff
+                .rows
+                .iter()
+                .position(|row| row.text == "remove1" && row.kind == Kind::Del)
+                .unwrap();
+            let (hunk, head) = head_row_for_press(diff, clicked);
+            assert_eq!(hunk, Some(1));
+            assert_eq!(head.unwrap().text, expected);
+        }
+        let (hunk, head) = head_row_for_press(&changed, 3);
+        assert_eq!(hunk, None);
+        assert_eq!(head.unwrap().text, "b");
+        let context = changed.rows.iter().position(|row| row.text == "d").unwrap();
+        let (hunk, head) = head_row_for_press(&changed, context);
+        assert_eq!(hunk, Some(1));
+        assert_eq!(head.unwrap().text, "d");
     }
 }

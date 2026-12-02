@@ -980,6 +980,97 @@ mod tests {
     }
 
     #[gpui::test]
+    fn stage4_delete_press_space_marks_the_clicked_hunk(cx: &mut TestAppContext) {
+        use crate::diff_mode::DiffMode;
+        use crate::review::{DiffView, file_diff};
+        use crate::review_progress::Hunks;
+        use hunk_review_core::hunk::{Hunk, Layout, LineKind::*, Text};
+        use hunk_review_core::marks::Marks;
+        use lievre_gpui::ui::{split::SplitDiff, unified::UnifiedDiff};
+
+        for mode in DiffMode::OPTIONS {
+            let temp = TempDir::new();
+            let (worker, requests) = Worker::fake_requests();
+            cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+            let (review, cx) = cx.add_window_view(|_, cx| {
+                let mut review = hover_review(&temp.0, worker, cx);
+                let before = Text::new(b"old1\na\nb\nc\nd\nremove\nz\n".to_vec());
+                let after = Text::new(b"new1\na\nb\nc\nd\nz\n".to_vec());
+                let git_hunks = [
+                    Hunk {
+                        old_start: 1,
+                        old_len: 1,
+                        new_start: 1,
+                        new_len: 1,
+                        lines: vec![Del, Add],
+                    },
+                    Hunk {
+                        old_start: 5,
+                        old_len: 3,
+                        new_start: 5,
+                        new_len: 2,
+                        lines: vec![Context, Del, Context],
+                    },
+                ];
+                let layout = Layout::build(b"pr.ts", &before, &after, &git_hunks).unwrap();
+                let diff = file_diff(&layout, &before, &after);
+                let (view, subscription) = match mode {
+                    DiffMode::Unified => {
+                        let view = cx.new(|cx| UnifiedDiff::new(diff, cx));
+                        let subscription = cx.subscribe(&view, |_, _, _, _| {});
+                        (DiffView::Unified(view), subscription)
+                    }
+                    DiffMode::Split => {
+                        let view = cx.new(|cx| SplitDiff::new(diff, cx));
+                        let subscription = cx.subscribe(&view, |_, _, _, _| {});
+                        (DiffView::Split(view), subscription)
+                    }
+                };
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                ready.marks = Some(Marks::load(&review.session.dirs, &review.pr).unwrap());
+                ready.resolve_hunks(0, Hunks::Known(layout.hunks));
+                ready.selected_outside = None;
+                ready.files.insert(
+                    0,
+                    FileState::Shown {
+                        view,
+                        _subscription: subscription,
+                    },
+                );
+                review
+            });
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review.pr_caret_pressed(TabId::Pr(0), Position::new(6, 0), None, true, cx);
+                    review.restore_caret_after_press(cx);
+                })
+            });
+            cx.read(|cx| {
+                let review = review.read(cx);
+                assert_eq!(
+                    review.active_caret(),
+                    Some((TabId::Pr(0), Position::new(4, 0)))
+                );
+                assert!(!review.caret_is_selection(cx));
+            });
+            cx.simulate_keystrokes("space");
+            cx.read(|cx| {
+                let State::Ready(ready) = &review.read(cx).state else {
+                    unreachable!()
+                };
+                assert_eq!(ready.viewed(0), [false, true]);
+            });
+            assert!(
+                !requests
+                    .try_iter()
+                    .any(|request| matches!(request, Request::Definition { .. }))
+            );
+        }
+    }
+
+    #[gpui::test]
     fn stage4_key_fixes_navigation_and_selection(cx: &mut TestAppContext) {
         use crate::review::DiffView;
         use crate::review_progress::Hunks;
