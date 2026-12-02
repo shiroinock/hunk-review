@@ -301,6 +301,7 @@ pub(crate) fn missing_objects(error: &anyhow::Error) -> bool {
             "missing commit ",
             "unable to read tree ",
             "unable to read object ",
+            "unable to read sha1 file of ",
             "could not get object info",
             "not a valid object name ",
             "does not have all necessary objects",
@@ -876,6 +877,7 @@ mod tests {
             "fatal: unable to read tree abc",
             "fatal: git cat-file: could not get object info",
             "missing tree abc",
+            "error: unable to read sha1 file of src/a.ts (0123456789abcdef0123456789abcdef01234567)",
         ] {
             assert!(missing_objects(&anyhow::anyhow!("{message}")), "{message}");
         }
