@@ -272,6 +272,8 @@ impl Runner {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
+                    // The group can outlive its leader, even on a successful exit.
+                    kill_group(&mut child);
                     self.log(&command.label, status.code());
                     if status.success() {
                         return Ok(());
@@ -369,6 +371,7 @@ fn command_failure(label: &str, status: ExitStatus, stderr: &[u8]) -> anyhow::Er
 pub(crate) fn kill_group(child: &mut Child) {
     use rustix::process::{Pid, Signal, kill_process_group};
 
+    // The group may already be gone (ESRCH).
     let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
     let _ = child.wait();
 }
@@ -561,5 +564,57 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, "sh が失敗した(終わりのコード 3): token ghp_…");
+    }
+
+    #[test]
+    fn quiet_npm_kills_grandchildren_on_success_failure_and_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = Runner::with(None, &[], tmp.path().into(), None);
+        let npm = tmp.path().join("npm");
+        std::fs::write(
+            &npm,
+            r#"
+/bin/sh -c '/bin/sleep 10 & printf "%s\n" "$!" > "$1"' sh "$1" || exit 2
+case "$2" in
+    timeout) exec /bin/sleep 10 ;;
+    *) exit "$2" ;;
+esac
+"#,
+        )
+        .unwrap();
+
+        for (exit, expected_error) in [
+            ("0", None),
+            ("1", Some("npm ci が失敗した(終わりのコード 1)")),
+            ("timeout", Some("npm ci が時間切れ")),
+        ] {
+            let marker = tmp.path().join(exit);
+            let command = Command::new("npm ci", PathBuf::from("/bin/sh"))
+                .arg(&npm)
+                .arg(&marker)
+                .arg(exit);
+            let actual_error = runner
+                .run_quiet(&command, Duration::from_secs(2))
+                .err()
+                .map(|error| error.to_string());
+            assert_eq!(actual_error.as_deref(), expected_error);
+
+            let pid = std::fs::read_to_string(marker).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // A killed orphan may remain visible as a zombie until its new parent reaps it.
+                let output = std::process::Command::new("/bin/ps")
+                    .args(["-o", "stat=", "-p", pid.trim()])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8_lossy(&output.stdout);
+                assert!(output.stderr.is_empty(), "{output:?}");
+                if state.trim().is_empty() || state.trim_start().starts_with('Z') {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "grandchild survived npm {exit}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 }

@@ -115,9 +115,6 @@ fn dependency_definition(path: &str) -> bool {
             | ".tool-versions"
             | ".nvmrc"
             | ".node-version"
-            | "mise.toml"
-            | ".mise.toml"
-            | ".rtx.toml"
             | ".envrc"
             | "package.json"
             | "package-lock.json"
@@ -137,20 +134,23 @@ fn dependency_definition(path: &str) -> bool {
         || name.starts_with("gems.")
         || name.ends_with(".gemfile")
         || name.ends_with(".gemspec")
-        || ((name.starts_with("mise.") || name.starts_with(".mise.")) && name.ends_with(".toml"))
         || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
-        || (name.starts_with(".rubocop") && name.ends_with(".yml"))
+        || path.split('/').any(|part| {
+            part.starts_with("mise")
+                || part.starts_with(".mise")
+                || part.starts_with(".rtx")
+                || part.starts_with(".rubocop")
+                || part.starts_with(".standard")
+                || matches!(part, "rubocop" | ".streerc" | ".prototools" | ".proto")
+        })
         || dirs.split('/').any(|dir| {
-            matches!(dir, "gemfiles" | ".bundle" | ".mise" | ".ruby-lsp")
+            matches!(dir, "gemfiles" | ".bundle" | ".ruby-lsp")
                 || (dir == "ruby_lsp" && name == "addon.rb")
-                || (dir == "mise" && name == "config.toml")
         })
-        || Path::new(dirs).ancestors().any(|dir| {
-            dir.ends_with("vendor/cache")
-                || dir.ends_with("vendor/bundle")
-                || dir.ends_with(".config/mise")
-        })
+        || Path::new(dirs)
+            .ancestors()
+            .any(|dir| dir.ends_with("vendor/cache") || dir.ends_with("vendor/bundle"))
         || Path::new(&path).ancestors().any(|part| {
             TYPESCRIPT_SDK_DIRS
                 .iter()
@@ -193,6 +193,15 @@ mod tests {
             "pkg/JsConfig.base.JSON",
             ".rubocop.yml",
             "pkg/.RuBoCoP_todo.YML",
+            "pkg/.rubocop.yaml",
+            "pkg/.RUBOCOP/config.yml",
+            "pkg/.config/RUBOCOP/config.yml",
+            "pkg/.STANDARD.YML",
+            "pkg/.standard/config.yml",
+            "pkg/.STREERC",
+            "pkg/.PROTOtOOLS",
+            "pkg/.PROTO/tools/config.toml",
+            "pkg/.proto",
             "pkg/.pnp.cjs",
             "lib/.PNP.loader.MJS",
             "ruby_lsp/foo/addon.rb",
@@ -215,9 +224,19 @@ mod tests {
             "pkg/.config/mise.toml",
             "pkg/.CONFIG/MISE/conf.d/production.toml",
             "pkg/MISE/config.toml",
+            "pkg/MISE/config.production.toml",
             "mise/sub/config.toml",
             "pkg/.RTX.toml",
+            "pkg/.RTX.local.toml",
+            "pkg/.rtx-cache/tools/file",
             "sub/.MISE/tasks/setup",
+            "pkg/.mise-other/tasks/setup",
+            "pkg/.config/mise-other/tasks/setup",
+            "pkg/.config-other/mise/tasks/setup",
+            "pkg/mise-other/config.toml",
+            "pkg/mise/other.toml",
+            "pkg/mise.production.json",
+            "docs/mise-en-place.md",
             "pkg/.envrc",
             "node_modules/typescript/lib/tsserver.js",
             "pkg/NODE_MODULES/plugin/index.js",
@@ -240,13 +259,9 @@ mod tests {
                     "src/node_modules.ts".into(),
                     "pkg/.vscode/pnpify-other/index.js".into(),
                     ".vscode/settings.json".into(),
-                    "pkg/.mise-other/tasks/setup".into(),
-                    "pkg/.config/mise-other/tasks/setup".into(),
-                    "pkg/.config-other/mise/tasks/setup".into(),
-                    "pkg/mise-other/config.toml".into(),
-                    "pkg/mise/other.toml".into(),
-                    "pkg/mise.production.json".into(),
                     "pkg/not-mise.production.toml".into(),
+                    "docs/rubocop.md".into(),
+                    "pkg/.proto-other/binary".into(),
                     "pkg/.bundle-other/plugin/index".into(),
                     "pkg/gemfiles-other/dependencies.rb".into(),
                     "pkg/vendor/cache-other/library.gem".into(),
