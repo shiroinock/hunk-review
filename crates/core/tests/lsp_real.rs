@@ -110,11 +110,10 @@ impl Real {
         // ruby-lsp refuses to start without a Gemfile.lock, and a PR's repo commits one.
         let locked = std::process::Command::new(&bundle)
             .args(["lock", "--local"])
-            .env_remove("BUNDLE_GEMFILE")
-            .env_remove("BUNDLE_PATH")
-            .env_remove("BUNDLE_APP_CONFIG")
-            .env_remove("BUNDLE_WITH")
-            .env_remove("BUNDLE_WITHOUT")
+            .env_clear()
+            .envs(std::env::vars().filter(|(name, _)| {
+                !name.starts_with("BUNDLE_") && name != "RUBYOPT" && name != "RUBYLIB"
+            }))
             .current_dir(&real.worktree)
             .output()
             .unwrap();

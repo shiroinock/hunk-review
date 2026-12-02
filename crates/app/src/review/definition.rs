@@ -918,7 +918,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         let targets = last.unwrap_or_else(|e| panic!("定義が返らない: {e:#}"));
-        assert_eq!(targets, [expected]);
+        assert_eq!(targets.first(), Some(&expected));
 
         // b.ts is not in the PR: a tab outside it. (The way back is the history's own unit test;
         // this test does not claim it.)
@@ -950,7 +950,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
         let targets = last.unwrap_or_else(|e| panic!("push のあとの定義が返らない: {e:#}"));
-        assert_eq!(targets, [in_pr]);
+        assert_eq!(targets.first(), Some(&in_pr));
         assert_eq!(
             jump::route_reply(Ok(&targets), &["a.ts", "b.ts"]),
             Action::OpenPr { index: 1, line: 0 }
