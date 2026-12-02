@@ -7,7 +7,6 @@
   makeWrapper,
   git,
   gh,
-  bash,
   ruby-lsp,
   typescript-language-server,
   typescript_5,
@@ -61,7 +60,6 @@ rustPlatform.buildRustPackage {
   ++ lib.optionals stdenv.hostPlatform.isLinux [ rustPlatform.bindgenHook ];
   buildInputs = lib.optionals stdenv.hostPlatform.isLinux linuxLibs;
   nativeCheckInputs = [
-    bash
     git
     typescript-language-server
     typescript_5

@@ -5,8 +5,8 @@
 //! - The `PATH` the children get (and the one programs are looked up in) has no empty or
 //!   relative entries and nothing inside the cache, where the PR's code is checked out, so a
 //!   `#!/usr/bin/env node` cannot pick a `bin/node` from the PR.
-//! - A program is found once and started by its absolute path; one that resolves into the
-//!   cache is refused.
+//! - A program is found once and started by its absolute path. Executables in excluded
+//!   directories, including the cache and the PR worktree, are refused.
 //! - The working directory is fixed (an empty directory unless the caller names one).
 //! - The log keeps only the command's name and its exit code; error text shown to the user has
 //!   anything shaped like a GitHub token masked.
@@ -145,7 +145,7 @@ impl Runner {
         &self.empty
     }
 
-    /// Adds directories that must be kept out of this child's executable search path.
+    /// Excludes directories from executable lookup and rejects explicit paths inside them.
     pub(crate) fn excluding(&self, dirs: &[PathBuf]) -> Self {
         let mut runner = self.clone();
         runner.forbidden.extend(dirs.iter().map(|p| canonical(p)));
@@ -154,7 +154,7 @@ impl Runner {
     }
 
     /// `program` as an absolute path: a name is looked up in the cleaned `PATH`, a path must
-    /// already be absolute. Refused when it is (or links to) something inside the cache.
+    /// already be absolute. Refuses paths into excluded directories, including symlinks.
     pub fn resolve(&self, program: &str) -> Result<PathBuf> {
         let found = if program.contains('/') {
             let path = PathBuf::from(program);
@@ -178,7 +178,7 @@ impl Runner {
                 || real.starts_with(f)
                 || parent.as_ref().is_some_and(|p| p.starts_with(f))
         }) {
-            bail!("{program}: キャッシュの中のものは起こさない");
+            bail!("{program}: worktree やキャッシュの中のものは起こさない");
         }
         Ok(found)
     }
@@ -513,7 +513,10 @@ mod tests {
             None,
         );
         assert_eq!(runner.resolve("tool").unwrap(), good);
-        assert!(runner.resolve("node").is_err());
+        assert_eq!(
+            runner.resolve("node").unwrap_err().to_string(),
+            "node: worktree やキャッシュの中のものは起こさない",
+        );
         assert!(runner.resolve(evil.to_str().unwrap()).is_err());
         assert!(runner.resolve("bin/tool").is_err());
         assert!(runner.resolve("missing").is_err());

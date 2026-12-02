@@ -1,7 +1,7 @@
 //! Language-server lifetimes and definition over real pipes.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use hunk_review_core::config::{Config, Dirs};
@@ -87,9 +87,8 @@ impl Fixture {
     }
 
     fn script(&self, name: &str, text: &str) {
-        let shell = self.runner.resolve("bash").expect("試験用の bash が無い");
         let script = self.bin.join(name);
-        fs::write(&script, format!("#!{}\n{text}", shell.display())).unwrap();
+        fs::write(&script, format!("#!/bin/sh\n{text}")).unwrap();
         fs::set_permissions(script, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -116,16 +115,19 @@ send() {{
   printf 'Content-Length: %s\r\n\r\n%s' "${{#1}}" "$1"
 }}
 definitions=0
+cr=$(printf '\r')
 while IFS= read -r header; do
-  [[ "$header" == 'Content-Length: '* ]] || exit 2
-  count=${{header#Content-Length: }}
-  count=${{count%$'\r'}}
+  case "$header" in
+    'Content-Length: '*) count=${{header#Content-Length: }} ;;
+    *) exit 2 ;;
+  esac
+  count=${{count%"$cr"}}
   IFS= read -r separator || exit 2
-  IFS= read -r -n "$count" body || exit 2
+  # Single-byte reads keep the next frame in the pipe, even if reads are short.
+  body=$(dd bs=1 count="$count" 2>/dev/null) || exit 2
   printf '%s\n' "$body" >> {log}
-  if [[ "$body" =~ \"id\":([0-9]+) ]]; then
-    id=${{BASH_REMATCH[1]}}
-  fi
+  id=${{body#*'"id":'}}
+  id=${{id%%[!0-9]*}}
   case "$body" in
     *'"method":"initialize"'*)
       send '{{"jsonrpc":"2.0","id":"configuration","method":"workspace/configuration","params":{{"items":[{{}}]}}}}'
@@ -134,7 +136,7 @@ while IFS= read -r header; do
       ;;
     *'"method":"textDocument/definition"'*)
       definitions=$((definitions + 1))
-      if [[ $definitions == 1 ]]; then
+      if [ "$definitions" -eq 1 ]; then
         {on_first_definition}
       fi
       result={result}
@@ -403,6 +405,81 @@ fn npm_runs_only_for_trusted_typescript_and_when_the_lock_changes() {
 }
 
 #[test]
+fn npm_stamps_the_shrinkwrap_even_without_a_package_lock() {
+    let f = Fixture::new();
+    f.write("a.ts", "let a = 0;\n");
+    f.write("package.json", "{}");
+    f.write("npm-shrinkwrap.json", "{}");
+    f.server("typescript-language-server", None, ":", ":");
+    let npm = f.log_path("npm");
+    f.script(
+        "npm",
+        &format!("printf 'install\\n' >> {}", quote(&npm.to_string_lossy())),
+    );
+
+    let input = f.input(true, false, &[]);
+    let mut manager = f.manager(&input);
+    manager.did_open("a.ts").unwrap();
+    let stamp = f.worktree.join("node_modules/.hunk-review-lock");
+    assert_eq!(
+        fs::read_to_string(&stamp).unwrap().trim_end(),
+        "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+    );
+    assert_eq!(fs::read_to_string(&npm).unwrap(), "install\n");
+
+    // npm still uses the shrinkwrap when a package lock is also present.
+    f.write("package-lock.json", "{\"lockfileVersion\":3}");
+    manager.commit_retrust(&input);
+    manager.did_open("a.ts").unwrap();
+    assert_eq!(fs::read_to_string(&npm).unwrap(), "install\n");
+
+    f.write("npm-shrinkwrap.json", "{\"lockfileVersion\":3}");
+    manager.commit_retrust(&input);
+    manager.did_open("a.ts").unwrap();
+    assert_eq!(fs::read_to_string(npm).unwrap(), "install\ninstall\n");
+}
+
+#[test]
+fn failed_dependency_refresh_stops_typescript_and_retries_on_the_next_request() {
+    let f = Fixture::new();
+    f.write("a.ts", "let a = 0;\n");
+    f.write("package.json", "{}");
+    f.write("package-lock.json", "{}");
+    f.server("typescript-language-server", None, ":", ":");
+    f.script("npm", ":");
+    let input = f.input(true, false, &[]);
+    let mut manager = f.manager(&input);
+    manager.did_open("a.ts").unwrap();
+    assert_eq!(manager.status(Language::TypeScript), Status::Ready);
+
+    let modules = f.worktree.join("node_modules");
+    fs::remove_dir_all(&modules).unwrap();
+    symlink(f.tmp.path(), &modules).unwrap();
+    assert_eq!(manager.retrust(&input), Transition::Unchanged);
+    manager.commit_retrust(&input);
+    let error = manager.did_open("a.ts").unwrap_err().to_string();
+    assert_eq!(error, "node_modules は実体のディレクトリが必要");
+    assert_eq!(manager.status(Language::TypeScript), Status::Failed(error));
+    let server = f.log_path("typescript-language-server");
+    assert!(
+        fs::read_to_string(&server)
+            .unwrap()
+            .contains(r#""method":"exit""#)
+    );
+
+    fs::remove_file(&modules).unwrap();
+    assert!(manager.definition("a.ts", 0, 4).unwrap().is_empty());
+    assert_eq!(manager.status(Language::TypeScript), Status::Ready);
+    assert_eq!(
+        fs::read_to_string(server)
+            .unwrap()
+            .matches("start:")
+            .count(),
+        2,
+    );
+}
+
+#[test]
 fn trusted_lock_change_stops_typescript_before_npm_and_selects_the_new_sdk() {
     let f = Fixture::new();
     f.write("a.ts", "let a = 0;\n");
@@ -417,9 +494,12 @@ fn trusted_lock_change_stops_typescript_before_npm_and_selects_the_new_sdk() {
         "npm",
         &format!(
             r#"
-if [[ -f {npm} ]]; then
+if [ -f {npm} ]; then
   while IFS= read -r packet; do last=$packet; done < {server}
-  [[ "$last" == *'"method":"exit"'* ]] || exit 1
+  case "$last" in
+    *'"method":"exit"'*) ;;
+    *) exit 1 ;;
+  esac
   printf '// installed\n' > {sdk}
 fi
 printf 'install\n' >> {npm}
@@ -480,7 +560,7 @@ fn failed_npm_is_retried_on_the_next_definition() {
         "npm",
         &format!(
             r#"
-if [[ ! -f {log} ]]; then
+if [ ! -f {log} ]; then
   printf 'failed\n' >> {log}
   printf '%s\n' 'discarded line' 'line 2' 'line 3' 'line 4' 'line 5' 'line 6' 'npm error invalid lock ghp_fake_token' >&2
   exit 1
@@ -516,7 +596,7 @@ fn failed_initialize_is_retried_once_on_the_next_definition() {
         f.write("a.rb", "foo\n");
         let marker = f.log_path("initialize-failure");
         let fail_once = format!(
-            "if [[ ! -f {marker} ]]; then : > {marker}; exit 1; fi",
+            "if [ ! -f {marker} ]; then : > {marker}; exit 1; fi",
             marker = quote(&marker.to_string_lossy()),
         );
         let before = if recovers {
@@ -571,7 +651,13 @@ fn a_trusted_pr_cannot_supply_the_server_executable() {
     fs::copy(f.bin.join("ruby-lsp"), &program).unwrap();
     f.config.lsp.ruby.command = vec![program.to_string_lossy().into_owned()];
     let mut manager = f.manager(&f.input(true, false, &[]));
-    assert!(manager.definition("a.rb", 0, 0).is_err());
+    assert_eq!(
+        manager.definition("a.rb", 0, 0).unwrap_err().to_string(),
+        format!(
+            "{}: worktree やキャッシュの中のものは起こさない",
+            program.display(),
+        ),
+    );
     assert!(matches!(manager.status(Language::Ruby), Status::Failed(_)));
     assert!(!f.log_path("ruby-lsp").exists());
 }
@@ -593,6 +679,36 @@ fn crashed_server_restarts_once_on_a_later_request() {
             .count(),
         2
     );
+}
+
+#[test]
+fn external_tsserver_requires_the_typescript_package_name_when_a_workspace_sdk_exists() {
+    let mut f = Fixture::new();
+    f.write("a.ts", "let a = 0;\n");
+    fs::create_dir_all(f.worktree.join("node_modules/typescript/lib")).unwrap();
+    let package = f.tmp.path().join("sdk");
+    fs::create_dir_all(package.join("lib")).unwrap();
+    let tsserver = package.join("lib/tsserver.js");
+    fs::write(&tsserver, "").unwrap();
+    f.config.lsp.typescript.tsserver = Some(tsserver.to_string_lossy().into_owned());
+    f.server("typescript-language-server", None, ":", ":");
+    let manifest = package.join("package.json");
+    let mut manager = f.manager(&f.input(false, false, &[]));
+    for metadata in [
+        r#"{"version":"5.9.3"}"#,
+        r#"{"name":"other","version":"5.9.3"}"#,
+    ] {
+        fs::write(&manifest, metadata).unwrap();
+        assert_eq!(
+            manager.did_open("a.ts").unwrap_err().to_string(),
+            "外の有効な tsserver.js が必要",
+        );
+    }
+    assert!(!f.log_path("typescript-language-server").exists());
+
+    fs::write(manifest, r#"{"name":"typescript","version":"5.9.3"}"#).unwrap();
+    manager.did_open("a.ts").unwrap();
+    assert_eq!(manager.status(Language::TypeScript), Status::Ready);
 }
 
 #[test]

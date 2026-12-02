@@ -46,10 +46,17 @@ pub(super) fn ensure_node_modules_with(
     dirs: &Dirs,
     before_install: impl FnOnce(),
 ) -> Result<()> {
-    let lock = worktree.join("package-lock.json");
-    if !worktree.join("package.json").is_file() || !lock.is_file() {
+    if !worktree.join("package.json").is_file() {
         return Ok(());
     }
+    // npm ci prefers the shrinkwrap when both lockfiles exist.
+    let Some(lock) = ["npm-shrinkwrap.json", "package-lock.json"]
+        .into_iter()
+        .map(|name| worktree.join(name))
+        .find(|path| path.is_file())
+    else {
+        return Ok(());
+    };
     let lock_bytes = fs::read(&lock).with_context(|| format!("{} を読めない", lock.display()))?;
     let mut hash = String::with_capacity(64);
     for byte in Sha256::digest(&lock_bytes) {

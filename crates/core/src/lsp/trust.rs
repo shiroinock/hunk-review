@@ -111,9 +111,6 @@ fn dependency_definition(path: &str) -> bool {
     matches!(
         name,
         "gemfile"
-            | "gemfile.lock"
-            | "gems.rb"
-            | "gems.locked"
             | ".ruby-version"
             | ".tool-versions"
             | ".nvmrc"
@@ -135,12 +132,15 @@ fn dependency_definition(path: &str) -> bool {
             | ".pnp.cjs"
             | ".pnp.loader.mjs"
             | ".solargraph.yml"
-    ) || name.ends_with(".gemspec")
+    ) || name.starts_with("gemfile.")
+        || name.starts_with("gems.")
+        || name.ends_with(".gemfile")
+        || name.ends_with(".gemspec")
         || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
         || (name.starts_with(".rubocop") && name.ends_with(".yml"))
         || dirs.split('/').any(|dir| {
-            matches!(dir, ".bundle" | ".mise" | ".ruby-lsp")
+            matches!(dir, "gemfiles" | ".bundle" | ".mise" | ".ruby-lsp")
                 || (dir == "ruby_lsp" && name == "addon.rb")
         })
         || Path::new(dirs)
@@ -174,6 +174,13 @@ mod tests {
         input.is_cross_repository = false;
         for path in [
             "Gemfile",
+            "Gemfile.lock",
+            "pkg/GemFILE.common",
+            "pkg/test.GEMFILE",
+            "gems.rb",
+            "gems.locked",
+            "pkg/GEMS.common",
+            "pkg/Gemfiles/ci/dependencies.rb",
             "x/pACKAGE-lock.JSON",
             "foo/bar.gemspec",
             "tsconfig.base.json",
@@ -221,6 +228,7 @@ mod tests {
                     ".vscode/settings.json".into(),
                     "pkg/.mise-other/tasks/setup".into(),
                     "pkg/.bundle-other/plugin/index".into(),
+                    "pkg/gemfiles-other/dependencies.rb".into(),
                     "pkg/vendor/cache-other/library.gem".into(),
                     "pkg/vendor/other/bundle/library.rb".into(),
                 ],

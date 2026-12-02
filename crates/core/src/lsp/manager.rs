@@ -300,13 +300,11 @@ impl LspManager {
                 start = true;
             });
             if let Err(error) = result {
-                if start {
-                    *slot = Slot::Retry {
-                        message: redact(&format!("{error:#}")),
-                        restarted: restart,
-                        retrying_start: false,
-                    };
-                }
+                *slot = Slot::Retry {
+                    message: redact(&format!("{error:#}")),
+                    restarted: restart,
+                    retrying_start: false,
+                };
                 return Err(error);
             }
         }
@@ -462,6 +460,7 @@ fn valid_typescript(path: &Path) -> bool {
         .and_then(Path::parent)
         .and_then(|package| fs::read(package.join("package.json")).ok())
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|package| package["name"].as_str() == Some("typescript"))
         .and_then(|package| {
             let version = package["version"].as_str()?;
             let mut parts = version.split('.');
