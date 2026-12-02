@@ -571,12 +571,15 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let runner = Runner::with(None, &[], tmp.path().into(), None);
         let npm = tmp.path().join("npm");
+        // The grandchild beats a counter into a file; a killed one stops (no `ps` needed, which
+        // the Nix sandbox does not allow).
         std::fs::write(
             &npm,
             r#"
-/bin/sh -c '/bin/sleep 10 & printf "%s\n" "$!" > "$1"' sh "$1" || exit 2
+/bin/sh -c 'n=0; while :; do n=$((n+1)); echo $n > "$1"; done' sh "$1" &
+while [ ! -s "$1" ]; do :; done
 case "$2" in
-    timeout) exec /bin/sleep 10 ;;
+    timeout) while :; do :; done ;;
     *) exit "$2" ;;
 esac
 "#,
@@ -599,22 +602,11 @@ esac
                 .map(|error| error.to_string());
             assert_eq!(actual_error.as_deref(), expected_error);
 
-            let pid = std::fs::read_to_string(marker).unwrap();
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                // A killed orphan may remain visible as a zombie until its new parent reaps it.
-                let output = std::process::Command::new("/bin/ps")
-                    .args(["-o", "stat=", "-p", pid.trim()])
-                    .output()
-                    .unwrap();
-                let state = String::from_utf8_lossy(&output.stdout);
-                assert!(output.stderr.is_empty(), "{output:?}");
-                if state.trim().is_empty() || state.trim_start().starts_with('Z') {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "grandchild survived npm {exit}");
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            std::thread::sleep(Duration::from_millis(200));
+            let before = std::fs::read_to_string(&marker).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            let after = std::fs::read_to_string(&marker).unwrap();
+            assert_eq!(before, after, "grandchild survived npm {exit}");
         }
     }
 }
