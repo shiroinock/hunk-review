@@ -110,10 +110,14 @@ fn prepare(
     };
     let path = Repo::path(&cx.dirs, pr);
     Repo::cache_exists(&cx.dirs, &path)?;
-    let _cache = Repo::cache_lock(&path)?;
-    let repo = Repo::ensure(&cx.runner, &cx.git, &path)?;
     let alternate = cx.config.clones.get(&pr.repo_arg()).map(PathBuf::as_path);
-    let (info, merge_base, files) = fetch_diff(cx, pr, &repo, via, alternate, &worktree)
+    let repo = {
+        let _cache = Repo::cache_lock(&path)?;
+        let repo = Repo::ensure(&cx.runner, &cx.git, &path)?;
+        repo.configure_alternate(&cx.runner, &cx.git, pr, alternate, &worktree)?;
+        repo
+    };
+    let (info, merge_base, files) = fetch_diff(cx, pr, &repo, via)
         .map_err(|error| repo.explain_missing(&cx.runner, &worktree, error))?;
     Ok(Opened {
         pr: pr.clone(),
@@ -131,21 +135,21 @@ fn fetch_diff(
     pr: &PrRef,
     repo: &Repo,
     via: FetchVia<'_>,
-    alternate: Option<&Path>,
-    worktree: &Path,
 ) -> Result<(PrInfo, String, Vec<FileChange>)> {
     // A push between gh's answer and the fetch leaves the fetched head past gh's: ask again once.
     let mut info = cx.gh.pr_view(&cx.runner, pr)?;
     for attempt in 0..2 {
-        repo.configure_alternate(&cx.runner, &cx.git, pr, alternate, worktree)?;
-        repo.fetch(
-            &cx.runner,
-            &cx.git,
-            &pr.https_url(),
-            pr.number,
-            &info.base_ref_name,
-            via.clone(),
-        )?;
+        {
+            let _cache = Repo::cache_lock(&repo.git_dir)?;
+            repo.fetch(
+                &cx.runner,
+                &cx.git,
+                &pr.https_url(),
+                pr.number,
+                &info.base_ref_name,
+                via.clone(),
+            )?;
+        }
         match repo.check_fetched(&cx.runner, &cx.git, &info) {
             Ok(()) => break,
             Err(e) if attempt == 1 || missing_objects(&e) => return Err(e),
@@ -160,7 +164,7 @@ fn fetch_diff(
 
 /// 信頼を再判定してから、新しい head を作業ツリーに置く。
 pub fn open_checkout(cx: &Context, opened: &Opened) -> Result<()> {
-    let _cache = Repo::cache_lock(&opened.repo.git_dir)?;
+    let cache = Repo::cache_lock(&opened.repo.git_dir)?;
     opened
         .repo
         .worktree(
@@ -175,6 +179,7 @@ pub fn open_checkout(cx: &Context, opened: &Opened) -> Result<()> {
                 .repo
                 .explain_missing(&cx.runner, &opened.worktree, error)
         })?;
+    drop(cache);
     opened.lease.opened(&cx.runner);
     Ok(())
 }

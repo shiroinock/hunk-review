@@ -146,11 +146,11 @@ pub fn remote_matches(url: &str, host: &str, owner: &str, repo: &str) -> bool {
             parsed.host_str().unwrap_or_default(),
             parsed.path().trim_start_matches('/'),
         )
-    } else if let Some((remote_host, path)) = url
-        .strip_prefix("git@")
-        .and_then(|rest| rest.split_once(':'))
-    {
-        (remote_host, path)
+    } else if let Some((remote_host, path)) = url.split_once(':') {
+        (
+            remote_host.strip_prefix("git@").unwrap_or(remote_host),
+            path,
+        )
     } else {
         return false;
     };

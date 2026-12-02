@@ -416,6 +416,140 @@ esac
 }
 
 #[test]
+fn stage4_cache_lock_leaves_gh_unlocked_and_checks_clone_once_on_retry() {
+    use std::fs::{self, File};
+    use std::time::{Duration, Instant};
+
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (context, local) = clone_session(&f, &pr);
+    fixture_git(
+        &local,
+        &["remote", "set-url", "origin", "EXAMPLE.COM:O/R.git"],
+    );
+    let dir = f._tmp.path();
+    let facts = fs::read_to_string(dir.join("facts.json")).unwrap();
+    write(
+        dir,
+        "old-facts.json",
+        facts.replace(&f.info.head_ref_oid, &f.info.base_ref_oid),
+    );
+    write(
+        dir,
+        "fake-gh",
+        format!(
+            r#"#!/bin/sh
+cd "{}" || exit 1
+if [ -f first-view ]; then
+  turn=second
+  facts=facts.json
+else
+  turn=first
+  facts=old-facts.json
+fi
+: > "$turn-view"
+i=0
+while [ "$i" -lt 500 ]; do
+  [ -f "allow-$turn" ] && exec /bin/cat "$facts"
+  /bin/sleep 0.01
+  i=$((i + 1))
+done
+exit 1
+"#,
+            dir.display(),
+        ),
+    );
+    let git_dir = Repo::path(&f.dirs, &pr);
+    let cache_lock = git_dir.with_extension("git.lock");
+    let thread = std::thread::spawn(move || open(&context, &pr));
+    let mut observed = Vec::new();
+    for turn in ["first", "second"] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join(format!("{turn}-view")).is_file() {
+            assert!(Instant::now() < deadline, "{turn} gh pr view が来ない");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let held = File::open(&cache_lock).unwrap().try_lock();
+        observed.push(held);
+        write(dir, &format!("allow-{turn}"), b"");
+    }
+    let opened = thread.join().unwrap().unwrap();
+    assert!(observed.into_iter().all(|lock| lock.is_ok()));
+    assert!(git_dir.join("objects/info/alternates").is_file());
+    assert_eq!(opened.info.head_ref_oid, f.info.head_ref_oid);
+    let log = fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert_eq!(log.matches(" git remote ").count(), 1);
+    assert_eq!(log.matches(" git fetch ").count(), 2);
+}
+
+#[test]
+fn stage4_cache_lock_serializes_cleanup_after_taking_worktree_lease() {
+    use std::fs::File;
+    use std::time::{Duration, Instant, SystemTime};
+
+    use hunk_review_core::cleanup::{RunOptions, run};
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (context, _) = clone_session(&f, &pr);
+    let opened = open(&context, &pr).unwrap();
+    let worktree = opened.worktree.clone();
+    let cache_lock = File::open(opened.repo.git_dir.with_extension("git.lock")).unwrap();
+    let lease = File::open(worktree.with_extension("lock")).unwrap();
+    drop(opened);
+    let now = SystemTime::now();
+    lease
+        .set_modified(now - Duration::from_secs(31 * 86_400))
+        .unwrap();
+    cache_lock.try_lock().unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let candidate = worktree.clone();
+    let cleaning = std::thread::spawn(move || {
+        while candidate.is_dir() && Instant::now() < deadline {
+            run(
+                &context.dirs,
+                &context.config.cleanup,
+                &context.runner,
+                &context.git,
+                None,
+                RunOptions {
+                    now,
+                    dry_run: false,
+                },
+                |_, _| {},
+            )
+            .unwrap();
+            // 試験側が lease を確かめている瞬間に飛ばされた場合だけ、試し直す。
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    loop {
+        match lease.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => break,
+            Ok(()) => lease.unlock().unwrap(),
+            Err(error) => panic!("{error}"),
+        }
+        assert!(
+            !cleaning.is_finished(),
+            "掃除が cache lock を待たずに終わった"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "掃除が worktree の lease を取らない"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(worktree.is_dir());
+    cache_lock.unlock().unwrap();
+    cleaning.join().unwrap();
+    assert!(!worktree.exists());
+}
+
+#[test]
 fn stage4_rejects_new_partial_clone_when_cache_already_borrows_objects() {
     use hunk_review_core::session::open;
 

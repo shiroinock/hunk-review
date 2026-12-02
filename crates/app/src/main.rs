@@ -166,7 +166,13 @@ fn clean(dirs: &Dirs, config: &Config, dry_run: bool) -> anyhow::Result<()> {
     let runner = Runner::new(dirs)?;
     let git = Git::new(&runner)?;
     let gh = if config.cleanup.closed {
-        Gh::new(&runner, &config.gh.wrapper).ok()
+        match Gh::new(&runner, &config.gh.wrapper) {
+            Ok(gh) => Some(gh),
+            Err(error) => {
+                eprintln!("閉じた PR の掃除を飛ばす ({error:#})");
+                None
+            }
+        }
     } else {
         None
     };
