@@ -9,6 +9,9 @@
 //! $XDG_CACHE_HOME/hunk-review. Log and marks: $XDG_STATE_HOME/hunk-review.
 mod capture;
 mod diff_mode;
+mod history;
+mod jump;
+mod lsp_worker;
 mod review;
 mod review_progress;
 mod scroll_anchor;
@@ -122,6 +125,10 @@ fn setup() -> Result<(Arc<Context>, PrRef, ThemeSetting, Option<capture::Options
 }
 
 fn main() {
+    if let Err(error) = lsp_worker::install_signals() {
+        eprintln!("シグナルの準備失敗: {error:#}");
+        std::process::exit(2);
+    }
     let (context, pr, theme, capture) = match setup() {
         Ok(s) => s,
         Err(message) => {
@@ -130,6 +137,11 @@ fn main() {
         }
     };
     gpui_platform::application().run(move |cx: &mut App| {
+        cx.on_app_quit(|_| {
+            lsp_worker::shutdown_all();
+            std::future::ready(())
+        })
+        .detach();
         lievre_gpui::ui::load_fonts(cx);
         lievre_gpui::ui::code_view::init(cx);
         let mode = theme.resolve(is_dark(cx.window_appearance()));
@@ -150,7 +162,7 @@ fn main() {
             },
             move |window, cx| {
                 follow_appearance(window, theme);
-                cx.new(|cx| Review::new(context, pr, cx))
+                cx.new(|cx| Review::new(context, pr, true, cx))
             },
         )
         .expect("窓を開けない");

@@ -33,6 +33,7 @@ pub struct Client {
     outgoing: Sender<Value>,
     replies: Receiver<Result<Value>>,
     connected: Arc<AtomicBool>,
+    stop: Option<Arc<AtomicBool>>,
     next_id: u64,
     initialized: bool,
     stopped: bool,
@@ -127,6 +128,7 @@ impl Client {
             outgoing,
             replies,
             connected,
+            stop: runner.stop_flag(),
             next_id: 0,
             initialized: false,
             stopped: false,
@@ -255,17 +257,25 @@ impl Client {
         self.send(packet)?;
         loop {
             let now = Instant::now();
-            let received = if now < deadline {
-                self.replies.recv_timeout(deadline - now)
+            // 終了要求が来ても、shutdown 自体には応答を待つ時間を与える。
+            let stop = self.stop.as_ref().filter(|_| method != "shutdown");
+            if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
+                bail!("LSP は終了中");
+            }
+            let left = deadline.saturating_duration_since(now);
+            if left.is_zero() {
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
+                bail!("LSP {method} が時間切れ");
+            }
+            let wait = if stop.is_some() {
+                left.min(Duration::from_millis(50))
             } else {
-                Err(mpsc::RecvTimeoutError::Timeout)
+                left
             };
-            let reply = match received {
+            let reply = match self.replies.recv_timeout(wait) {
                 Ok(reply) => reply?,
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    let _ = self.notify("$/cancelRequest", json!({ "id": id }));
-                    bail!("LSP {method} が時間切れ");
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("言語サーバーが終了した"),
             };
             if reply.get("id").and_then(Value::as_u64) != Some(id) {

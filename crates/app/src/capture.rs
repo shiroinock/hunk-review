@@ -69,7 +69,7 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
     };
     let handle = cx
         .open_window(options, move |_, cx| {
-            cx.new(|cx| Review::new(session, pr, cx))
+            cx.new(|cx| Review::new(session, pr, false, cx))
         })
         .expect("窓を開けない");
     let any: gpui::AnyWindowHandle = handle.into();
@@ -122,6 +122,7 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
         });
         let count = count.unwrap_or_else(|error| {
             eprintln!("{error}");
+            crate::lsp_worker::shutdown_all();
             std::process::exit(2);
         });
         for i in 0..count {

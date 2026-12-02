@@ -1,12 +1,14 @@
 //! The window: the PR's files on the left (lievre's FileList), the open files as tabs (Tabs),
 //! and the selected file's whole diff on the right, in one or two columns.
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, App, AppContext, Context, Entity, IntoElement, ParentElement, Render, SharedString,
-    Styled, Subscription, UniformListScrollHandle, Window, div, px,
+    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, Styled, Subscription, UniformListScrollHandle, Window, div, px,
 };
 use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
 use hunk_review_core::marks::{MarkTarget, Marks, Progress};
@@ -19,17 +21,23 @@ use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
 use lievre_gpui::ui::segmented::SegmentedControl;
-use lievre_gpui::ui::split::{SplitDiff, SplitDiffEvent};
+use lievre_gpui::ui::split::{Side, SplitDiff, SplitDiffEvent};
 use lievre_gpui::ui::tabs::{Tab, Tabs};
 use lievre_gpui::ui::text::{Heading, HeadingSize};
 use lievre_gpui::ui::unified::{UnifiedDiff, UnifiedDiffEvent};
 use lievre_gpui::ui::{ActiveTheme, hsla, mono, sans};
 
 use crate::diff_mode::{self, DiffMode};
+use crate::history::{JumpHistory, TabId};
+use crate::jump::{self, BannerSpec};
+use crate::lsp_worker::{self, CheckoutTrust, Worker};
 use crate::review_progress::{
     FileProgress, Hunks, mark_target, pending_order, restore_tabs, total_label,
 };
 use crate::scroll_anchor::ScrollAnchor;
+
+mod definition;
+use definition::{OutsideTab, PrScroll, Press, QueuedLsp, invalidate_on_tab_change};
 
 #[derive(Clone)]
 pub enum DiffView {
@@ -53,16 +61,38 @@ impl DiffView {
     }
 
     fn scroll_anchor(&self, cx: &App) -> ScrollAnchor {
+        ScrollAnchor::new(&self.diff(cx).rows, self.top_diff_row(cx))
+    }
+
+    fn diff<'a>(&self, cx: &'a App) -> &'a FileDiff {
         match self {
-            Self::Unified(view) => {
-                let view = view.read(cx);
-                ScrollAnchor::new(&view.diff().rows, top_row(&view.scroll))
-            }
+            Self::Unified(view) => view.read(cx).diff(),
+            Self::Split(view) => view.read(cx).diff(),
+        }
+    }
+
+    fn top_diff_row(&self, cx: &App) -> usize {
+        match self {
+            Self::Unified(view) => top_row(&view.read(cx).scroll),
             Self::Split(view) => {
                 let view = view.read(cx);
-                let top = split_top_to_diff_row(view.rows(), top_row(&view.scroll));
-                ScrollAnchor::new(&view.diff().rows, top)
+                split_top_to_diff_row(view.rows(), top_row(&view.scroll))
             }
+        }
+    }
+
+    fn scroll_to(&self, scroll: PrScroll, cx: &mut App) {
+        match self {
+            Self::Unified(view) => view.update(cx, |view, cx| {
+                if let Some(row) = scroll.row(view.diff()) {
+                    view.scroll_to_line(row, cx);
+                }
+            }),
+            Self::Split(view) => view.update(cx, |view, cx| {
+                if let Some(row) = scroll.row(view.diff()) {
+                    view.scroll_to_line(row, cx);
+                }
+            }),
         }
     }
 
@@ -148,6 +178,9 @@ pub struct Ready {
     /// The file shown (an index into `opened.files`).
     pub selected: Option<usize>,
     pub files: HashMap<usize, FileState>,
+    outside: Vec<OutsideTab>,
+    selected_outside: Option<PathBuf>,
+    jump_scroll: HashMap<usize, PrScroll>,
     scroll_anchors: HashMap<Vec<u8>, Arc<ScrollAnchor>>,
     progress: Vec<FileProgress>,
     scanning: bool,
@@ -219,6 +252,16 @@ pub struct Review {
     view_generation: u64,
     reloading: bool,
     reload_failed: bool,
+    worker: Option<Worker>,
+    lsp_enabled: bool,
+    queued_lsp: Vec<QueuedLsp>,
+    request_id: Arc<AtomicU64>,
+    checkout_trust: Arc<CheckoutTrust>,
+    presses: HashMap<TabId, Press>,
+    history: JumpHistory,
+    note: Option<BannerSpec>,
+    confirm_trust: bool,
+    trust_save_failed: bool,
     /// How long opening the PR took, and each file (read, laid out and colored), for --capture.
     pub timings: Vec<(String, Duration)>,
 }
@@ -310,7 +353,12 @@ pub fn file_diff(layout: &Layout, old: &Text, new: &Text) -> FileDiff {
 }
 
 impl Review {
-    pub fn new(session: Arc<Session>, pr: PrRef, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        session: Arc<Session>,
+        pr: PrRef,
+        lsp_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let this = Self {
             mode: diff_mode::load(&session.dirs.state.join("diff-mode")),
             session,
@@ -320,6 +368,16 @@ impl Review {
             view_generation: 0,
             reloading: false,
             reload_failed: false,
+            worker: None,
+            lsp_enabled,
+            queued_lsp: Vec::new(),
+            request_id: Arc::new(AtomicU64::new(0)),
+            checkout_trust: Arc::new(CheckoutTrust::default()),
+            presses: HashMap::new(),
+            history: JumpHistory::default(),
+            note: None,
+            confirm_trust: false,
+            trust_save_failed: false,
             timings: Vec::new(),
         };
         this.load(cx);
@@ -329,19 +387,71 @@ impl Review {
     fn load(&self, cx: &mut Context<Self>) {
         let session = self.session.clone();
         let pr = self.pr.clone();
+        let worker = self.worker.as_ref().map(Worker::reload_handle);
+        let prepare_only = worker.is_some();
         let start = Instant::now();
-        let task = cx
-            .background_executor()
-            .spawn(async move { session::open(&session, &pr) });
+        let checkout_session = session.clone();
+        let checkout_trust = self.checkout_trust.clone();
+        let task = cx.background_executor().spawn(async move {
+            if prepare_only {
+                session::open_prepare(&session, &pr)
+            } else {
+                session::open(&session, &pr)
+            }
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, restart_worker) = match (task.await, worker) {
+                (Ok(next), Some(worker)) => match worker.reload(&next).await {
+                    Some(result) => (result, false),
+                    None => {
+                        if this.update(cx, |_, _| ()).is_err() {
+                            return;
+                        }
+                        cx.background_executor()
+                            .spawn(async move {
+                                (
+                                    worker
+                                        .recover_checkout(&checkout_session, &next, &checkout_trust)
+                                        .map(|()| next),
+                                    true,
+                                )
+                            })
+                            .await
+                    }
+                },
+                (result, _) => (result, false),
+            };
             this.update(cx, |this, cx| {
                 this.timings.push(("PR を開く".into(), start.elapsed()));
                 this.reloading = false;
+                if restart_worker {
+                    this.worker = None;
+                }
+                let reloaded = result.is_ok();
                 match result {
                     Ok(opened) => {
+                        this.checkout_trust.clear();
+                        this.history.reload();
+                        this.presses.clear();
+                        this.confirm_trust = false;
+                        this.note = None;
                         let (tabs, selected, scroll_anchors) = match &mut this.state {
                             State::Ready(ready) => {
+                                let by_path: HashMap<_, _> = opened
+                                    .files
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, file)| (file.raw.path(), i))
+                                    .collect();
+                                this.history.remap_pr(|i| {
+                                    by_path.get(ready.opened.files.get(i)?.raw.path()).copied()
+                                });
+                                if let Some(worker) = &this.worker {
+                                    for tab in &ready.outside {
+                                        worker
+                                            .send(lsp_worker::Request::DidClose(tab.path.clone()));
+                                    }
+                                }
                                 let (tabs, selected) = restore_tabs(
                                     &ready.opened.files,
                                     &opened.files,
@@ -378,12 +488,16 @@ impl Review {
                             tabs,
                             selected,
                             files: HashMap::new(),
+                            outside: Vec::new(),
+                            selected_outside: None,
+                            jump_scroll: HashMap::new(),
                             scroll_anchors,
                             progress,
                             scanning: !order.is_empty(),
                             marks,
                             marks_error,
                         }));
+                        this.start_lsp(cx);
                         if let Some(selected) = selected {
                             this.open_file(selected, cx);
                         }
@@ -394,9 +508,22 @@ impl Review {
                     Err(e) if matches!(this.state, State::Ready(_)) => {
                         eprintln!("再読込失敗: {e:#}");
                         this.reload_failed = true;
+                        if restart_worker {
+                            this.start_lsp(cx);
+                        }
+                        if let State::Ready(ready) = &this.state {
+                            match (ready.active_tab(), &this.worker) {
+                                (Some(TabId::Pr(index)), _) => this.did_open_pr(index),
+                                (Some(TabId::Outside(path)), Some(worker)) => {
+                                    worker.send(lsp_worker::Request::DidOpen(path));
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                     Err(e) => this.state = State::Failed(format!("{e:#}").into()),
                 }
+                this.flush_queued_lsp(reloaded, cx);
                 cx.notify();
             })
             .ok();
@@ -469,6 +596,8 @@ impl Review {
         if !self.reloading {
             self.reloading = true;
             self.reload_failed = false;
+            self.request_id.fetch_add(1, Ordering::AcqRel);
+            self.clear_note(cx);
             self.load(cx);
             cx.notify();
         }
@@ -480,6 +609,8 @@ impl Review {
         }
         self.mode = mode;
         self.view_generation += 1;
+        self.presses
+            .retain(|tab, _| matches!(tab, TabId::Outside(_)));
         let path = self.session.dirs.state.join("diff-mode");
         if let Err(e) = diff_mode::save(&path, mode) {
             eprintln!("見せ方の保存失敗 ({}): {e}", path.display());
@@ -489,7 +620,9 @@ impl Review {
             let tabs = ready.tabs.clone();
             ready.scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
             ready.files.clear();
-            if let Some(selected) = ready.selected {
+            if ready.selected_outside.is_none()
+                && let Some(selected) = ready.selected
+            {
                 self.open_file(selected, cx);
             }
         }
@@ -498,18 +631,22 @@ impl Review {
 
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.clear_note(cx);
         let State::Ready(ready) = &mut self.state else {
             return;
         };
         if index >= ready.opened.files.len() {
             return;
         }
+        invalidate_on_tab_change(&self.request_id, ready.active_tab(), Some(TabId::Pr(index)));
         if !ready.tabs.contains(&index) {
             ready.tabs.push(index);
         }
         ready.selected = Some(index);
+        ready.selected_outside = None;
         cx.notify();
         if ready.files.contains_key(&index) {
+            self.did_open_pr(index);
             return;
         }
         ready.files.insert(index, FileState::Loading);
@@ -564,6 +701,7 @@ impl Review {
                 let State::Ready(ready) = &mut this.state else {
                     return;
                 };
+                let jump_scroll = ready.jump_scroll.remove(&index);
                 let state = match result {
                     Err(e) => FileState::Failed(format!("{e:#}").into()),
                     Ok(Loaded::Binary) => {
@@ -581,6 +719,7 @@ impl Review {
                             .scroll_anchors
                             .remove(ready.opened.files[index].raw.path());
                         let viewed = ready.viewed(index);
+                        let top = jump_scroll.and_then(|scroll| scroll.row(&diff)).or(top);
                         let save_viewed =
                             move |this: &mut Self,
                                   mark: Option<(usize, bool)>,
@@ -607,8 +746,42 @@ impl Review {
                                     view
                                 });
                                 let subscription =
-                                    cx.subscribe(&view, move |this, _, event, cx| {
-                                        save_viewed(this, unified_viewed(event), cx);
+                                    cx.subscribe(&view, move |this, view, event, cx| {
+                                        if this.generation != generation
+                                            || this.view_generation != view_generation
+                                        {
+                                            return;
+                                        }
+                                        if let UnifiedDiffEvent::Pressed {
+                                            position,
+                                            new,
+                                            modifiers,
+                                            ..
+                                        } = event
+                                        {
+                                            let press =
+                                                jump::head_line(false, *new).and_then(|line| {
+                                                    let text = &view
+                                                        .read(cx)
+                                                        .diff()
+                                                        .rows
+                                                        .get(position.line)?
+                                                        .text;
+                                                    Press::new(line, position.column, text)
+                                                });
+                                            this.record_press(
+                                                TabId::Pr(index),
+                                                press,
+                                                jump::jumps_on_press(
+                                                    modifiers.secondary(cx),
+                                                    false,
+                                                    *new,
+                                                ),
+                                                cx,
+                                            );
+                                        } else {
+                                            save_viewed(this, unified_viewed(event), cx);
+                                        }
                                     });
                                 (DiffView::Unified(view), subscription)
                             }
@@ -626,8 +799,44 @@ impl Review {
                                     view
                                 });
                                 let subscription =
-                                    cx.subscribe(&view, move |this, _, event, cx| {
-                                        save_viewed(this, split_viewed(event), cx);
+                                    cx.subscribe(&view, move |this, view, event, cx| {
+                                        if this.generation != generation
+                                            || this.view_generation != view_generation
+                                        {
+                                            return;
+                                        }
+                                        if let SplitDiffEvent::Pressed {
+                                            side,
+                                            position,
+                                            new,
+                                            modifiers,
+                                            ..
+                                        } = event
+                                        {
+                                            let left = *side == Side::Left;
+                                            let press =
+                                                jump::head_line(left, *new).and_then(|line| {
+                                                    let text = &view
+                                                        .read(cx)
+                                                        .diff()
+                                                        .rows
+                                                        .get(position.line)?
+                                                        .text;
+                                                    Press::new(line, position.column, text)
+                                                });
+                                            this.record_press(
+                                                TabId::Pr(index),
+                                                press,
+                                                jump::jumps_on_press(
+                                                    modifiers.secondary(cx),
+                                                    left,
+                                                    *new,
+                                                ),
+                                                cx,
+                                            );
+                                        } else {
+                                            save_viewed(this, split_viewed(event), cx);
+                                        }
                                     });
                                 (DiffView::Split(view), subscription)
                             }
@@ -640,6 +849,9 @@ impl Review {
                 };
                 let path = ready.opened.files[index].path();
                 ready.files.insert(index, state);
+                if ready.active_tab() == Some(TabId::Pr(index)) {
+                    this.did_open_pr(index);
+                }
                 this.timings.push((path, start.elapsed()));
                 cx.notify();
             })
@@ -848,6 +1060,35 @@ impl Review {
                 None => item.into(),
             }
         }));
+        if !ready.outside.is_empty() {
+            rows.push(
+                FileListGroup::new("PR 外")
+                    .count(ready.outside.len())
+                    .into(),
+            );
+            rows.extend(ready.outside.iter().map(|tab| {
+                let path = tab.path.to_string_lossy();
+                let name = ready.outside_tab_name(&tab.path);
+                let qualified = name.contains('/');
+                let mut item = FileListItem::new(name);
+                if !qualified && let Some((dir, _)) = path.rsplit_once('/') {
+                    item = item.directory(dir.to_owned());
+                }
+                FileListRow::from(item)
+            }));
+        }
+        let order: Vec<_> = (0..files.len())
+            .map(TabId::Pr)
+            .chain(
+                ready
+                    .outside
+                    .iter()
+                    .map(|tab| TabId::Outside(tab.path.clone())),
+            )
+            .collect();
+        let selected = ready
+            .active_tab()
+            .and_then(|active| order.iter().position(|t| *t == active));
         div()
             .flex_none()
             .w(px(LIST_WIDTH))
@@ -866,10 +1107,12 @@ impl Review {
                     .child("hunk-review"),
             )
             .child(div().flex_1().min_h_0().child(
-                FileList::new("pr-files", rows, ready.selected).on_select(move |i, _, cx| {
+                FileList::new("pr-files", rows, selected).on_select(move |i, _, cx| {
                     view.update(cx, |this, cx| {
-                        if this.generation == generation {
-                            this.open_file(i, cx);
+                        if this.generation == generation
+                            && let Some(tab) = order.get(i)
+                        {
+                            this.select_tab(tab.clone(), cx);
                         }
                     })
                 }),
@@ -887,7 +1130,7 @@ impl Review {
     }
 
     fn tabs(&self, ready: &Ready, cx: &mut Context<Self>) -> AnyElement {
-        let tabs: Vec<Tab> = ready
+        let mut tabs: Vec<Tab> = ready
             .tabs
             .iter()
             .map(|&i| {
@@ -898,27 +1141,55 @@ impl Review {
                 }
             })
             .collect();
+        tabs.extend(ready.outside.iter().enumerate().map(|(i, tab)| {
+            let item = Tab::new(ready.outside_tab_name(&tab.path)).badge("PR 外");
+            if i == 0 { item.group_start() } else { item }
+        }));
+        let order: Vec<_> = ready
+            .tabs
+            .iter()
+            .copied()
+            .map(TabId::Pr)
+            .chain(
+                ready
+                    .outside
+                    .iter()
+                    .map(|tab| TabId::Outside(tab.path.clone())),
+            )
+            .collect();
         let selected = ready
-            .selected
-            .and_then(|s| ready.tabs.iter().position(|&t| t == s))
+            .active_tab()
+            .and_then(|active| order.iter().position(|t| *t == active))
             .unwrap_or(0);
-        let order = ready.tabs.clone();
         let view = cx.entity();
         let generation = self.generation;
-        Tabs::new("file-tabs", tabs, selected)
-            .on_select(move |t, _, cx| {
-                if let Some(&i) = order.get(t) {
-                    view.update(cx, |this, cx| {
-                        if this.generation == generation {
-                            this.open_file(i, cx);
-                        }
-                    });
-                }
-            })
+        let tabs = Tabs::new("file-tabs", tabs, selected).on_select(move |t, _, cx| {
+            if let Some(tab) = order.get(t) {
+                view.update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.select_tab(tab.clone(), cx);
+                    }
+                });
+            }
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::S2))
+            .child(div().flex_1().min_w_0().child(tabs))
+            .children(
+                ready
+                    .selected_outside
+                    .as_ref()
+                    .map(|path| self.outside_close_button(path.clone(), cx)),
+            )
             .into_any_element()
     }
 
     fn body(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
+        if let Some(tab) = ready.selected_outside() {
+            return tab.view.clone().into_any_element();
+        }
         let p = cx.palette();
         let note = |s: SharedString| {
             div()
@@ -949,6 +1220,24 @@ impl Render for Review {
         let root = div()
             .size_full()
             .flex()
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.clear_note(cx)))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                this.clear_note(cx);
+                let key = &event.keystroke;
+                if key.key == "f12" && !key.modifiers.modified() {
+                    this.definition_at_press(cx);
+                    cx.stop_propagation();
+                } else if key.key == "-"
+                    && key.modifiers
+                        == (gpui::Modifiers {
+                            control: true,
+                            ..Default::default()
+                        })
+                {
+                    this.go_back(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .bg(hsla(p.bg))
             .font(sans(weight::REGULAR))
             .text_size(px(text::MD))
@@ -980,6 +1269,8 @@ impl Render for Review {
                 let header = self.header(ready, cx);
                 let tabs = self.tabs(ready, cx);
                 let body = self.body(ready, cx);
+                let banner = self.note.clone().or_else(|| ready.outside_banner());
+                let status = self.lsp_status(ready, cx);
                 root.child(list).child(
                     div()
                         .flex_1()
@@ -991,7 +1282,9 @@ impl Render for Review {
                         .p(px(space::S4))
                         .child(header)
                         .child(tabs)
-                        .child(div().flex_1().min_h_0().child(body)),
+                        .children(banner.map(|spec| self.banner_element(&spec, cx)))
+                        .child(div().flex_1().min_h_0().child(body))
+                        .child(status),
                 )
             }
         }

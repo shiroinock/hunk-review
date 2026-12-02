@@ -48,12 +48,28 @@ command = ["typescript-language-server", "--stdio"]
 - アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、起こしたコマンドの名前と終わりのコードだけを残す。
 - git・gh は、シェルを通さず、掃除した `PATH`(相対・空の項目と、キャッシュの中を除く)から探した絶対の path で起こす。fetch のほかの git は利用者の設定を切り、PR の `.gitattributes` を読まない。
 
-## LSP(段 3a:core だけ。画面は段 3b)
+## LSP
 
 - 信頼していないリポジトリでは、Ruby の言語サーバーを起こさない(`ruby-lsp off`)。TypeScript は worktree の外の tsserver で起こす。
 - `[trust] repos` のリポジトリでも、フォークからの PR と、依存の定義(`Gemfile`・`package.json`・lock・`tsconfig*.json` など)を変える PR は信頼しない。信頼したときだけ `npm ci --ignore-scripts` を流す。
 - 試験は `cargo test --workspace` に入っていて、`typescript-language-server` と `HUNK_REVIEW_TSSERVER` があれば実のサーバーで定義へのジャンプも確かめる(`nix build`・`nix develop` では有る。ネットは使わない)。
-- 手元の試験(ネットが要るので `nix flake check` には入れない):信頼したリポジトリの小さな TS の PR で `npm ci --ignore-scripts` が通り、`node_modules` の中の定義へ飛べること。
+
+### 段3 の確かめ(手元)
+
+GitHub の小さな公開リポジトリに、定義を呼ぶ行を変えた PR を用意する。定義を置くファイルも変えた PR と、呼ぶ側だけを変えた PR があると、タブの振り分けを両方確かめられる。
+
+1. TypeScript の PR を `hunk-review owner/repo#123` で開く。呼び出しを ⌘(Linux は Ctrl)を押しながらクリックするか、クリックして F12 を押す。PR で変えた定義なら該当タブへ、変えていない定義なら「PR 外」タブへ移り、定義の行が見えることを確かめる。戻るボタンまたは Ctrl+- で元のタブと行へ戻る。左右表示では右側から試す。依存先へのジャンプも試す場合は、信頼したリポジトリの base に `package.json` と lock を置き、PR では両方をそのままにする。worktree の `node_modules` の定義が「PR 外」で開くことを確かめる。
+2. Ruby の PR は同じリポジトリのブランチから作り、base の `Gemfile` と lock をそのままにする。下の帯の「信頼する」から「許す」を押すか、`${XDG_STATE_HOME:-$HOME/.local/state}/hunk-review/trusted-repos` に `github.com/owner/repo` を小文字で1行足してから開く。Ruby の差分を表示し、`ruby-lsp ✓` と定義へのジャンプを確認する。bundle の組み立ては `ps -ax -o pid,ppid,command` と worktree の `ls -la .ruby-lsp` で確認できる。
+3. 新しい worktree を使い、信頼していないリポジトリの PR、信頼したリポジトリへのフォークの PR、信頼したリポジトリで `Gemfile` などを変える PR をそれぞれ開く。Ruby の差分を開いても `ruby-lsp off` のままで、後の2件には「フォーク」「依存を変更」が付く。表示直後から別の端末で `ps -ax -o pid,ppid,command` を繰り返し見て、対象の `ruby-lsp` や `bundle install` が起きず、worktree の `.ruby-lsp` が作られないことを確かめる。
+
+worktree は `${XDG_CACHE_HOME:-$HOME/.cache}/hunk-review/worktrees` の下にある。これらの手順には GitHub や依存の取得先への接続が要るため、`nix flake check` には入れない。
+
+窓なしの確かめ(実物の言語サーバーで、完了の条件を試験で見る):`ruby-lsp`・`ruby`・`bundle`・`typescript-language-server` と、`HUNK_REVIEW_TSSERVER`(`tsserver.js` の path)を PATH と環境に置いて(`nix develop` には `typescript-language-server`・tsserver・nodejs が入っている。ruby・bundle はシステムのものを、ruby-lsp は `nix shell nixpkgs#ruby-lsp` などで足す)`cargo test -p hunk-review-core --test lsp --test lsp_real` と `cargo test -p hunk-review a_press_jumps`(戻る履歴は `history` の単体の試験)。道具が無いと skip する(`nix build` の中では Ruby の `lsp_real` が skip、TypeScript の試験は走る)。信頼した Ruby の試験は、ruby-lsp が自分の bundle を組むので、手元の gem home を使う(ruby-lsp は `BUNDLE_*` を外して起こされる)。`lsp_real` は、信頼しない・フォーク・依存の定義や ruby-lsp の add-on を変える PR・push で変えたときに、`ruby-lsp` が一度も起きず(PATH の先頭の記録つきの shim)、hunk-review が `bundle` を呼ばず、`.ruby-lsp/` も作られず、worktree の add-on が読まれないこと(信頼したときは読まれる対照つき)を見る。ruby-lsp が自分で流す `bundle install` は絶対パスで呼ばれるので shim には映らず、起きていないことは `ruby-lsp` の起動の記録と `.ruby-lsp/` が無いことで示す。
+
+### 限界
+
+- symlink の下にある PR ファイルへの定義ジャンプは、実体のパスで判定するため PR 外のタブで開くことがある。
+- UTF-8 でないパス名は、定義ジャンプで PR のファイルとして照合できないことがある。
 
 ## 作る
 

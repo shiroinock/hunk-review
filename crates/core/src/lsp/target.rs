@@ -1,10 +1,13 @@
 //! Resolves definition locations without taking a path outside the worktree.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::fs::File;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use lsp_types::{Position, Range, Uri};
+use rustix::fs::{Mode, OFlags, open, openat};
 use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
@@ -157,12 +160,75 @@ fn dependency(path: &Path) -> bool {
     })
 }
 
+/// 作業ツリーの中にある通常の UTF-8 ファイルを上限付きで読む。
+pub fn read_worktree_text(root: &Path, path: &Path, limit: u64) -> Result<String> {
+    ensure!(
+        path.components().all(|c| matches!(c, Component::Normal(_))),
+        "作業ツリーの外"
+    );
+    let root = root.canonicalize()?;
+    let real = root.join(path).canonicalize()?;
+    let relative = real.strip_prefix(&root).context("作業ツリーの外")?;
+    let mut components = relative.components().peekable();
+    let mut dir = open(
+        &root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    // 実体を確かめた後にリンクへ置き換わっても、外へ出ないよう一段ずつ開く。
+    while let Some(Component::Normal(part)) = components.next() {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        if components.peek().is_some() {
+            dir = openat(&dir, part, flags | OFlags::DIRECTORY, Mode::empty())?;
+            continue;
+        }
+        let file = File::from(openat(&dir, part, flags | OFlags::NONBLOCK, Mode::empty())?);
+        let metadata = file.metadata()?;
+        ensure!(
+            metadata.is_file() && metadata.len() <= limit,
+            "通常のファイルでないか、上限を超える"
+        );
+        let mut bytes = Vec::new();
+        file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= limit, "上限を超える");
+        return Ok(String::from_utf8(bytes)?);
+    }
+    anyhow::bail!("ファイルがない")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use std::fs::{create_dir_all, write};
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn reads_only_bounded_utf8_inside_the_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("pr");
+        create_dir_all(&root).unwrap();
+        write(root.join("good"), "abc").unwrap();
+        write(root.join("bad"), [0xff]).unwrap();
+        write(dir.path().join("outside"), "abc").unwrap();
+        symlink("good", root.join("inside-link")).unwrap();
+        symlink("../outside", root.join("outside-link")).unwrap();
+        assert_eq!(
+            read_worktree_text(&root, Path::new("good"), 3).unwrap(),
+            "abc"
+        );
+        assert_eq!(
+            read_worktree_text(&root, Path::new("inside-link"), 3).unwrap(),
+            "abc"
+        );
+        assert!(read_worktree_text(&root, Path::new("good"), 2).is_err());
+        for path in ["bad", "outside-link", "../outside", "missing", ""] {
+            assert!(
+                read_worktree_text(&root, Path::new(path), 3).is_err(),
+                "{path}"
+            );
+        }
+    }
 
     #[test]
     fn classifies_locations_and_links() {
