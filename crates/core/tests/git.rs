@@ -469,19 +469,17 @@ exit 1
     let git_dir = Repo::path(&f.dirs, &pr);
     let cache_lock = git_dir.with_extension("git.lock");
     let thread = std::thread::spawn(move || open(&context, &pr));
-    let mut observed = Vec::new();
     for turn in ["first", "second"] {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !dir.join(format!("{turn}-view")).is_file() {
             assert!(Instant::now() < deadline, "{turn} gh pr view が来ない");
             std::thread::sleep(Duration::from_millis(10));
         }
-        let held = File::open(&cache_lock).unwrap().try_lock();
-        observed.push(held);
+        // gh の応答を待つ間、cache の lock は放してある。
+        wait_unlocked(&File::open(&cache_lock).unwrap());
         write(dir, &format!("allow-{turn}"), b"");
     }
     let opened = thread.join().unwrap().unwrap();
-    assert!(observed.into_iter().all(|lock| lock.is_ok()));
     assert!(git_dir.join("objects/info/alternates").is_file());
     assert_eq!(opened.info.head_ref_oid, f.info.head_ref_oid);
     let log = fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
