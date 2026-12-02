@@ -148,7 +148,10 @@ mod tests {
     fn hover_truncation_keeps_tilde_fences_as_text() {
         let text = format!("~~~ruby\n{}", "x".repeat(LIMIT));
         let expected = format!("{}…", &text[..LIMIT]);
-        assert_eq!(markup(text, MarkupKind::Markdown).unwrap().markdown, expected);
+        assert_eq!(
+            markup(text, MarkupKind::Markdown).unwrap().markdown,
+            expected
+        );
     }
 
     #[test]

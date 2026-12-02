@@ -275,9 +275,7 @@ impl LspManager {
             .text
             .split('\n')
             .nth(position.line as usize)
-            .and_then(|line| {
-                utf8_to_utf16(line.strip_suffix('\r').unwrap_or(line), position.byte)
-            })
+            .and_then(|line| utf8_to_utf16(line.strip_suffix('\r').unwrap_or(line), position.byte))
         else {
             return Ok(None);
         };
