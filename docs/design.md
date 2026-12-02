@@ -391,11 +391,13 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
   "pr": { "host": "github.com", "owner": "o", "repo": "r", "number": 58 },
   "marks": [
     { "path": "app/models/a.rb", "key": "sha256:…", "occurrence": 0, "count": 1,
-      "viewedAt": "2026-11-29T10:00:00Z", "head": "3f9c2e1…" }
+      "viewedAt": "2026-11-29T10:00:00Z", "head": "3f9c2e1…",
+      "mergeBase": "a81b0c4…" }
   ]
 }
 ```
 
+- `mergeBase` は段 4b で足す項目(付けたときの merge-base。無い印もある。「付けたときの版との差分」)。
 - 書くときは、同じディレクトリの一時ファイルに書いてから名前を替える(途中で落ちても壊れない)。
 - 設定は `$XDG_CONFIG_HOME/hunk-review/config.toml`、キャッシュ(clone・worktree)は `$XDG_CACHE_HOME/hunk-review/`。パッケージのディレクトリ(Nix store)には書かない。
 
