@@ -387,6 +387,12 @@ impl LspManager {
             Command::new(language.label(), self.runner.resolve(default[0])?).args(&default[1..])
         }
         .env(environment());
+        let command = if language == Language::Ruby && trusted {
+            // ruby-lsp composes its bundle relative to Dir.pwd.
+            command.cwd(&self.worktree)
+        } else {
+            command
+        };
         let options = if language == Language::TypeScript {
             if trusted {
                 ensure_node_modules(&self.runner, &self.worktree, &self.dirs)?;

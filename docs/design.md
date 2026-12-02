@@ -427,7 +427,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 ### クライアント
 
 - gpui には LSP のクライアントが無いので、自前で作る(hunk-review の core)。`lsp-types` と、標準入出力の `Content-Length` の枠を読み書きする小さな層で足りる。要る要求は `initialize`・`initialized`・`textDocument/didOpen`・`textDocument/didClose`・`workspace/didChangeWatchedFiles`・`textDocument/definition`・`textDocument/hover`・`shutdown`・`exit` から始める。
-- 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。`rootUri` は worktree。プロセスの cwd は worktree の外(空のディレクトリ)にする。asdf・mise などの shim が、PR の `.tool-versions` を読んで PR の `node` を起こさないように。
+- 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。全言語で `rootUri` と `workspaceFolders` に worktree の URI を送り、フォルダー名には worktree のディレクトリ名を使う。プロセスの cwd は原則として worktree の外(空のディレクトリ)にする。asdf・mise などの shim が、PR の `.tool-versions` を読んで PR の `node` を起こさないように。信頼した Ruby だけは、ruby-lsp が bundle の組み立てに `Dir.pwd` を使うため、cwd を worktree にする。`.tool-versions`・`.ruby-version`・mise の設定を変える PR には信頼を当てず、信頼していない形では Ruby の言語サーバーを起こさない。
 - lievre の CodeView は、押した位置(行と字の位置)のイベントを出すだけにし、LSP を知らない。hunk-review が位置を UTF-16 の桁に直して `textDocument/definition` を投げ、行き先のタブを開く。hover も同じく、CodeView の「位置の上に止まった」イベントから hunk-review が投げ、結果を lievre の浮き出し(後の段で足す)に渡す。
 - 差分の表示では、head の側の行(1列では文脈の行と足した行、左右では右の欄)だけをジャンプの元にする(消した行と左の欄は base の版なので、ジャンプしない)。
 
@@ -478,7 +478,7 @@ repos = ["github.com/owner/repo"]
 ### 段 3a で決めたこと(core:クライアントと信頼の判定)
 
 - **起こし方と止め方**:言語ごとに1つ、1つの PR の worktree につき1つ(上の決まりのまま)。起こすのは、その言語の最初の `definition`(または文書を開くとき)まで遅らせる。止めるのは、`shutdown` → `exit` を待ち(3 秒)、返らなければ kill。PR を閉じる・アプリを閉じる・信頼が外れたときに止める。落ちたサーバーは、次の要求で1回だけ起こし直す。サーバーの起動や初期化が失敗した場合も、その要求は失敗を返し、次の要求で1回だけ起動を再試行する。
-- **環境**:cwd は空のディレクトリ(`Runner` の `empty`)。環境は `Runner::environment` で、`PATH` を掃除したものに替え、さらに `GH_*`・`GITHUB_*`・`NODE_OPTIONS`・`NODE_PATH`・`RUBYOPT`・`RUBYLIB`・`BUNDLE_*` を外す。`HOME` と XDG はそのまま(サーバーの設定・キャッシュのため)。`npm` は `npm_config_cache` を `$XDG_CACHE_HOME/hunk-review/npm` にする。
+- **環境**:cwd は空のディレクトリ(`Runner` の `empty`)にし、信頼した Ruby だけは worktree にする。環境は `Runner::environment` で、`PATH` を掃除したものに替え、さらに `GH_*`・`GITHUB_*`・`NODE_OPTIONS`・`NODE_PATH`・`RUBYOPT`・`RUBYLIB`・`BUNDLE_*` を外す。`HOME` と XDG はそのまま(サーバーの設定・キャッシュのため)。`npm` は `npm_config_cache` を `$XDG_CACHE_HOME/hunk-review/npm` にする。
 - **時間切れ**:`initialize` は 30 秒(信頼した Ruby は bundle の組み立てを含むので 180 秒)、`definition` は 5 秒、`shutdown` は 3 秒。時間切れの要求には `$/cancelRequest` を送る。`npm ci` は 5 分。
 - **`definition` の行き先の分け方**:`file:` の URI だけを見て、worktree の実体の path に直す(symlink で外に出るものは「外」)。分け方は4つ。`InPr`(worktree の中で、PR で変わったファイル)、`InRepo`(worktree の中の、変わっていないファイル)、`Dependency`(worktree の中で、`node_modules`・`vendor/bundle`・`.bundle`・`.ruby-lsp` の下)、`Outside`(worktree の外、`file:` でない URI、または読めないもの。開かず、「外」とだけ返す)。サーバーが入れた TypeScript の `lib.*.d.ts`(worktree の外)も `Outside`。PR の外のタブ(段 3b)は、`InRepo` と `Dependency` を worktree から読んで開く。
 - **信頼の判定の入力**:base のリポジトリ(host/owner/repo、大文字小文字を区別しない)、設定の `[trust] repos`、`isCrossRepository`、merge-base から今の head までの変更の path(名前の変更は古い path も)、symlink を変えた path。出力は `Trusted` か `Untrusted(理由)`(理由は `NotConfigured`・`CrossRepository`・`DependencyDefinition(path)`)。純粋な関数にする。

@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use lsp_types::{
     DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, FileEvent,
     GotoDefinitionParams, InitializeParams, InitializeResult, InitializedParams, Position,
-    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri, WorkspaceFolder,
 };
 use rustix::process::{Pid, test_kill_process_group};
 use serde::Serialize;
@@ -47,11 +47,20 @@ impl Client {
         initialize_timeout: Duration,
     ) -> Result<Self> {
         let root_uri = file_uri(worktree)?;
+        let workspace_name = worktree
+            .file_name()
+            .unwrap_or(worktree.as_os_str())
+            .to_string_lossy()
+            .into_owned();
         let mut client = Self::spawn(runner, command)?;
         #[allow(deprecated)]
         let params = InitializeParams {
             process_id: Some(std::process::id()),
-            root_uri: Some(root_uri),
+            root_uri: Some(root_uri.clone()),
+            workspace_folders: Some(vec![WorkspaceFolder {
+                uri: root_uri,
+                name: workspace_name,
+            }]),
             initialization_options: options,
             ..InitializeParams::default()
         };

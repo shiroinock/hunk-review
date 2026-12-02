@@ -159,6 +159,40 @@ fn quote(text: &str) -> String {
 }
 
 #[test]
+fn servers_initialize_with_the_worktree_folder_and_language_specific_cwd() {
+    let mut f = Fixture::new();
+    let tsserver = f.tmp.path().join("tsserver.js");
+    fs::write(&tsserver, "").unwrap();
+    f.config.lsp.typescript.tsserver = Some(tsserver.to_str().unwrap().into());
+    f.write("a.rb", "foo\n");
+    f.write("a.ts", "let a = 0;\n");
+
+    let worktree = f.worktree.canonicalize().unwrap();
+    let empty = f.dirs.empty().canonicalize().unwrap();
+    let uri = file_uri(&worktree).unwrap();
+    for (name, document, trusted, cwd) in [
+        ("ruby-lsp", "a.rb", true, &worktree),
+        ("typescript-language-server", "a.ts", false, &empty),
+    ] {
+        f.server(name, None, ":", ":");
+        let mut manager = f.manager(&f.input(trusted, false, &[]));
+        manager.did_open(document).unwrap();
+
+        let log = fs::read_to_string(f.log_path(name)).unwrap();
+        let mut lines = log.lines();
+        let actual_cwd = lines.next().unwrap().strip_prefix("start:").unwrap();
+        assert_eq!(Path::new(actual_cwd), cwd.as_path(), "{name}");
+        let initialize: Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert_eq!(initialize["method"], "initialize");
+        assert_eq!(initialize["params"]["rootUri"], json!(uri));
+        assert_eq!(
+            initialize["params"]["workspaceFolders"],
+            json!([{ "uri": uri, "name": "pr-1" }]),
+        );
+    }
+}
+
+#[test]
 fn untrusted_ruby_never_starts_and_downgrade_stops_the_running_server() {
     let f = Fixture::new();
     f.write("a.rb", "foo\n");
