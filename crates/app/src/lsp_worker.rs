@@ -383,11 +383,24 @@ impl Worker {
 
     #[cfg(test)]
     pub(crate) fn fake_hover() -> (Self, impl FnMut() -> Option<HoverRequest>) {
+        let (worker, rx) = Self::fake_requests();
+        let hover = worker.thread.hover.clone();
+        let take_hover = move || {
+            let mut slot = hover.lock().unwrap();
+            if matches!(rx.try_recv(), Ok(Request::WakeHover)) {
+                slot.wake_queued = false;
+            }
+            slot.pending.take()
+        };
+        (worker, take_hover)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fake_requests() -> (Self, mpsc::Receiver<Request>) {
         let (tx, rx) = mpsc::channel();
-        let hover = Arc::new(Mutex::new(HoverSlot::default()));
         let thread = Arc::new(Thread {
             tx,
-            hover: hover.clone(),
+            hover: Arc::new(Mutex::new(HoverSlot::default())),
             stopping: Arc::new(AtomicBool::new(false)),
             join: Mutex::new(None),
         });
@@ -397,14 +410,7 @@ impl Worker {
             trust: Trust::Untrusted(Reason::NotConfigured),
             source: None,
         })));
-        let take_hover = move || {
-            let mut slot = hover.lock().unwrap();
-            if matches!(rx.try_recv(), Ok(Request::WakeHover)) {
-                slot.wake_queued = false;
-            }
-            slot.pending.take()
-        };
-        (Self { thread, snapshot }, take_hover)
+        (Self { thread, snapshot }, rx)
     }
 }
 
@@ -593,6 +599,9 @@ impl Backend {
                 });
             }
             Request::Hover(request) => {
+                if request.reply.is_closed() {
+                    return;
+                }
                 let timeout = if request.start {
                     self.starting(&request.path);
                     Duration::from_secs(5)
@@ -605,7 +614,7 @@ impl Backend {
                         request.position,
                         request.start,
                         timeout,
-                        cancelled,
+                        || request.reply.is_closed() || cancelled(),
                     ),
                     Err(_) if !request.start => Ok(None),
                     Err(error) => Err(anyhow::anyhow!("{error:#}")),

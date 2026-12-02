@@ -11,6 +11,7 @@ use hunk_review_core::lsp::trust_store::Source;
 use hunk_review_core::lsp::{
     HoverPosition, Language as LspLanguage, Reason, Status, Trust, utf8_to_utf16,
 };
+use lievre_gpui::core::code::Position;
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::ui::banner::{Banner, Tone};
 use lievre_gpui::ui::button::{Button, Size};
@@ -25,22 +26,41 @@ use crate::lsp_worker::{DefinitionOutcome, Request, Worker};
 const OUTSIDE_LIMIT: u64 = 2_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Key {
+enum Hint {
+    Hunk,
+    Mark,
     Definition,
+    Hover,
     Back,
+    Close,
 }
 
-pub(super) fn key_label(key: Key) -> &'static str {
+fn key_label(key: Hint) -> &'static str {
     match key {
-        Key::Definition => "F12",
-        Key::Back if cfg!(target_os = "macos") => "⌃-",
-        Key::Back => "Ctrl+-",
+        Hint::Hunk => "j/k",
+        Hint::Mark => "Space",
+        Hint::Definition => "F12",
+        Hint::Hover => "K",
+        Hint::Back if cfg!(target_os = "macos") => "⌃-",
+        Hint::Back => "Ctrl+-",
+        Hint::Close if cfg!(target_os = "macos") => "⌃W",
+        Hint::Close => "Ctrl+W",
     }
 }
 
-fn status_hints(has_back: bool) -> &'static [(Key, &'static str)] {
-    const HINTS: &[(Key, &str)] = &[(Key::Definition, "定義"), (Key::Back, "戻る")];
-    &HINTS[..if has_back { 2 } else { 1 }]
+fn status_hints(tab: Option<&TabId>, has_back: bool) -> impl Iterator<Item = (Hint, &'static str)> {
+    let pr = matches!(tab, Some(TabId::Pr(_)));
+    let outside = matches!(tab, Some(TabId::Outside(_)));
+    [
+        (pr, Hint::Hunk, "hunk"),
+        (pr, Hint::Mark, "見た"),
+        (tab.is_some(), Hint::Definition, "定義"),
+        (tab.is_some(), Hint::Hover, "hover"),
+        (has_back, Hint::Back, "戻る"),
+        (outside, Hint::Close, "閉じる"),
+    ]
+    .into_iter()
+    .filter_map(|(available, key, label)| available.then_some((key, label)))
 }
 
 pub(super) struct OutsideTab {
@@ -205,38 +225,21 @@ impl Review {
         }
     }
 
-    pub(super) fn record_press(
-        &mut self,
-        tab: TabId,
-        position: Option<Press>,
-        jump: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let State::Ready(ready) = &self.state else {
-            return;
-        };
-        if ready.active_tab().as_ref() != Some(&tab) {
-            return;
-        }
-        if let Some(position) = position {
-            self.presses.insert(tab, position);
-        } else {
-            self.presses.remove(&tab);
-        }
-        if jump {
-            self.definition_at_press(cx);
-        }
-    }
-
-    pub(super) fn definition_at_press(&mut self, cx: &mut Context<Self>) {
-        self.clear_hover(cx);
+    pub(super) fn definition_at_caret(&mut self, cx: &mut Context<Self>) {
+        self.clear_all_hover(cx);
         let (Some(_), State::Ready(ready)) = (&self.worker, &self.state) else {
             return;
         };
         let Some(origin) = ready.jump_origin(cx) else {
             return;
         };
-        let Some(press) = self.presses.get(&origin.tab).cloned() else {
+        let Some((tab, at)) = self.active_caret() else {
+            return;
+        };
+        let Some(press) = self
+            .caret_text(&tab, at, cx)
+            .and_then(|text| Press::new(u32::try_from(at.line).ok()?, at.column, text))
+        else {
             return;
         };
         let (path, head_blob) = match &origin.tab {
@@ -347,7 +350,10 @@ impl Review {
             return;
         };
         match ready.files.get(&index) {
-            Some(FileState::Shown { view, .. }) => view.scroll_to(scroll, cx),
+            Some(FileState::Shown { view, .. }) => {
+                view.scroll_to(scroll, cx);
+                self.prepare_pr_cursor(index, Some(scroll), cx);
+            }
             Some(FileState::Failed(_) | FileState::Binary) => {}
             _ => {
                 ready.jump_scroll.insert(index, scroll);
@@ -397,8 +403,8 @@ impl Review {
                             view
                         });
                         let tab = TabId::Outside(path.clone());
-                        let subscription = cx.subscribe(&view, move |this, view, event, cx| {
-                            this.outside_code_event(&tab, &view, event, cx);
+                        let subscription = cx.subscribe(&view, move |this, _, event, cx| {
+                            this.outside_code_event(&tab, event, cx);
                         });
                         ready.outside.push(OutsideTab {
                             path: path.clone(),
@@ -423,7 +429,6 @@ impl Review {
     pub(super) fn outside_code_event(
         &mut self,
         tab: &TabId,
-        view: &gpui::Entity<CodeView>,
         event: &CodeViewEvent,
         cx: &mut Context<Self>,
     ) {
@@ -432,10 +437,7 @@ impl Review {
                 position,
                 modifiers,
             } => {
-                let press = view.read(cx).line(position.line).and_then(|line| {
-                    Press::new(u32::try_from(position.line).ok()?, position.column, line)
-                });
-                self.record_press(tab.clone(), press, modifiers.secondary(cx), cx);
+                self.caret_pressed(tab.clone(), Some(*position), modifiers.secondary(cx), cx);
             }
             CodeViewEvent::Hovered { position, point } => {
                 let hover = u32::try_from(position.line).ok().map(|line| HoverPosition {
@@ -462,13 +464,15 @@ impl Review {
             tab.source = source;
             tab.view
                 .update(cx, |view, cx| view.scroll_to_line(line, cx));
-            self.select_tab(TabId::Outside(path), cx);
+            self.select_tab(TabId::Outside(path.clone()), cx);
+            self.set_cursor(TabId::Outside(path), Some(Position::new(line, 0)), cx);
         }
     }
 
     pub(super) fn select_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
         self.clear_note(cx);
-        self.clear_hover(cx);
+        self.clear_all_hover(cx);
+        self.deferred_navigation = None;
         match tab {
             TabId::Pr(index) => self.open_file(index, cx),
             TabId::Outside(path) => {
@@ -492,14 +496,14 @@ impl Review {
         }
     }
 
-    fn close_outside(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        self.clear_hover(cx);
+    pub(super) fn close_outside(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.clear_all_hover(cx);
         let State::Ready(ready) = &mut self.state else {
             return;
         };
         ready.outside.retain(|tab| tab.path != path);
         self.history.forget_outside(&path);
-        self.presses.remove(&TabId::Outside(path.clone()));
+        self.cursors.remove(&TabId::Outside(path.clone()));
         if let Some(worker) = &self.worker {
             worker.send(Request::DidClose(path.clone()));
         }
@@ -518,7 +522,7 @@ impl Review {
     }
 
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
-        self.clear_hover(cx);
+        self.clear_all_hover(cx);
         let Some((tab, row)) = self.history.pop() else {
             return;
         };
@@ -526,11 +530,12 @@ impl Review {
         match tab {
             TabId::Pr(index) => self.open_pr_at(index, PrScroll(row as u32), cx),
             TabId::Outside(path) => {
-                self.select_tab(TabId::Outside(path), cx);
+                self.select_tab(TabId::Outside(path.clone()), cx);
                 if let State::Ready(ready) = &self.state
                     && let Some(tab) = ready.selected_outside()
                 {
                     tab.view.update(cx, |view, cx| view.scroll_to_line(row, cx));
+                    self.set_cursor(TabId::Outside(path), Some(Position::new(row, 0)), cx);
                 }
             }
         }
@@ -634,17 +639,18 @@ impl Review {
         if !self.queued_lsp.is_empty()
             || self.pending_definition == Some(self.request_id.load(Ordering::Acquire))
             || self.hover.waiting
+            || self.key_hover.waiting()
+            || self.deferred_navigation.is_some()
         {
             bar = bar.start(StatusItem::text("…"));
         }
         if self.trust_save_failed {
             bar = bar.start(StatusItem::badge("信頼の保存失敗", Tone::Danger));
         }
-        for &(key, label) in status_hints(!self.history.is_empty()) {
+        for (key, label) in status_hints(ready.active_tab().as_ref(), !self.history.is_empty()) {
             let hint = KeyHint::new(key_label(key), label);
             bar = match key {
-                Key::Definition => bar.end(hint),
-                Key::Back => bar.end(
+                Hint::Back => bar.end(
                     div()
                         .id("status-back")
                         .debug_selector(|| "status-back".into())
@@ -656,13 +662,14 @@ impl Review {
                         .child(hint)
                         .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
                 ),
+                _ => bar.end(hint),
             };
         }
         bar.into_any_element()
     }
 
     fn set_trust(&mut self, allow: bool, cx: &mut Context<Self>) {
-        self.clear_hover(cx);
+        self.clear_all_hover(cx);
         self.confirm_trust = false;
         self.trust_save_failed = false;
         self.request_id.fetch_add(1, Ordering::AcqRel);
@@ -848,7 +855,7 @@ mod tests {
                 state: temp.join("state"),
             },
             config: Config::default(),
-            runner: Runner::with(None, &[], temp.into(), None),
+            runner: Runner::with(std::env::var_os("PATH").as_deref(), &[], temp.into(), None),
             git: Git {
                 program: "git".into(),
             },
@@ -860,8 +867,8 @@ mod tests {
         let path = PathBuf::from("outside.ts");
         let view = cx.new(|cx| CodeView::new("const value = 42;", None, cx));
         let tab = TabId::Outside(path.clone());
-        let subscription = cx.subscribe(&view, move |this, view, event, cx| {
-            this.outside_code_event(&tab, &view, event, cx);
+        let subscription = cx.subscribe(&view, move |this, _, event, cx| {
+            this.outside_code_event(&tab, event, cx);
         });
         Review {
             state: State::Ready(Box::new(Ready {
@@ -877,6 +884,7 @@ mod tests {
                 }],
                 selected_outside: Some(path),
                 jump_scroll: Default::default(),
+                navigation: Default::default(),
                 scroll_anchors: Default::default(),
                 progress,
                 scanning: false,
@@ -901,6 +909,300 @@ mod tests {
                 markdown: "value".into(),
                 plain: false,
             })),
+        }
+    }
+
+    #[gpui::test]
+    fn stage4_keys_review_in_both_views(cx: &mut TestAppContext) {
+        use gpui::Focusable;
+        use hunk_review_core::hunk::{Hunk, LineKind::*};
+        use hunk_review_core::lsp::Target;
+        use hunk_review_core::marks::Marks;
+        use std::process::Command;
+
+        use crate::diff_mode::DiffMode;
+        use crate::lsp_worker::Definition;
+        use crate::review::DiffView;
+
+        for mode in DiffMode::OPTIONS {
+            let temp = TempDir::new();
+            let git = |args: &[&str]| {
+                let output = Command::new("git")
+                    .current_dir(&temp.0)
+                    .args(args)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{:?}: {}",
+                    args,
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            git(&["init", "--bare", "."]);
+            let context = "same\n".repeat(28);
+            let tail = "tail\n".repeat(40);
+            std::fs::write(
+                temp.0.join("base.txt"),
+                format!("old\nkept\nobsolete\n\n{context}old_tail\n{tail}"),
+            )
+            .unwrap();
+            std::fs::write(
+                temp.0.join("head.txt"),
+                format!("\tあ_x()\nkept\n\n{context}new_tail\n{tail}"),
+            )
+            .unwrap();
+            std::fs::write(temp.0.join("definition.ts"), "export function value() {}\n").unwrap();
+            let old_oid = git(&["--git-dir=.", "hash-object", "-w", "base.txt"]);
+            let new_oid = git(&["--git-dir=.", "hash-object", "-w", "head.txt"]);
+            let (worker, requests) = Worker::fake_requests();
+            cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+            let (review, cx) = cx.add_window_view(|_, cx| {
+                let mut review = hover_review(&temp.0, worker, cx);
+                review.mode = mode;
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                ready.selected_outside = None;
+                let opened = Arc::get_mut(&mut ready.opened).unwrap();
+                let file = &mut opened.files[0];
+                file.raw.old_oid = old_oid;
+                file.raw.new_oid = new_oid;
+                file.hunks = vec![
+                    Hunk {
+                        old_start: 1,
+                        old_len: 4,
+                        new_start: 1,
+                        new_len: 3,
+                        lines: vec![Del, Add, Context, Del, Context],
+                    },
+                    Hunk {
+                        old_start: 33,
+                        old_len: 1,
+                        new_start: 32,
+                        new_len: 1,
+                        lines: vec![Del, Add],
+                    },
+                ];
+                let mut second = file.clone();
+                second.raw.old_path = b"second.ts".to_vec();
+                second.raw.new_path = b"second.ts".to_vec();
+                opened.files.push(second);
+                ready.marks = Some(Marks::load(&review.session.dirs, &review.pr).unwrap());
+                ready.progress = opened
+                    .files
+                    .iter()
+                    .map(|file| FileProgress::new(file, ready.marks.as_ref()))
+                    .collect();
+                review
+            });
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    let State::Ready(ready) = &review.state else {
+                        unreachable!()
+                    };
+                    review.scan_progress(ready.opened.clone(), vec![0, 1], cx);
+                    review.open_file(0, cx);
+                })
+            });
+            cx.run_until_parked();
+            let file0 = TabId::Pr(0);
+            let file1 = TabId::Pr(1);
+            let assert_caret = |cx: &VisualTestContext, tab: &TabId, line, column| {
+                cx.read(|cx| {
+                    assert_eq!(
+                        review.read(cx).active_caret().as_ref(),
+                        Some(&(tab.clone(), Position::new(line, column)))
+                    )
+                });
+            };
+            let shown = |cx: &gpui::App| {
+                let State::Ready(ready) = &review.read(cx).state else {
+                    unreachable!()
+                };
+                let Some(FileState::Shown { view, .. }) = ready.files.get(&0) else {
+                    panic!("diff did not load")
+                };
+                view.clone()
+            };
+            cx.update(|window, cx| {
+                let focus = match shown(cx) {
+                    DiffView::Unified(view) => view.focus_handle(cx),
+                    DiffView::Split(view) => view.focus_handle(cx),
+                };
+                window.focus(&focus, cx);
+            });
+            assert_caret(cx, &file0, 0, 1);
+            cx.simulate_keystrokes("j space");
+            assert_caret(cx, &file0, 31, 0);
+            cx.update(|window, cx| {
+                use super::super::ROW;
+
+                window.draw(cx).clear(cx);
+                let (row, scroll) = match shown(cx) {
+                    DiffView::Unified(view) => {
+                        let view = view.read(cx);
+                        (view.diff().hunks[1].rows.start, view.scroll.clone())
+                    }
+                    DiffView::Split(view) => {
+                        let view = view.read(cx);
+                        (view.band(1).start, view.scroll.clone())
+                    }
+                };
+                let scroll = &scroll.0.borrow().base_handle;
+                let height = f32::from(scroll.bounds().size.height);
+                let y = f32::from(scroll.offset().y) + ROW * row as f32;
+                assert!(height > 0.0);
+                assert!(
+                    (y - height / 4.0).abs() <= ROW / 2.0 + 2.0,
+                    "{y} vs {height}/4"
+                );
+            });
+            cx.read(|cx| {
+                let review = review.read(cx);
+                let State::Ready(ready) = &review.state else {
+                    unreachable!()
+                };
+                let saved = Marks::load(&review.session.dirs, &review.pr).unwrap();
+                let file = &ready.opened.files[0];
+                let hunk = &ready.progress[0].hunks.spans().unwrap()[1];
+                assert!(saved.is_viewed(&hunk_review_core::marks::MarkTarget::new(
+                    &file.path(),
+                    hunk
+                )));
+            });
+            cx.simulate_keystrokes("n");
+            assert_caret(cx, &file1, 0, 1);
+            cx.simulate_keystrokes("k");
+            assert_caret(cx, &file0, 31, 0);
+            cx.simulate_keystrokes("] [ right down down");
+            assert_caret(cx, &file0, 2, 0);
+            assert!(cx.read(|cx| review.read(cx).caret_is_selection(cx)));
+            cx.simulate_keystrokes("up up w b right right");
+            assert_caret(cx, &file0, 0, 4);
+            cx.simulate_keystrokes("f12");
+            let request = requests
+                .try_iter()
+                .find(|request| matches!(request, Request::Definition { .. }))
+                .unwrap();
+            let Request::Definition {
+                line,
+                utf16_col,
+                request_id,
+                reply,
+                ..
+            } = request
+            else {
+                unreachable!()
+            };
+            assert_eq!((line, utf16_col), (0, 2));
+            reply
+                .try_send(Definition {
+                    request_id,
+                    outcome: DefinitionOutcome::Complete(Ok(vec![Target::InRepo {
+                        path: "definition.ts".into(),
+                        line: 0,
+                        character: 0,
+                    }])),
+                })
+                .unwrap_or_else(|_| panic!("definition reply closed"));
+            cx.run_until_parked();
+            let definition = TabId::Outside("definition.ts".into());
+            assert_caret(cx, &definition, 0, 0);
+            cx.simulate_keystrokes("K");
+            let request = requests
+                .try_iter()
+                .find_map(|request| match request {
+                    Request::Hover(request) => Some(request),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(request.start);
+            assert_eq!(request.path, Path::new("definition.ts"));
+            assert_eq!(request.position, HoverPosition { line: 0, byte: 0 });
+            request
+                .reply
+                .try_send(hover_reply(&request))
+                .unwrap_or_else(|_| panic!("hover reply closed"));
+            cx.run_until_parked();
+            assert!(cx.read(|cx| review.read(cx).hover_element(cx).is_some()));
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review.hover_at(
+                        &definition,
+                        Some(HoverPosition { line: 0, byte: 1 }),
+                        point(px(10.0), px(10.0)),
+                        cx,
+                    );
+                    review.hover_ended(&definition, cx);
+                })
+            });
+            assert!(cx.read(|cx| review.read(cx).hover_element(cx).is_some()));
+            cx.simulate_keystrokes("escape");
+            assert!(cx.read(|cx| review.read(cx).hover_element(cx).is_none()));
+            for (outcome, label) in [
+                (Ok(None), "なし"),
+                (Err(anyhow::anyhow!("timeout")), "失敗"),
+            ] {
+                cx.simulate_keystrokes("K");
+                let request = requests
+                    .try_iter()
+                    .find_map(|request| match request {
+                        Request::Hover(request) => Some(request),
+                        _ => None,
+                    })
+                    .unwrap();
+                request
+                    .reply
+                    .try_send(HoverReply {
+                        request_id: request.request_id,
+                        outcome,
+                    })
+                    .unwrap_or_else(|_| panic!("hover reply closed"));
+                cx.run_until_parked();
+                assert!(cx.read(|cx| {
+                    review
+                        .read(cx)
+                        .note
+                        .as_ref()
+                        .is_some_and(|note| note.label == label)
+                }));
+                cx.simulate_keystrokes("escape");
+                assert!(cx.read(|cx| review.read(cx).note.is_none()));
+            }
+            cx.simulate_keystrokes("ctrl--");
+            assert_caret(cx, &file0, 0, 0);
+            cx.simulate_keystrokes("v");
+            cx.read(|cx| {
+                let review = review.read(cx);
+                let wanted = DiffMode::OPTIONS[1 - mode.selected()];
+                assert_eq!(review.mode, wanted);
+                assert_eq!(
+                    crate::diff_mode::load(&review.session.dirs.state.join("diff-mode")),
+                    wanted
+                );
+                assert!(matches!(
+                    (wanted, shown(cx)),
+                    (DiffMode::Unified, DiffView::Unified(_))
+                        | (DiffMode::Split, DiffView::Split(_))
+                ));
+            });
+            cx.simulate_keystrokes("ctrl-shift-tab");
+            assert_caret(cx, &definition, 0, 0);
+            cx.simulate_keystrokes("ctrl-w ctrl-tab");
+            assert_caret(cx, &file1, 0, 1);
+            cx.read(|cx| {
+                let State::Ready(ready) = &review.read(cx).state else {
+                    unreachable!()
+                };
+                assert!(
+                    ready
+                        .outside
+                        .iter()
+                        .all(|tab| tab.path != Path::new("definition.ts"))
+                );
+            });
         }
     }
 
@@ -938,12 +1240,12 @@ mod tests {
         advance(cx, 300);
         let latest = take_hover().unwrap();
         assert_ne!(first.request_id, latest.request_id);
-        assert!(cx.read(|cx| review.read(cx).hover_element().is_none()));
+        assert!(cx.read(|cx| review.read(cx).hover_element(cx).is_none()));
         latest.reply.try_send(hover_reply(&latest)).unwrap();
         cx.run_until_parked();
-        assert!(cx.read(|cx| review.read(cx).hover_element().is_some()));
+        assert!(cx.read(|cx| review.read(cx).hover_element(cx).is_some()));
         emit(cx, CodeViewEvent::HoverEnded);
-        assert!(cx.read(|cx| review.read(cx).hover_element().is_none()));
+        assert!(cx.read(|cx| review.read(cx).hover_element(cx).is_none()));
     }
 
     #[gpui::test]
@@ -986,18 +1288,36 @@ mod tests {
 
     #[test]
     fn status_hints_list_only_available_keys() {
-        assert_eq!(status_hints(false), &[(Key::Definition, "定義")]);
+        let pr = TabId::Pr(0);
+        let outside = TabId::Outside("other.ts".into());
+        let hints = |tab, back| {
+            status_hints(Some(tab), back)
+                .map(|(key, _)| key)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            status_hints(true),
-            &[(Key::Definition, "定義"), (Key::Back, "戻る")]
+            hints(&pr, false),
+            [Hint::Hunk, Hint::Mark, Hint::Definition, Hint::Hover]
         );
-        assert_eq!(key_label(Key::Definition), "F12");
         assert_eq!(
-            key_label(Key::Back),
+            hints(&outside, true),
+            [Hint::Definition, Hint::Hover, Hint::Back, Hint::Close]
+        );
+        assert_eq!(key_label(Hint::Definition), "F12");
+        assert_eq!(
+            key_label(Hint::Back),
             if cfg!(target_os = "macos") {
                 "⌃-"
             } else {
                 "Ctrl+-"
+            }
+        );
+        assert_eq!(
+            key_label(Hint::Close),
+            if cfg!(target_os = "macos") {
+                "⌃W"
+            } else {
+                "Ctrl+W"
             }
         );
     }
