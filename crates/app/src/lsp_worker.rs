@@ -126,9 +126,10 @@ struct HoverSlot {
 
 impl Thread {
     fn send(&self, request: Request) -> Result<(), mpsc::SendError<Request>> {
+        // Submit requests under the same lock used to check the queue and take a hover.
+        let mut hover = self.hover.lock().unwrap();
         match request {
             Request::Hover(request) if !request.start => {
-                let mut hover = self.hover.lock().unwrap();
                 hover.revision += 1;
                 hover.pending = Some(request);
                 if !hover.wake_queued {
@@ -140,12 +141,15 @@ impl Thread {
                 }
                 Ok(())
             }
-            request => {
-                let mut hover = self.hover.lock().unwrap();
+            Request::Definition { .. }
+            | Request::Hover(_)
+            | Request::Retrust { .. }
+            | Request::Shutdown => {
                 hover.pending = None;
                 hover.revision += 1;
                 self.tx.send(request)
             }
+            _ => self.tx.send(request),
         }
     }
 
@@ -421,11 +425,8 @@ fn receive(
     hover: &Mutex<HoverSlot>,
     mut handle: impl FnMut(Request, &mut dyn FnMut() -> bool),
 ) {
-    let mut deferred = None;
     while !stopping.load(Ordering::Acquire) {
-        let request = if let Some(request) = deferred.take() {
-            request
-        } else {
+        let request = {
             let mut slot = hover.lock().unwrap();
             match rx.try_recv() {
                 Ok(request) => request,
@@ -433,24 +434,10 @@ fn receive(
                     if let Some(request) = slot.pending.take() {
                         let revision = slot.revision;
                         drop(slot);
+                        // Senders invalidate this revision only for requests that cancel hover.
                         let mut cancelled = || {
-                            let mut slot = hover.lock().unwrap();
-                            if stopping.load(Ordering::Acquire) || deferred.is_some() {
-                                return true;
-                            }
-                            // Preserve any ordinary request for the next loop iteration.
-                            match rx.try_recv() {
-                                Ok(Request::WakeHover) => {
-                                    slot.wake_queued = false;
-                                    slot.revision != revision
-                                }
-                                Ok(request) => {
-                                    deferred = Some(request);
-                                    true
-                                }
-                                Err(mpsc::TryRecvError::Empty) => slot.revision != revision,
-                                Err(mpsc::TryRecvError::Disconnected) => true,
-                            }
+                            stopping.load(Ordering::Acquire)
+                                || hover.lock().unwrap().revision != revision
                         };
                         handle(Request::Hover(request), &mut cancelled);
                         continue;
@@ -1095,6 +1082,73 @@ mod tests {
         assert_eq!(observed.recv_timeout(timeout).unwrap(), ("cancelled", 3));
         assert_eq!(observed.recv_timeout(timeout).unwrap(), ("definition", 2));
         assert_eq!(observed.recv_timeout(timeout).unwrap(), ("hover", 4));
+        worker.shutdown();
+        assert!(worker.join_until(Instant::now() + timeout));
+    }
+
+    #[test]
+    fn maintenance_requests_preserve_pending_and_active_hover() {
+        let timeout = Duration::from_secs(2);
+        let (begin, waiting) = mpsc::channel();
+        let (finish_hover, active) = mpsc::channel();
+        let (events, observed) = mpsc::channel();
+        let worker = spawn(move |rx, stopping, hover| {
+            waiting.recv_timeout(timeout).unwrap();
+            receive(
+                rx,
+                &stopping,
+                &AtomicU64::new(0),
+                &hover,
+                |request, cancelled| match request {
+                    Request::DidOpen(_) => events.send("open").unwrap(),
+                    Request::DidClose(_) => events.send("close").unwrap(),
+                    Request::WatchedFiles { .. } => events.send("watch").unwrap(),
+                    Request::RefreshTrust => events.send("trust").unwrap(),
+                    Request::Hover(_) => {
+                        events.send("hover").unwrap();
+                        active.recv_timeout(timeout).unwrap();
+                        assert!(!cancelled());
+                        events.send("complete").unwrap();
+                    }
+                    _ => unreachable!(),
+                },
+            );
+        })
+        .unwrap();
+        let maintenance = || {
+            for request in [
+                Request::DidOpen("b.ts".into()),
+                Request::DidClose("b.ts".into()),
+                Request::WatchedFiles {
+                    changes: Vec::new(),
+                    reopen: false,
+                },
+                Request::RefreshTrust,
+            ] {
+                assert!(worker.send(request).is_ok());
+            }
+        };
+        assert!(
+            worker
+                .send(Request::Hover(HoverRequest {
+                    path: "a.ts".into(),
+                    position: HoverPosition { line: 0, byte: 0 },
+                    start: false,
+                    request_id: 1,
+                    reply: async_channel::bounded(1).0,
+                }))
+                .is_ok()
+        );
+        maintenance();
+        begin.send(()).unwrap();
+        for event in ["open", "close", "watch", "trust", "hover"] {
+            assert_eq!(observed.recv_timeout(timeout).unwrap(), event);
+        }
+        maintenance();
+        finish_hover.send(()).unwrap();
+        for event in ["complete", "open", "close", "watch", "trust"] {
+            assert_eq!(observed.recv_timeout(timeout).unwrap(), event);
+        }
         worker.shutdown();
         assert!(worker.join_until(Instant::now() + timeout));
     }

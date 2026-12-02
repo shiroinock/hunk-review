@@ -37,12 +37,15 @@ pub(super) fn format(contents: HoverContents) -> Option<HoverInfo> {
     if text.len() > LIMIT {
         if !plain {
             let (open, ended_with_close) = fences(&markdown);
-            if let Some((marker, length)) = open {
-                markdown.push('\n');
-                markdown.extend(std::iter::repeat_n(marker as char, length));
-            }
             if open.is_some() || ended_with_close {
-                markdown.push_str("\n\n");
+                if !markdown.ends_with('\n') {
+                    markdown.push('\n');
+                }
+                if let Some(length) = open {
+                    markdown.extend(std::iter::repeat_n('`', length));
+                    markdown.push('\n');
+                }
+                markdown.push('\n');
             }
         }
         markdown.push('…');
@@ -73,23 +76,16 @@ fn marked(text: MarkedString) -> String {
     }
 }
 
-fn fences(text: &str) -> (Option<(u8, usize)>, bool) {
+fn fences(text: &str) -> (Option<usize>, bool) {
     let mut open = None;
     let mut ended_with_close = false;
     for line in text.lines() {
         ended_with_close = false;
-        let line = line.trim_start().as_bytes();
-        let Some(&marker @ (b'`' | b'~')) = line.first() else {
-            continue;
-        };
-        let length = line.iter().take_while(|&&byte| byte == marker).count();
+        let line = line.trim();
+        let length = line.bytes().take_while(|&byte| byte == b'`').count();
         match open {
-            None if length >= 3 => open = Some((marker, length)),
-            Some((fence, minimum))
-                if marker == fence
-                    && length >= minimum
-                    && line[length..].iter().all(u8::is_ascii_whitespace) =>
-            {
+            None if length >= 3 => open = Some(length),
+            Some(minimum) if length >= minimum && length == line.len() => {
                 open = None;
                 ended_with_close = true;
             }
@@ -129,7 +125,7 @@ mod tests {
 
     #[test]
     fn hover_closes_truncated_code_fences_but_keeps_plain_text() {
-        for marker in ["````", "~~~"] {
+        for marker in ["```", "````"] {
             let text = format!("{marker}ruby\n{}", "x".repeat(LIMIT));
             let prefix = &text[..LIMIT];
             let markdown = markup(text.clone(), MarkupKind::Markdown).unwrap();
@@ -146,5 +142,19 @@ mod tests {
                 .markdown,
             format!("{closed}\n\n…"),
         );
+    }
+
+    #[test]
+    fn hover_truncation_keeps_tilde_fences_as_text() {
+        let text = format!("~~~ruby\n{}", "x".repeat(LIMIT));
+        let expected = format!("{}…", &text[..LIMIT]);
+        assert_eq!(markup(text, MarkupKind::Markdown).unwrap().markdown, expected);
+    }
+
+    #[test]
+    fn hover_truncation_closes_fence_after_newline_without_blank_code_line() {
+        let prefix = format!("```\n{}\n", "x".repeat(LIMIT - 5));
+        let hover = markup(format!("{prefix}more"), MarkupKind::Markdown).unwrap();
+        assert_eq!(hover.markdown, format!("{prefix}```\n\n…"));
     }
 }

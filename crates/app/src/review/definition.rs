@@ -38,9 +38,9 @@ pub(super) fn key_label(key: Key) -> &'static str {
     }
 }
 
-fn status_hints(has_back: bool) -> &'static [(Key, &'static str)] {
+fn status_hints(has_worker: bool, has_back: bool) -> &'static [(Key, &'static str)] {
     const HINTS: &[(Key, &str)] = &[(Key::Definition, "定義"), (Key::Back, "戻る")];
-    &HINTS[..if has_back { 2 } else { 1 }]
+    &HINTS[usize::from(!has_worker)..1 + usize::from(has_back)]
 }
 
 pub(super) struct OutsideTab {
@@ -640,7 +640,7 @@ impl Review {
         if self.trust_save_failed {
             bar = bar.start(StatusItem::badge("信頼の保存失敗", Tone::Danger));
         }
-        for &(key, label) in status_hints(!self.history.is_empty()) {
+        for &(key, label) in status_hints(self.worker.is_some(), !self.history.is_empty()) {
             let hint = KeyHint::new(key_label(key), label);
             bar = match key {
                 Key::Definition => bar.end(hint),
@@ -986,9 +986,9 @@ mod tests {
 
     #[test]
     fn status_hints_list_only_available_keys() {
-        assert_eq!(status_hints(false), &[(Key::Definition, "定義")]);
+        assert_eq!(status_hints(true, false), &[(Key::Definition, "定義")]);
         assert_eq!(
-            status_hints(true),
+            status_hints(true, true),
             &[(Key::Definition, "定義"), (Key::Back, "戻る")]
         );
         assert_eq!(key_label(Key::Definition), "F12");
@@ -1000,6 +1000,12 @@ mod tests {
                 "Ctrl+-"
             }
         );
+    }
+
+    #[test]
+    fn status_hints_hide_f12_without_worker() {
+        assert!(status_hints(false, false).is_empty());
+        assert_eq!(status_hints(false, true), &[(Key::Back, "戻る")]);
     }
 
     #[cfg(debug_assertions)]
