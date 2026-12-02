@@ -214,8 +214,7 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
             Err(error)
                 if error
                     .downcast_ref::<CommandFailure>()
-                    .is_some_and(|e| e.code == Some(1)) =>
-            {}
+                    .is_some_and(|e| e.code == Some(1)) => {}
             Err(_) => bail!("部分 clone か確かめられない"),
         }
     }
@@ -407,6 +406,14 @@ impl Repo {
             .is_ok_and(|metadata| metadata.len() > 0)
     }
 
+    fn alternate_repair(&self, worktree: &Path) -> String {
+        format!(
+            "窓を閉じ、キャッシュの clone ({:?}) と worktrees のリポジトリ ({:?}) を両方消す。次に開くとき取り直す",
+            self.git_dir,
+            worktree.parent().unwrap_or(worktree),
+        )
+    }
+
     pub(crate) fn explain_missing(
         &self,
         runner: &Runner,
@@ -415,10 +422,9 @@ impl Repo {
     ) -> anyhow::Error {
         if missing_objects(&error) && self.has_alternates() {
             runner.warn(&format!(
-                "{}。窓を閉じ、キャッシュの clone ({:?}) と worktrees のリポジトリ ({:?}) を両方消す。次に開くとき取り直す",
+                "{}。{}",
                 MissingAlternate::MESSAGE,
-                self.git_dir,
-                worktree.parent().unwrap_or(worktree),
+                self.alternate_repair(worktree),
             ));
             return MissingAlternate.into();
         }
@@ -433,8 +439,11 @@ impl Repo {
         git: &Git,
         pr: &PrRef,
         path: Option<&Path>,
+        worktree: &Path,
     ) -> Result<()> {
         let Some(path) = path else { return Ok(()) };
+        let alternates = self.alternates();
+        let mut lines = read_optional(&alternates)?.unwrap_or_default();
         let result = clone_objects(runner, git, path, pr).and_then(|objects| {
             ensure!(
                 !objects.starts_with(self.git_dir.canonicalize()?),
@@ -445,13 +454,17 @@ impl Repo {
         let objects = match result {
             Ok(objects) => objects,
             Err(error) => {
-                runner.warn(&format!("手元の clone を使えない ({path:?}) {error}"));
+                let reason = format!("手元の clone を使えない ({path:?}) {error}");
+                if lines.split(|&b| b == b'\n').any(|line| !line.is_empty()) {
+                    let message = format!("{reason}。{}", self.alternate_repair(worktree));
+                    runner.warn(&message);
+                    bail!("{message}");
+                }
+                runner.warn(&reason);
                 return Ok(());
             }
         };
         let line = objects.as_os_str().as_bytes();
-        let alternates = self.alternates();
-        let mut lines = read_optional(&alternates)?.unwrap_or_default();
         if lines
             .split(|&b| b == b'\n')
             .any(|existing| existing == line)

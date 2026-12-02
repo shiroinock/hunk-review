@@ -232,7 +232,8 @@ fn stage4_borrows_objects_without_writing_to_the_local_clone() {
     let foreign_row = format!("{}/objects\n", other.display());
     write(&repo.git_dir, "objects/info/alternates", &foreign_row);
     let path = repo.git_dir.join("objects/info/alternates");
-    repo.configure_alternate(&runner, &git, &pr, Some(&dir.join("linked")))
+    let worktree = Repo::worktree_path(&f.dirs, &pr);
+    repo.configure_alternate(&runner, &git, &pr, Some(&dir.join("linked")), &worktree)
         .unwrap();
     let objects = local.join(".git/objects").canonicalize().unwrap();
     let expected = format!("{foreign_row}{}\n", objects.display());
@@ -245,16 +246,17 @@ fn stage4_borrows_objects_without_writing_to_the_local_clone() {
     assert!(count.lines().any(|line| line == "in-pack: 0"), "{count}");
     assert_eq!(before, git_snapshot(&local.join(".git")));
 
-    repo.configure_alternate(&runner, &git, &pr, None).unwrap();
+    repo.configure_alternate(&runner, &git, &pr, None, &worktree)
+        .unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
-    repo.configure_alternate(&runner, &git, &pr, Some(&local))
+    repo.configure_alternate(&runner, &git, &pr, Some(&local), &worktree)
         .unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
     fixture_git(
         &remote,
         &["remote", "set-url", "origin", "https://example.com/o/r"],
     );
-    repo.configure_alternate(&runner, &git, &pr, Some(&remote))
+    repo.configure_alternate(&runner, &git, &pr, Some(&remote), &worktree)
         .unwrap();
     assert_eq!(
         std::fs::read_to_string(&path).unwrap(),
@@ -326,7 +328,9 @@ fn stage4_unusable_clones_fall_back_to_fetch() {
     .enumerate()
     {
         let repo = Repo::ensure(&runner, &git, &f.dirs.repos().join(index.to_string())).unwrap();
-        repo.configure_alternate(&runner, &git, &review_pr(1), Some(source))
+        let pr = review_pr(1);
+        let worktree = Repo::worktree_path(&f.dirs, &pr);
+        repo.configure_alternate(&runner, &git, &pr, Some(source), &worktree)
             .unwrap();
         assert!(!repo.git_dir.join("objects/info/alternates").exists());
         repo.fetch(
@@ -346,16 +350,12 @@ fn stage4_unusable_clones_fall_back_to_fetch() {
     assert!(log.contains("部分 clone は使えない"));
 }
 
-#[test]
-fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
+fn clone_session(f: &Fixture, pr: &PrRef) -> (hunk_review_core::session::Context, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
 
     use hunk_review_core::config::{Config, FetchAuth};
-    use hunk_review_core::repo::MissingAlternate;
-    use hunk_review_core::session::{Context, open};
+    use hunk_review_core::session::Context;
 
-    let f = fixture();
-    let pr = review_pr(1);
     let runner = Runner::new(&f.dirs).unwrap();
     let real_git = Git::new(&runner).unwrap();
     let dir = f._tmp.path();
@@ -412,6 +412,48 @@ esac
             wrapper: vec![],
         },
     };
+    (context, local)
+}
+
+#[test]
+fn stage4_rejects_new_partial_clone_when_cache_already_borrows_objects() {
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (context, local) = clone_session(&f, &pr);
+    let opened = open(&context, &pr).unwrap();
+    let repo = opened.repo.git_dir.clone();
+    let worktrees = opened.worktree.parent().unwrap().to_owned();
+    drop(opened);
+    let before = git_snapshot(&repo);
+    assert!(before.contains_key(Path::new("objects/info/alternates")));
+    let log_path = f.dirs.log().join("hunk-review.log");
+    let before_log = std::fs::read_to_string(&log_path).unwrap();
+
+    fixture_git(&local, &["config", "remote.origin.promisor", "true"]);
+    let error = open(&context, &pr).unwrap_err().to_string();
+    let after_log = std::fs::read_to_string(&log_path).unwrap();
+    let added_log = after_log.strip_prefix(&before_log).unwrap();
+    for message in [error.as_str(), added_log] {
+        assert!(message.contains("部分 clone は使えない"), "{message}");
+        assert!(message.contains("窓を閉じ"), "{message}");
+        assert!(message.contains(repo.to_str().unwrap()), "{message}");
+        assert!(message.contains(worktrees.to_str().unwrap()), "{message}");
+    }
+    assert!(!added_log.contains("git fetch"), "{added_log}");
+    assert_eq!(git_snapshot(&repo), before);
+    assert!(worktrees.join("pr-1").is_dir());
+}
+
+#[test]
+fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
+    use hunk_review_core::repo::MissingAlternate;
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (context, local) = clone_session(&f, &pr);
     let opened = open(&context, &pr).unwrap();
     let lock_path = opened.worktree.with_extension("lock");
     let other = std::fs::File::open(&lock_path).unwrap();

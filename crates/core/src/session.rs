@@ -113,7 +113,7 @@ fn prepare(
     let _cache = Repo::cache_lock(&path)?;
     let repo = Repo::ensure(&cx.runner, &cx.git, &path)?;
     let alternate = cx.config.clones.get(&pr.repo_arg()).map(PathBuf::as_path);
-    let (info, merge_base, files) = fetch_diff(cx, pr, &repo, via, alternate)
+    let (info, merge_base, files) = fetch_diff(cx, pr, &repo, via, alternate, &worktree)
         .map_err(|error| repo.explain_missing(&cx.runner, &worktree, error))?;
     Ok(Opened {
         pr: pr.clone(),
@@ -132,11 +132,12 @@ fn fetch_diff(
     repo: &Repo,
     via: FetchVia<'_>,
     alternate: Option<&Path>,
+    worktree: &Path,
 ) -> Result<(PrInfo, String, Vec<FileChange>)> {
     // A push between gh's answer and the fetch leaves the fetched head past gh's: ask again once.
     let mut info = cx.gh.pr_view(&cx.runner, pr)?;
     for attempt in 0..2 {
-        repo.configure_alternate(&cx.runner, &cx.git, pr, alternate)?;
+        repo.configure_alternate(&cx.runner, &cx.git, pr, alternate, worktree)?;
         repo.fetch(
             &cx.runner,
             &cx.git,

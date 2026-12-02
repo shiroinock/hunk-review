@@ -1,6 +1,6 @@
 //! hunk-review: a GitHub PR, every file in full, in tabs.
 //!
-//!   hunk-review <PR> [--theme system|paper|ink] [--clone <path>]
+//!   hunk-review <PR> [--theme system|paper|ink]
 //!       <PR>: owner/repo#123, https://github.com/owner/repo/pull/123, or 123 inside a clone
 //!   hunk-review --clean [--dry-run]    古い worktree の掃除
 //!   hunk-review <PR> --capture <dir>   PNGs of the window (feature capture), then quits
@@ -17,7 +17,6 @@ mod review;
 mod review_progress;
 mod scroll_anchor;
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -38,7 +37,6 @@ struct Args {
     target: Option<String>,
     theme: Option<ThemeSetting>,
     capture: Option<capture::Options>,
-    local_clone: Option<PathBuf>,
     clean: bool,
     dry_run: bool,
 }
@@ -56,7 +54,6 @@ fn args() -> Result<Args, String> {
     let mut target = None;
     let mut theme = None;
     let mut capture = None;
-    let mut local_clone = None;
     let mut clean = false;
     let mut dry_run = false;
     #[cfg(feature = "capture")]
@@ -77,7 +74,6 @@ fn args() -> Result<Args, String> {
                 );
             }
             "--capture" => capture = Some(value()?.into()),
-            "--clone" => local_clone = Some(value()?.into()),
             "--clean" => clean = true,
             "--dry-run" => dry_run = true,
             #[cfg(feature = "capture")]
@@ -95,8 +91,7 @@ fn args() -> Result<Args, String> {
         None if marks.is_empty() => None,
         None => return Err("--capture-mark には --capture が要る".into()),
     };
-    if clean && (target.is_some() || theme.is_some() || capture.is_some() || local_clone.is_some())
-    {
+    if clean && (target.is_some() || theme.is_some() || capture.is_some()) {
         return Err("--clean に指定できるのは --dry-run だけ".into());
     }
     if !clean && dry_run {
@@ -109,7 +104,6 @@ fn args() -> Result<Args, String> {
         target,
         theme,
         capture,
-        local_clone,
         clean,
         dry_run,
     })
@@ -155,14 +149,11 @@ fn setup() -> Result<Option<Launch>, String> {
         config::Theme::Paper => ThemeSetting::Fixed(Mode::Paper),
         config::Theme::Ink => ThemeSetting::Fixed(Mode::Ink),
     });
-    let mut cx = Context::new(dirs, config).map_err(|e| format!("{e:#}"))?;
+    let cx = Context::new(dirs, config).map_err(|e| format!("{e:#}"))?;
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
     let pr = cx
         .target(args.target.as_deref().ok_or_else(usage)?, &cwd)
         .map_err(|e| format!("{e:#}"))?;
-    if let Some(path) = args.local_clone {
-        cx.config.clones.insert(pr.repo_arg(), path);
-    }
     Ok(Some(Launch {
         context: Arc::new(cx),
         pr,

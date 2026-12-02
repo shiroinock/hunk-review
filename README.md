@@ -13,7 +13,6 @@ nix run github:shiroinock/hunk-review -- 123            # 手元の clone の中
 ```
 
 - `--theme system|paper|ink`:外観。既定は OS に従う(開いたまま切り替わる)。
-- `hunk-review <PR> --clone <path>` で、開く PR のリポジトリに今回だけ手元の clone を指定する。設定ファイルへの保存は行わず、キャッシュの alternates に追記した行は残る。
 - `hunk-review --clean [--dry-run]` で、窓を開かずに古い worktree を掃除する。`--dry-run` は候補と理由を表示する。
 - PR の情報は `gh pr view` で取る。gh にログインしておく(`gh auth login`)。
 - 中身は手元の git で読む。キャッシュの clone と PR ごとの worktree を `$XDG_CACHE_HOME/hunk-review/` に作る。手元の clone を指定したときは object だけ借りる。手元には書かない。
@@ -56,7 +55,7 @@ command = ["typescript-language-server", "--stdio"]
 
 - アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、コマンドの名前と終わりのコード、worktree の掃除や手元の clone の利用結果を残す。
 - git・gh は、シェルを通さず、掃除した `PATH`(相対・空の項目と、キャッシュの中を除く)から探した絶対の path で起こす。fetch のほかの git は利用者の設定を切り、PR の `.gitattributes` を読まない。
-- 手元の clone の指定を外したり替えたりしても、キャッシュは以前の alternates から引き続き object を借りる。「手元の clone の object が無い」と出たら、該当する窓を閉じ、標準エラーに出る `$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git` と `$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/` を両方消す。次に PR を開くと取り直す。
+- 手元の clone の指定を外したり替えたりしても、以前の alternates の行は残る。借用済みのキャッシュで指定先の検証に失敗したときや、「手元の clone の object が無い」と出たときは、該当する窓を閉じ、標準エラーに出る `$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git` と `$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/` を両方消す。次に PR を開くと取り直す。
 
 ## LSP
 
