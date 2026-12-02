@@ -2,7 +2,10 @@
 //!
 //! These need `ruby-lsp`, `ruby` and `bundle` on PATH, so they skip when one is missing
 //! (`nix build` has none of them in its sandbox; the steps to run them by hand are in the README).
-//! A `bundle` shim in front of PATH records every call, then runs the real bundler.
+//! Shims in front of PATH record every start of `ruby-lsp` and every `bundle` call hunk-review makes
+//! (ruby-lsp runs its own bundle step by absolute path, so what proves it did not start is the
+//! `ruby-lsp` record and the missing `.ruby-lsp/`). The trusted tests let ruby-lsp build its bundle
+//! with the user's own gem home and `BUNDLE_*` settings.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -106,15 +109,17 @@ impl Real {
         real.write("Gemfile", "source 'https://rubygems.org'\n");
         // ruby-lsp refuses to start without a Gemfile.lock, and a PR's repo commits one.
         let locked = std::process::Command::new(&bundle)
-            .arg("lock")
+            .args(["lock", "--local"])
             .current_dir(&real.worktree)
             .output()
             .unwrap();
-        assert!(
-            locked.status.success(),
-            "{}",
-            String::from_utf8_lossy(&locked.stderr)
-        );
+        if !locked.status.success() {
+            println!(
+                "skip: bundle lock --local が通らない: {}",
+                String::from_utf8_lossy(&locked.stderr)
+            );
+            return None;
+        }
         real.write("a.rb", "Greeter.new.hello\n");
         real.write("b.rb", "class Greeter\n  def hello\n  end\nend\n");
         real.write(

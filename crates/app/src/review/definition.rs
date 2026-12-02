@@ -905,14 +905,15 @@ mod tests {
         };
         // tsserver answers with the import itself (or an error) until its project has loaded.
         let mut asked = || manager.definition("a.ts", press.line, press.col);
-        let mut targets = Vec::new();
-        for _ in 0..120 {
-            targets = asked().unwrap_or_default();
-            if targets.first() == Some(&expected) {
+        let mut last = Ok(Vec::new());
+        for _ in 0..240 {
+            last = asked();
+            if last.as_ref().is_ok_and(|t| t.first() == Some(&expected)) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
+        let targets = last.unwrap_or_else(|e| panic!("定義が返らない: {e:#}"));
         assert_eq!(targets, [expected]);
 
         // b.ts is not in the PR: a tab outside it. (The way back is the history's own unit test;
@@ -931,24 +932,22 @@ mod tests {
             changed_paths: &both,
             ..input
         });
+        let in_pr = Target::InPr {
+            path: "b.ts".into(),
+            line: 0,
+            character: 16,
+        };
         let mut targets = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..240 {
             targets = manager
                 .definition("a.ts", press.line, press.col)
                 .unwrap_or_default();
-            if !targets.is_empty() {
+            if targets.first() == Some(&in_pr) {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        assert_eq!(
-            targets,
-            [Target::InPr {
-                path: "b.ts".into(),
-                line: 0,
-                character: 16
-            }]
-        );
+        assert_eq!(targets, [in_pr]);
         assert_eq!(
             jump::route_reply(Ok(&targets), &["a.ts", "b.ts"]),
             Action::OpenPr { index: 1, line: 0 }
