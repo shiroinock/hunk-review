@@ -1,0 +1,367 @@
+//! LSP over stdio. One request at a time, with the pipe I/O off the caller's thread.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::Path;
+use std::process::Child;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use lsp_types::{
+    DidChangeWatchedFilesParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams, FileEvent,
+    GotoDefinitionParams, InitializeParams, InitializeResult, InitializedParams, Position,
+    TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Uri,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use super::target::file_uri;
+use crate::proc::{Command, Runner, kill_group, redact};
+
+const DEFINITION_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_HEADER: usize = 8192;
+const MAX_CONTENT: usize = 64 * 1024 * 1024;
+
+pub struct Client {
+    child: Child,
+    outgoing: Sender<Value>,
+    replies: Receiver<Result<Value>>,
+    connected: Arc<AtomicBool>,
+    next_id: u64,
+    initialized: bool,
+    stopped: bool,
+}
+
+impl Client {
+    pub fn start(
+        runner: &Runner,
+        command: &Command,
+        worktree: &Path,
+        options: Option<Value>,
+        initialize_timeout: Duration,
+    ) -> Result<Self> {
+        let root_uri = file_uri(worktree)?;
+        let mut client = Self::spawn(runner, command)?;
+        #[allow(deprecated)]
+        let params = InitializeParams {
+            process_id: Some(std::process::id()),
+            root_uri: Some(root_uri),
+            initialization_options: options,
+            ..InitializeParams::default()
+        };
+        let response = client.request("initialize", Some(params), initialize_timeout)?;
+        serde_json::from_value::<InitializeResult>(response)
+            .context("initialize の答えが読めない")?;
+        client.notify("initialized", InitializedParams {})?;
+        client.initialized = true;
+        Ok(client)
+    }
+
+    fn spawn(runner: &Runner, command: &Command) -> Result<Self> {
+        let mut child = runner.spawn_server(command)?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let (outgoing, writes) = mpsc::channel();
+        let (incoming, replies) = mpsc::channel();
+        let connected = Arc::new(AtomicBool::new(true));
+        let read_connected = Arc::clone(&connected);
+        let write_connected = Arc::clone(&connected);
+        let read_outgoing = outgoing.clone();
+        let write_incoming = incoming.clone();
+
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let packet = match read_frame(&mut reader) {
+                    Ok(Some(packet)) => packet,
+                    result => {
+                        read_connected.store(false, Ordering::Relaxed);
+                        let error = match result {
+                            Err(err) => err.context("LSP の出力を読めない"),
+                            _ => anyhow::anyhow!("言語サーバーが終了した"),
+                        };
+                        let _ = incoming.send(Err(error));
+                        break;
+                    }
+                };
+                if let Some(method) = packet.get("method").and_then(Value::as_str) {
+                    if let Some(id) = packet.get("id") {
+                        let result = server_result(method, &packet);
+                        let reply = json!({ "jsonrpc": "2.0", "id": id, "result": result });
+                        if read_outgoing.send(reply).is_err() {
+                            break;
+                        }
+                    }
+                } else if packet.get("id").is_some() && incoming.send(Ok(packet)).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            let mut stdin = stdin;
+            for packet in writes {
+                if let Err(error) = write_frame(&mut stdin, &packet) {
+                    write_connected.store(false, Ordering::Relaxed);
+                    let _ = write_incoming.send(Err(error.context("LSP に書き込めない")));
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            outgoing,
+            replies,
+            connected,
+            next_id: 0,
+            initialized: false,
+            stopped: false,
+        })
+    }
+
+    pub fn is_running(&mut self) -> bool {
+        self.is_connected() && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    pub(super) fn is_connected(&self) -> bool {
+        !self.stopped && self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn did_open(&self, uri: Uri, language_id: &str, text: String) -> Result<()> {
+        self.notify(
+            "textDocument/didOpen",
+            DidOpenTextDocumentParams {
+                text_document: TextDocumentItem {
+                    uri,
+                    language_id: language_id.into(),
+                    version: 1,
+                    text,
+                },
+            },
+        )
+    }
+
+    pub fn did_close(&self, uri: Uri) -> Result<()> {
+        self.notify(
+            "textDocument/didClose",
+            DidCloseTextDocumentParams {
+                text_document: TextDocumentIdentifier { uri },
+            },
+        )
+    }
+
+    pub fn did_change_watched_files(&self, changes: Vec<FileEvent>) -> Result<()> {
+        self.notify(
+            "workspace/didChangeWatchedFiles",
+            DidChangeWatchedFilesParams { changes },
+        )
+    }
+
+    pub fn definition(&mut self, uri: Uri, line: u32, utf16_character: u32) -> Result<Value> {
+        self.request(
+            "textDocument/definition",
+            Some(GotoDefinitionParams {
+                text_document_position_params: TextDocumentPositionParams {
+                    text_document: TextDocumentIdentifier { uri },
+                    position: Position::new(line, utf16_character),
+                },
+                work_done_progress_params: Default::default(),
+                partial_result_params: Default::default(),
+            }),
+            DEFINITION_TIMEOUT,
+        )
+    }
+
+    pub fn shutdown(&mut self) {
+        if self.stopped {
+            return;
+        }
+        let deadline = Instant::now() + SHUTDOWN_TIMEOUT;
+        if self.initialized
+            && self
+                .request("shutdown", None::<()>, SHUTDOWN_TIMEOUT)
+                .is_ok()
+            && self
+                .send(json!({ "jsonrpc": "2.0", "method": "exit" }))
+                .is_ok()
+        {
+            while Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => {
+                        self.stopped = true;
+                        return;
+                    }
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+        }
+        kill_group(&mut self.child);
+        self.stopped = true;
+    }
+
+    fn request(
+        &mut self,
+        method: &str,
+        params: Option<impl Serialize>,
+        timeout: Duration,
+    ) -> Result<Value> {
+        self.next_id += 1;
+        let id = self.next_id;
+        let mut packet = json!({ "jsonrpc": "2.0", "id": id, "method": method });
+        if let Some(params) = params {
+            packet["params"] = serde_json::to_value(params)?;
+        }
+        let deadline = Instant::now() + timeout;
+        self.send(packet)?;
+        loop {
+            let now = Instant::now();
+            let received = if now < deadline {
+                self.replies.recv_timeout(deadline - now)
+            } else {
+                Err(mpsc::RecvTimeoutError::Timeout)
+            };
+            let reply = match received {
+                Ok(reply) => reply?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    let _ = self.notify("$/cancelRequest", json!({ "id": id }));
+                    bail!("LSP {method} が時間切れ");
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("言語サーバーが終了した"),
+            };
+            if reply.get("id").and_then(Value::as_u64) != Some(id) {
+                continue;
+            }
+            if let Some(error) = reply.get("error") {
+                let message = error.get("message").and_then(Value::as_str).unwrap_or("");
+                bail!("LSP {method} が失敗した: {}", redact(message));
+            }
+            return reply
+                .get("result")
+                .cloned()
+                .context("LSP の答えに result が無い");
+        }
+    }
+
+    fn notify(&self, method: &str, params: impl Serialize) -> Result<()> {
+        let params = serde_json::to_value(params)?;
+        self.send(json!({ "jsonrpc": "2.0", "method": method, "params": params }))
+    }
+
+    fn send(&self, packet: Value) -> Result<()> {
+        self.outgoing
+            .send(packet)
+            .map_err(|_| anyhow::anyhow!("言語サーバーが終了した"))
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn server_result(method: &str, packet: &Value) -> Value {
+    if method == "workspace/configuration" {
+        let len = packet["params"]["items"].as_array().map_or(0, Vec::len);
+        Value::Array(vec![Value::Null; len])
+    } else {
+        Value::Null
+    }
+}
+
+fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
+    let mut content_length = None;
+    let mut remaining = MAX_HEADER;
+    loop {
+        let mut line = String::new();
+        let read = reader
+            .by_ref()
+            .take(remaining as u64)
+            .read_line(&mut line)?;
+        if read == 0 && remaining == MAX_HEADER {
+            return Ok(None);
+        }
+        if read == 0 || !line.ends_with('\n') {
+            bail!("LSP ヘッダーが途中で終わった");
+        }
+        remaining -= read;
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').context("LSP ヘッダーが不正")?;
+        if name.eq_ignore_ascii_case("Content-Length") {
+            let length: usize = value
+                .trim()
+                .parse()
+                .context("LSP の Content-Length が不正")?;
+            if length > MAX_CONTENT || content_length.replace(length).is_some() {
+                bail!("LSP の Content-Length が不正");
+            }
+        }
+    }
+    let mut bytes = vec![0; content_length.context("LSP の Content-Length が無い")?];
+    reader.read_exact(&mut bytes)?;
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn write_frame(writer: &mut impl Write, value: &Value) -> Result<()> {
+    let body = serde_json::to_vec(value)?;
+    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+    writer.write_all(&body)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Converts a UTF-8 byte offset on one line to a UTF-16 code-unit offset.
+pub fn utf8_to_utf16(line: &str, byte: usize) -> Option<u32> {
+    u32::try_from(line.get(..byte)?.encode_utf16().count()).ok()
+}
+
+/// Converts a UTF-16 code-unit offset to a UTF-8 byte offset. Offsets inside a character fail.
+pub fn utf16_to_utf8(line: &str, character: u32) -> Option<usize> {
+    let mut remaining = character;
+    for (byte, ch) in line.char_indices() {
+        if remaining == 0 {
+            return Some(byte);
+        }
+        remaining = remaining.checked_sub(ch.len_utf16() as u32)?;
+    }
+    (remaining == 0).then_some(line.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn stdio_frames_count_bytes_and_keep_message_boundaries() {
+        let mut buffer = Vec::new();
+        let text = json!({ "text": "あ😀" });
+        write_frame(&mut buffer, &text).unwrap();
+        write_frame(&mut buffer, &Value::Null).unwrap();
+        let mut reader = Cursor::new(buffer);
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(text));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(Value::Null));
+        assert_eq!(read_frame(&mut reader).unwrap(), None);
+        assert!(read_frame(&mut Cursor::new(b"Content-Length: 5\r\n\r\nnull")).is_err());
+    }
+
+    #[test]
+    fn utf16_offsets_count_surrogate_pairs() {
+        let line = "あ😀z";
+        for (byte, character) in [(0, 0), (3, 1), (7, 3), (8, 4)] {
+            assert_eq!(utf8_to_utf16(line, byte), Some(character));
+            assert_eq!(utf16_to_utf8(line, character), Some(byte));
+        }
+        assert_eq!(utf8_to_utf16(line, 4), None);
+        assert_eq!(utf16_to_utf8(line, 2), None);
+        assert_eq!(utf16_to_utf8(line, 5), None);
+    }
+}

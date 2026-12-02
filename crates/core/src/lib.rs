@@ -8,8 +8,10 @@
 //! - [`hunk`]: the `-U3` hunks, their keys, and the rows of the whole file around them.
 //! - [`marks`]: the local review marks and their progress in the current diff.
 //! - [`session`]: opening a PR from end to end, and loading one file.
+//! - [`lsp`]: language servers for a PR worktree, trust, and definition targets.
 pub mod config;
 pub mod hunk;
+pub mod lsp;
 pub mod marks;
 pub mod pr;
 pub mod proc;

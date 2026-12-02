@@ -1,0 +1,437 @@
+//! Lazy language servers, with one process per language and PR worktree.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail, ensure};
+use lsp_types::{FileEvent, Uri};
+use serde_json::{Value, json};
+
+use super::client::Client;
+use super::deps::{ensure_node_modules, environment};
+use super::target::{Target, classify, file_uri};
+use super::trust::{Transition, Trust, TrustInput, decide, transition};
+use crate::config::{Config, Dirs, Lsp};
+use crate::proc::{Command, Runner, redact};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Language {
+    Ruby,
+    TypeScript,
+}
+
+impl Language {
+    pub fn for_path(path: impl AsRef<Path>) -> Option<Self> {
+        language_id(path.as_ref()).map(|(language, _)| language)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ruby => "ruby-lsp",
+            Self::TypeScript => "ts-ls",
+        }
+    }
+}
+
+fn language_id(path: &Path) -> Option<(Language, &'static str)> {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    match extension.to_ascii_lowercase().as_str() {
+        "rb" | "rake" | "gemspec" | "ru" => Some((Language::Ruby, "ruby")),
+        "ts" | "mts" | "cts" => Some((Language::TypeScript, "typescript")),
+        "tsx" => Some((Language::TypeScript, "typescriptreact")),
+        "js" | "mjs" | "cjs" | "es6" => Some((Language::TypeScript, "javascript")),
+        "jsx" => Some((Language::TypeScript, "javascriptreact")),
+        _ if matches!(
+            path.file_name().and_then(|s| s.to_str()),
+            Some("Gemfile" | "Rakefile")
+        ) =>
+        {
+            Some((Language::Ruby, "ruby"))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    Off,
+    Ready,
+    Failed(String),
+}
+
+impl Status {
+    pub fn label(&self, language: Language) -> &'static str {
+        match (language, self) {
+            (Language::Ruby, Self::Off) => "ruby-lsp off",
+            (Language::Ruby, Self::Ready) => "ruby-lsp ✓",
+            (Language::Ruby, Self::Failed(_)) => "ruby-lsp !",
+            (Language::TypeScript, Self::Off) => "ts-ls off",
+            (Language::TypeScript, Self::Ready) => "ts-ls ✓",
+            (Language::TypeScript, Self::Failed(_)) => "ts-ls !",
+        }
+    }
+}
+
+#[derive(Default)]
+enum Slot {
+    #[default]
+    Idle,
+    Running(Box<Server>),
+    Failed(String),
+}
+
+struct Server {
+    client: Client,
+    documents: BTreeMap<PathBuf, Document>,
+    trusted: bool,
+    restarted: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct Document {
+    uri: Uri,
+    text: String,
+}
+
+pub struct LspManager {
+    worktree: PathBuf,
+    runner: Runner,
+    dirs: Dirs,
+    config: Lsp,
+    changed_paths: Vec<String>,
+    trust: Trust,
+    ruby: Slot,
+    typescript: Slot,
+}
+
+impl LspManager {
+    pub fn new(
+        runner: &Runner,
+        worktree: &Path,
+        dirs: &Dirs,
+        config: &Config,
+        input: &TrustInput<'_>,
+    ) -> Result<Self> {
+        let worktree = worktree
+            .canonicalize()
+            .with_context(|| format!("{} の実体の path が分からない", worktree.display()))?;
+        ensure!(
+            worktree.is_dir(),
+            "{} はディレクトリではない",
+            worktree.display()
+        );
+        let runner = runner.excluding(&[worktree.clone(), dirs.cache.clone()]);
+        Ok(Self {
+            worktree,
+            runner,
+            dirs: dirs.clone(),
+            config: config.lsp.clone(),
+            changed_paths: input.changed_paths.to_vec(),
+            trust: decide(input),
+            ruby: Slot::Idle,
+            typescript: Slot::Idle,
+        })
+    }
+
+    pub fn status(&self, language: Language) -> Status {
+        match self.slot(language) {
+            Slot::Idle => Status::Off,
+            Slot::Running(server) if server.client.is_connected() => Status::Ready,
+            Slot::Running(_) => Status::Failed("言語サーバーが終了した".into()),
+            Slot::Failed(message) => Status::Failed(message.clone()),
+        }
+    }
+
+    /// Rechecks trust before the caller checks out a new head.
+    pub fn retrust(&mut self, new_input: &TrustInput<'_>) -> Transition {
+        let new = decide(new_input);
+        let change = transition(&self.trust, &new);
+        self.trust = new;
+        self.changed_paths = new_input.changed_paths.to_vec();
+        match change {
+            Transition::Downgraded(_) => {
+                self.ruby = Slot::Idle;
+                self.typescript = Slot::Idle;
+            }
+            Transition::Upgraded => {
+                if matches!(self.typescript, Slot::Failed(_)) {
+                    self.typescript = Slot::Idle;
+                }
+            }
+            Transition::Unchanged => {}
+        }
+        change
+    }
+
+    /// Looks up a position in a worktree-relative file. Positions are zero-based UTF-16.
+    pub fn definition(
+        &mut self,
+        path: impl AsRef<Path>,
+        line: u32,
+        utf16_character: u32,
+    ) -> Result<Vec<Target>> {
+        let path = path.as_ref();
+        let Some((language, id)) = language_id(path) else {
+            return Ok(Vec::new());
+        };
+        let Some(uri) = self.open_document(path, language, id)? else {
+            return Ok(Vec::new());
+        };
+        let Slot::Running(server) = self.slot_mut(language) else {
+            unreachable!()
+        };
+        let reply = server.client.definition(uri, line, utf16_character)?;
+        classify(reply, &self.worktree, &self.changed_paths)
+    }
+
+    pub fn did_open(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        if let Some((language, id)) = language_id(path) {
+            self.open_document(path, language, id)?;
+        }
+        Ok(())
+    }
+
+    pub fn did_close(&mut self, path: impl AsRef<Path>) -> Result<()> {
+        let path = path.as_ref();
+        if let Some(language) = Language::for_path(path)
+            && let Slot::Running(server) = self.slot_mut(language)
+        {
+            server.close(path)?;
+        }
+        Ok(())
+    }
+
+    /// Sends changes after checkout, then closes and reopens documents whose contents changed.
+    pub fn did_change_watched_files(&mut self, changes: Vec<FileEvent>) -> Result<()> {
+        for language in [Language::Ruby, Language::TypeScript] {
+            let root = self.worktree.clone();
+            let Slot::Running(server) = self.slot_mut(language) else {
+                continue;
+            };
+            if !server.client.is_running() {
+                continue;
+            }
+            server.client.did_change_watched_files(changes.clone())?;
+            let paths: Vec<_> = server.documents.keys().cloned().collect();
+            for path in paths {
+                match read_document(&root, &path) {
+                    Ok(document) => {
+                        let (_, id) = language_id(&path).expect("open document language");
+                        server.open(&path, id, document)?;
+                    }
+                    Err(_) => server.close(&path)?,
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn open_document(&mut self, path: &Path, language: Language, id: &str) -> Result<Option<Uri>> {
+        if language == Language::Ruby && self.trust != Trust::Trusted {
+            return Ok(None);
+        }
+        let document = read_document(&self.worktree, path)?;
+        let uri = document.uri.clone();
+        self.server(language)?.open(path, id, document)?;
+        Ok(Some(uri))
+    }
+
+    fn server(&mut self, language: Language) -> Result<&mut Server> {
+        let trusted = self.trust == Trust::Trusted;
+        let mut restart = false;
+        let mut start = false;
+        match self.slot_mut(language) {
+            Slot::Idle => start = true,
+            Slot::Failed(message) => bail!("{message}"),
+            Slot::Running(server) if server.trusted != trusted => start = true,
+            Slot::Running(server) => {
+                if !server.client.is_running() {
+                    if server.restarted {
+                        let message = "言語サーバーが再起動後に終了した";
+                        *self.slot_mut(language) = Slot::Failed(message.into());
+                        bail!("{message}");
+                    }
+                    start = true;
+                    restart = true;
+                }
+            }
+        }
+        if start {
+            *self.slot_mut(language) = Slot::Idle;
+            let slot = match self.start(language, trusted, restart) {
+                Ok(server) => Slot::Running(Box::new(server)),
+                Err(error) => Slot::Failed(redact(&format!("{error:#}"))),
+            };
+            *self.slot_mut(language) = slot;
+        }
+        match self.slot_mut(language) {
+            Slot::Running(server) => Ok(server),
+            Slot::Failed(message) => bail!("{message}"),
+            Slot::Idle => unreachable!(),
+        }
+    }
+
+    fn slot(&self, language: Language) -> &Slot {
+        match language {
+            Language::Ruby => &self.ruby,
+            Language::TypeScript => &self.typescript,
+        }
+    }
+
+    fn slot_mut(&mut self, language: Language) -> &mut Slot {
+        match language {
+            Language::Ruby => &mut self.ruby,
+            Language::TypeScript => &mut self.typescript,
+        }
+    }
+
+    fn start(&self, language: Language, trusted: bool, restarted: bool) -> Result<Server> {
+        let (configured, default): (&[String], &[&str]) = match language {
+            Language::Ruby => (&self.config.ruby.command, &["ruby-lsp"]),
+            Language::TypeScript => (
+                &self.config.typescript.command,
+                &["typescript-language-server", "--stdio"],
+            ),
+        };
+        let command = if let Some((program, args)) = configured.split_first() {
+            Command::new(language.label(), self.runner.resolve(program)?).args(args)
+        } else {
+            Command::new(language.label(), self.runner.resolve(default[0])?).args(&default[1..])
+        }
+        .env(environment());
+        let options = if language == Language::TypeScript {
+            if trusted {
+                ensure_node_modules(&self.runner, &self.worktree, &self.dirs)?;
+            }
+            Some(self.typescript_options(trusted)?)
+        } else {
+            None
+        };
+        let timeout = Duration::from_secs(if language == Language::Ruby { 180 } else { 30 });
+        let client = Client::start(&self.runner, &command, &self.worktree, options, timeout)?;
+        Ok(Server {
+            client,
+            documents: BTreeMap::new(),
+            trusted,
+            restarted,
+        })
+    }
+
+    fn typescript_options(&self, trusted: bool) -> Result<Value> {
+        let local = self
+            .worktree
+            .join("node_modules/typescript/lib/tsserver.js");
+        let configured = self.config.typescript.tsserver.as_ref().map(PathBuf::from);
+        let candidate = configured
+            .or_else(|| (trusted && local.is_file()).then_some(local))
+            .or_else(|| std::env::var_os("HUNK_REVIEW_TSSERVER").map(PathBuf::from));
+
+        let mut options = json!({ "disableAutomaticTypingAcquisition": !trusted });
+        if let Some(path) = candidate {
+            ensure!(path.is_absolute(), "tsserver: 相対の path は使えない");
+            let real = path
+                .canonicalize()
+                .with_context(|| format!("{} の実体の path が分からない", path.display()))?;
+            ensure!(real.is_file(), "{} はファイルではない", real.display());
+            if !trusted {
+                let cache = crate::proc::canonical(&self.dirs.cache);
+                ensure!(
+                    !path.starts_with(&self.worktree)
+                        && !real.starts_with(&self.worktree)
+                        && !path.starts_with(&cache)
+                        && !real.starts_with(&cache),
+                    "tsserver: worktree とキャッシュの外のものが必要",
+                );
+                if has_workspace_typescript(&self.worktree) {
+                    ensure!(valid_typescript(&real), "外の有効な tsserver.js が必要");
+                }
+            }
+            let name = real
+                .to_str()
+                .context("tsserver の path が UTF-8 ではない")?;
+            options["tsserver"] = json!({ "path": name });
+        } else if !trusted && has_workspace_typescript(&self.worktree) {
+            bail!("worktree の外の tsserver.js を設定してください");
+        }
+        Ok(options)
+    }
+}
+
+// typescript-language-server tries workspace SDKs (including ancestors) before its bundled
+// SDK if no explicit SDK is usable. Guard that fallback for an untrusted checkout.
+fn has_workspace_typescript(worktree: &Path) -> bool {
+    const SDK_DIRS: [&str; 4] = [
+        "node_modules/typescript/lib",
+        ".vscode/pnpify/typescript/lib",
+        ".yarn/sdks/typescript/lib",
+        ".pnpm/sdks/typescript/lib",
+    ];
+    worktree
+        .ancestors()
+        .any(|dir| SDK_DIRS.iter().any(|sdk| dir.join(sdk).exists()))
+}
+
+fn valid_typescript(path: &Path) -> bool {
+    if path.file_name().and_then(|name| name.to_str()) != Some("tsserver.js") {
+        return false;
+    }
+    path.parent()
+        .and_then(Path::parent)
+        .and_then(|package| fs::read(package.join("package.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|package| {
+            let version = package["version"].as_str()?;
+            let mut parts = version.split('.');
+            parts.next()?.parse::<u32>().ok()?;
+            parts.next()?.parse::<u32>().ok()?;
+            Some(())
+        })
+        .is_some()
+}
+
+fn read_document(worktree: &Path, path: &Path) -> Result<Document> {
+    ensure!(
+        path.components()
+            .all(|part| matches!(part, Component::Normal(_))),
+        "{} は worktree の相対 path ではない",
+        path.display(),
+    );
+    let absolute = worktree.join(path);
+    let real = absolute
+        .canonicalize()
+        .with_context(|| format!("{} の実体の path が分からない", path.display()))?;
+    ensure!(
+        real.starts_with(worktree) && real.is_file(),
+        "{} は開けない",
+        path.display()
+    );
+    let text =
+        fs::read_to_string(&real).with_context(|| format!("{} を読めない", path.display()))?;
+    Ok(Document {
+        uri: file_uri(&absolute)?,
+        text,
+    })
+}
+
+impl Server {
+    fn open(&mut self, path: &Path, language_id: &str, document: Document) -> Result<()> {
+        if self.documents.get(path) == Some(&document) {
+            return Ok(());
+        }
+        self.close(path)?;
+        self.client
+            .did_open(document.uri.clone(), language_id, document.text.clone())?;
+        self.documents.insert(path.into(), document);
+        Ok(())
+    }
+
+    fn close(&mut self, path: &Path) -> Result<()> {
+        if let Some(document) = self.documents.remove(path) {
+            self.client.did_close(document.uri)?;
+        }
+        Ok(())
+    }
+}

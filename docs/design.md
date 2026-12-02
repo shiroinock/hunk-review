@@ -475,6 +475,19 @@ repos = ["github.com/owner/repo"]
 - 依存の定義のファイル(`Gemfile`・`Gemfile.lock`・`*.gemspec`・`package.json`・`package-lock.json` など)を変える PR(renovate・dependabot など)にも、信頼を当てない。新しい版の第三者のコードが、レビューの前に動くため。
 - 信頼したときは、言語サーバーを起こす前に依存を入れる(`npm ci --ignore-scripts`。ジャンプに要るのは `node_modules` の中のファイルだけ。Ruby は ruby-lsp が `bundle install` を流す)。
 
+### 段 3a で決めたこと(core:クライアントと信頼の判定)
+
+- **起こし方と止め方**:言語ごとに1つ、1つの PR の worktree につき1つ(上の決まりのまま)。起こすのは、その言語の最初の `definition`(または文書を開くとき)まで遅らせる。止めるのは、`shutdown` → `exit` を待ち(3 秒)、返らなければ kill。PR を閉じる・アプリを閉じる・信頼が外れたときに止める。落ちたサーバーは、次の要求で1回だけ起こし直す。
+- **環境**:cwd は空のディレクトリ(`Runner` の `empty`)。環境は `Runner::environment` で、`PATH` を掃除したものに替え、さらに `GH_*`・`GITHUB_*`・`NODE_OPTIONS`・`RUBYOPT`・`RUBYLIB`・`BUNDLE_*` を外す。`HOME` と XDG はそのまま(サーバーの設定・キャッシュのため)。`npm` は `npm_config_cache` を `$XDG_CACHE_HOME/hunk-review/npm` にする。
+- **時間切れ**:`initialize` は 30 秒(信頼した Ruby は bundle の組み立てを含むので 180 秒)、`definition` は 5 秒、`shutdown` は 3 秒。時間切れの要求には `$/cancelRequest` を送る。`npm ci` は 5 分。
+- **`definition` の行き先の分け方**:`file:` の URI だけを見て、worktree の実体の path に直す(symlink で外に出るものは「外」)。分け方は4つ。`InPr`(worktree の中で、PR で変わったファイル)、`InRepo`(worktree の中の、変わっていないファイル)、`Dependency`(worktree の中で、`node_modules`・`vendor/bundle`・`.bundle`・`.ruby-lsp` の下)、`Outside`(worktree の外、`file:` でない URI、または読めないもの。開かず、「外」とだけ返す)。サーバーが入れた TypeScript の `lib.*.d.ts`(worktree の外)も `Outside`。PR の外のタブ(段 3b)は、`InRepo` と `Dependency` を worktree から読んで開く。
+- **信頼の判定の入力**:base のリポジトリ(host/owner/repo、大文字小文字を区別しない)、設定の `[trust] repos`、`isCrossRepository`、merge-base から今の head までの変更の path(名前の変更は古い path も)。出力は `Trusted` か `Untrusted(理由)`(理由は `NotConfigured`・`CrossRepository`・`DependencyDefinition(path)`)。純粋な関数にする。
+- **依存の定義のファイル**(どの深さでも、名前は大文字小文字を区別しない):`Gemfile`・`Gemfile.lock`・`gems.rb`・`gems.locked`・`*.gemspec`・`.bundle/config`・`.ruby-version`・`.tool-versions`・`package.json`・`package-lock.json`・`npm-shrinkwrap.json`・`yarn.lock`・`pnpm-lock.yaml`・`bun.lock`・`bun.lockb`・`.npmrc`・`.yarnrc`・`.yarnrc.yml`・`.pnpmfile.cjs`。言語サーバーが読み込む設定も同じに扱う:`tsconfig*.json`・`jsconfig.json`・`.solargraph.yml`・`.ruby-lsp/` の下・`ruby_lsp/` の下の `addon.rb`。
+- **push のあとの決め直し**:新しい head の変更で入力を作り直し、checkout の前に判定する。`Trusted` → `Untrusted` なら、Ruby と worktree の tsserver のサーバーを止めて、信頼していない形で起こし直す(Ruby は `off`)。`Untrusted` → `Trusted`(依存の定義を戻した、など)は、止めるものが無いので、次の要求から信頼した形で起こす。判定は累積の差分(merge-base から head)で見るので、前の push で依存の定義を変えていれば、そのあとの push でも `Untrusted` のまま。
+- **依存を入れる**:信頼したときだけ、TypeScript の言語サーバーの前に `npm ci --ignore-scripts --no-audit --no-fund`(cwd は worktree、`package.json` と `package-lock.json` があるとき。`node_modules/.hunk-review-lock` に lock の sha256 を控え、同じなら流さない)。Ruby は ruby-lsp が自分で `bundle install` を流すので、こちらでは何も入れない。
+- **tsserver の場所**:設定の `[lsp.typescript] tsserver`(`tsserver.js` の path)→ 信頼していて worktree の `node_modules/typescript/lib/tsserver.js` があればそれ → 環境変数 `HUNK_REVIEW_TSSERVER`(nix の wrapper が `typescript_5` の `tsserver.js` を `--set-default` する)。いずれも無ければ、`initializationOptions` に渡さずに起こす。
+- **wrapper**:`--suffix PATH` に `ruby-lsp`・`typescript-language-server`・`nodejs`(`npm` と tsserver を動かす)、`--set-default HUNK_REVIEW_TSSERVER`。`git`・`gh` は `--prefix` のまま。
+
 ## 9. コメント(後の段。つなぎ口だけ決める)
 
 - 付け先は、差分の部品の行の範囲(path、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。hunk の中の行に限る(GitHub は差分の外の行を受け付けず、レビューごと 422 で断るため。`+` も hunk の溝にだけある)。1列でも左右でも同じ形で、左右では左の欄が `LEFT`、右の欄が `RIGHT`。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写る(1行だけのときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる)。

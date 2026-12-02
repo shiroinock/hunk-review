@@ -7,6 +7,11 @@
   makeWrapper,
   git,
   gh,
+  bash,
+  ruby-lsp,
+  typescript-language-server,
+  typescript_5,
+  nodejs,
   wayland,
   libxkbcommon,
   libxcb,
@@ -55,8 +60,14 @@ rustPlatform.buildRustPackage {
   ]
   ++ lib.optionals stdenv.hostPlatform.isLinux [ rustPlatform.bindgenHook ];
   buildInputs = lib.optionals stdenv.hostPlatform.isLinux linuxLibs;
-  # The core's tests run real git against a repository they make.
-  nativeCheckInputs = [ git ];
+  nativeCheckInputs = [
+    bash
+    git
+    typescript-language-server
+    typescript_5
+    nodejs
+  ];
+  HUNK_REVIEW_TSSERVER = "${typescript_5}/lib/node_modules/typescript/lib/tsserver.js";
   # macOS: gpui_platform's runtime_shaders (Cargo.toml) compiles the Metal shaders at run time,
   # so Xcode's metal is not needed and the build stays pure.
   # git and gh are needed, so they go in front of PATH (docs/design.md「PATH を先に、nix を予備に」).
@@ -68,6 +79,14 @@ rustPlatform.buildRustPackage {
           gh
         ]
       } \
+      --suffix PATH : ${
+        lib.makeBinPath [
+          ruby-lsp
+          typescript-language-server
+          nodejs
+        ]
+      } \
+      --set-default HUNK_REVIEW_TSSERVER "$HUNK_REVIEW_TSSERVER" \
       --set-default LIEVRE_FONT_DIR ${fonts} \
       ${lib.optionalString stdenv.hostPlatform.isLinux "--suffix LD_LIBRARY_PATH : ${lib.makeLibraryPath linuxLibs}"}
   '';

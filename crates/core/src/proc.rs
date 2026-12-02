@@ -13,8 +13,10 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Child, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
@@ -143,6 +145,14 @@ impl Runner {
         &self.empty
     }
 
+    /// Adds directories that must be kept out of this child's executable search path.
+    pub(crate) fn excluding(&self, dirs: &[PathBuf]) -> Self {
+        let mut runner = self.clone();
+        runner.forbidden.extend(dirs.iter().map(|p| canonical(p)));
+        runner.path = clean_path(Some(&self.path_var()), &runner.forbidden);
+        runner
+    }
+
     /// `program` as an absolute path: a name is looked up in the cleaned `PATH`, a path must
     /// already be absolute. Refused when it is (or links to) something inside the cache.
     pub fn resolve(&self, program: &str) -> Result<PathBuf> {
@@ -162,7 +172,12 @@ impl Runner {
             bail!("{program} が見つからない");
         };
         let real = canonical(&found);
-        if self.forbidden.iter().any(|f| real.starts_with(f)) {
+        let parent = found.parent().map(canonical);
+        if self.forbidden.iter().any(|f| {
+            found.starts_with(f)
+                || real.starts_with(f)
+                || parent.as_ref().is_some_and(|p| p.starts_with(f))
+        }) {
             bail!("{program}: キャッシュの中のものは起こさない");
         }
         Ok(found)
@@ -182,13 +197,8 @@ impl Runner {
     /// Runs `command` and returns its standard output. A failure carries the label, the exit
     /// code and the end of standard error, with tokens masked.
     pub fn run(&self, command: &Command) -> Result<Vec<u8>> {
-        let (program, args) = command.argv.split_first().context("空のコマンド")?;
-        let mut child = std::process::Command::new(program);
+        let mut child = self.process(command)?;
         child
-            .args(args)
-            .current_dir(command.cwd.as_deref().unwrap_or(&self.empty))
-            .env_clear()
-            .envs(self.environment(&command.env))
             .stdin(if command.stdin.is_some() {
                 Stdio::piped()
             } else {
@@ -229,6 +239,62 @@ impl Runner {
             );
         }
         Ok(output.stdout)
+    }
+
+    fn process(&self, command: &Command) -> Result<std::process::Command> {
+        let (program, args) = command.argv.split_first().context("空のコマンド")?;
+        let mut process = std::process::Command::new(program);
+        process
+            .args(args)
+            .current_dir(command.cwd.as_deref().unwrap_or(&self.empty))
+            .env_clear()
+            .envs(self.environment(&command.env));
+        Ok(process)
+    }
+
+    /// A server has its own process group so a forced stop also stops its children.
+    pub(crate) fn spawn_server(&self, command: &Command) -> Result<Child> {
+        self.process(command)?
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("{} を起こせない", command.label))
+    }
+
+    /// Runs a command that does not need to exchange data with its parent.
+    pub(crate) fn run_quiet(&self, command: &Command, timeout: Duration) -> Result<()> {
+        let mut child = self
+            .process(command)?
+            .process_group(0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("{} を起こせない", command.label))?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    self.log(&command.label, status.code());
+                    anyhow::ensure!(status.success(), "{} が失敗した({status})", command.label);
+                    return Ok(());
+                }
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    kill_group(&mut child);
+                    self.log(&command.label, None);
+                    bail!("{} が時間切れ", command.label);
+                }
+                Err(error) => {
+                    kill_group(&mut child);
+                    return Err(error).with_context(|| format!("{} が終わらない", command.label));
+                }
+            }
+        }
     }
 
     /// The child's environment: the inherited one with `PATH` replaced and `env` applied.
@@ -281,6 +347,13 @@ impl Runner {
         let code = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
         let _ = writeln!(file, "{time} {label} {code}");
     }
+}
+
+pub(crate) fn kill_group(child: &mut Child) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+
+    let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    let _ = child.wait();
 }
 
 /// The entries of `path` that are absolute and not inside `forbidden` (canonical paths).
