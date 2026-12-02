@@ -216,6 +216,35 @@ fn untrusted_ruby_never_starts_and_downgrade_stops_the_running_server() {
 }
 
 #[test]
+fn failed_checkout_keeps_ruby_untrusted_until_a_successful_checkout() {
+    let f = Fixture::new();
+    f.write("a.rb", "foo\n");
+    f.write("Gemfile", "# changed in the old head\n");
+    f.server("ruby-lsp", Some("a.rb"), ":", ":");
+    let dependency = ["Gemfile".into()];
+    let mut manager = f.manager(&f.input(true, false, &dependency));
+    let changed_paths = ["a.rb".into()];
+    let trusted = f.input(true, false, &changed_paths);
+
+    assert_eq!(manager.retrust(&trusted), Transition::Upgraded);
+    // Checkout failed: Gemfile still belongs to the old head, so skip commit_retrust.
+    assert!(manager.definition("a.rb", 0, 0).unwrap().is_empty());
+    assert!(!f.log_path("ruby-lsp").exists());
+
+    assert_eq!(manager.retrust(&trusted), Transition::Upgraded);
+    fs::remove_file(f.worktree.join("Gemfile")).unwrap();
+    manager.commit_retrust(&trusted);
+    assert_eq!(
+        manager.definition("a.rb", 0, 0).unwrap(),
+        [Target::InPr {
+            path: "a.rb".into(),
+            line: 1,
+            character: 4,
+        }],
+    );
+}
+
+#[test]
 fn watched_changes_resend_open_documents() {
     let f = Fixture::new();
     f.write("a.rb", "foo\n");
@@ -277,10 +306,10 @@ fn npm_runs_only_for_trusted_typescript_and_when_the_lock_changes() {
             .contains("\"disableAutomaticTypingAcquisition\":true")
     );
 
-    assert_eq!(
-        manager.retrust(&f.input(true, false, &[])),
-        Transition::Upgraded
-    );
+    let trusted = f.input(true, false, &[]);
+    assert_eq!(manager.retrust(&trusted), Transition::Upgraded);
+    assert_eq!(manager.status(Language::TypeScript), Status::Ready);
+    manager.commit_retrust(&trusted);
     assert_eq!(manager.status(Language::TypeScript), Status::Off);
     let untrusted_log = fs::read_to_string(&lsp_log).unwrap();
     assert!(untrusted_log.contains("\"method\":\"shutdown\""));
@@ -325,13 +354,16 @@ fn npm_runs_only_for_trusted_typescript_and_when_the_lock_changes() {
     assert_eq!(fs::read_to_string(&npm).unwrap(), log);
 
     assert_eq!(manager.retrust(&input), Transition::Unchanged);
+    manager.commit_retrust(&input);
     manager.did_open("a.ts").unwrap();
     assert_eq!(fs::read_to_string(&npm).unwrap(), log);
 
     assert_eq!(manager.retrust(&input), Transition::Unchanged);
     f.write("package-lock.json", "{\"lockfileVersion\":3}");
     assert_eq!(manager.status(Language::TypeScript), Status::Ready);
+    manager.did_open("a.ts").unwrap();
     assert_eq!(fs::read_to_string(&npm).unwrap(), log);
+    manager.commit_retrust(&input);
     manager.definition("a.ts", 0, 4).unwrap();
     assert_eq!(fs::read_to_string(&npm).unwrap(), log.repeat(2));
 }
@@ -368,6 +400,7 @@ printf 'install\n' >> {npm}
     manager.definition("a.ts", 0, 4).unwrap();
     assert!(!f.worktree.join(sdk).exists());
     assert_eq!(manager.retrust(&input), Transition::Unchanged);
+    manager.commit_retrust(&input);
     manager.definition("a.ts", 0, 4).unwrap();
     assert_eq!(fs::read_to_string(&npm).unwrap(), "install\n");
     assert_eq!(
@@ -380,6 +413,7 @@ printf 'install\n' >> {npm}
 
     assert_eq!(manager.retrust(&input), Transition::Unchanged);
     f.write("package-lock.json", "{\"lockfileVersion\":3}");
+    manager.commit_retrust(&input);
     manager.definition("a.ts", 0, 4).unwrap();
     assert_eq!(fs::read_to_string(npm).unwrap(), "install\ninstall\n");
     let log = fs::read_to_string(server).unwrap();
@@ -414,6 +448,7 @@ fn failed_npm_is_retried_on_the_next_definition() {
             r#"
 if [[ ! -f {log} ]]; then
   printf 'failed\n' >> {log}
+  printf '%s\n' 'discarded line' 'line 2' 'line 3' 'line 4' 'line 5' 'line 6' 'npm error invalid lock ghp_fake_token' >&2
   exit 1
 fi
 printf 'succeeded\n' >> {log}
@@ -424,7 +459,10 @@ printf 'succeeded\n' >> {log}
 
     let mut manager = f.manager(&f.input(true, false, &[]));
     let error = manager.definition("a.ts", 0, 4).unwrap_err();
-    assert!(error.to_string().contains("npm ci"));
+    assert_eq!(
+        error.to_string(),
+        "npm ci が失敗した(終わりのコード 1): line 2\nline 3\nline 4\nline 5\nline 6\nnpm error invalid lock ghp_…",
+    );
     assert!(matches!(
         manager.status(Language::TypeScript),
         Status::Failed(_)

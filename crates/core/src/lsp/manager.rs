@@ -152,9 +152,24 @@ impl LspManager {
         }
     }
 
-    /// Rechecks trust before the caller checks out a new head.
+    /// Rechecks trust before checkout and immediately applies any downgrade.
+    /// Call [`Self::commit_retrust`] with the same input only after checkout succeeds.
     /// Can wait up to 3 seconds per server. Do not call this on the UI thread.
     pub fn retrust(&mut self, new_input: &TrustInput<'_>) -> Transition {
+        let new = decide(new_input);
+        let change = transition(&self.trust, &new);
+        if matches!(change, Transition::Downgraded(_)) {
+            self.trust = new;
+            self.ruby = Slot::Idle;
+            self.typescript = Slot::Idle;
+        }
+        change
+    }
+
+    /// Commits the trust and paths for the newly checked-out head, before sending file changes.
+    /// On checkout failure, skip this call and keep any downgrade applied by [`Self::retrust`].
+    /// Can wait up to 3 seconds per server. Do not call this on the UI thread.
+    pub fn commit_retrust(&mut self, new_input: &TrustInput<'_>) {
         let new = decide(new_input);
         let change = transition(&self.trust, &new);
         self.trust = new;
@@ -172,7 +187,6 @@ impl LspManager {
                 }
             }
         }
-        change
     }
 
     /// Looks up a position in a worktree-relative file. Positions are zero-based UTF-16.
@@ -598,6 +612,11 @@ mod tests {
             ..input
         };
         assert_eq!(manager.retrust(&upgraded), Transition::Upgraded);
+        assert_eq!(
+            manager.status(Language::Ruby),
+            Status::Failed("previous failure".into())
+        );
+        manager.commit_retrust(&upgraded);
         assert_eq!(manager.status(Language::Ruby), Status::Off);
     }
 }

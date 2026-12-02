@@ -12,10 +12,10 @@
 //!   anything shaped like a GitHub token masked.
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::Write;
+use std::io::{Read, Seek, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -224,19 +224,11 @@ impl Runner {
         }
         self.log(&command.label, output.status.code());
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let tail: Vec<&str> = stderr.trim_end().lines().rev().take(6).collect();
-            let tail: Vec<&str> = tail.into_iter().rev().collect();
-            bail!(
-                "{} が失敗した(終わりのコード {}){}{}",
-                command.label,
-                output
-                    .status
-                    .code()
-                    .map_or_else(|| "なし".to_string(), |c| c.to_string()),
-                if tail.is_empty() { "" } else { ": " },
-                redact(&tail.join("\n"))
-            );
+            return Err(command_failure(
+                &command.label,
+                output.status,
+                &output.stderr,
+            ));
         }
         Ok(output.stdout)
     }
@@ -265,12 +257,15 @@ impl Runner {
 
     /// Runs a command that does not need to exchange data with its parent.
     pub(crate) fn run_quiet(&self, command: &Command, timeout: Duration) -> Result<()> {
+        // A file lets the child write while we poll without waiting for pipe EOF.
+        let mut stderr = tempfile::tempfile().context("標準エラーの一時ファイルを作れない")?;
+        let capture = stderr.try_clone().context("標準エラーを記録できない")?;
         let mut child = self
             .process(command)?
             .process_group(0)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(capture)
             .spawn()
             .with_context(|| format!("{} を起こせない", command.label))?;
         let deadline = Instant::now() + timeout;
@@ -278,8 +273,16 @@ impl Runner {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     self.log(&command.label, status.code());
-                    anyhow::ensure!(status.success(), "{} が失敗した({status})", command.label);
-                    return Ok(());
+                    if status.success() {
+                        return Ok(());
+                    }
+                    let mut output = Vec::new();
+                    if let Ok(metadata) = stderr.metadata()
+                        && stderr.rewind().is_ok()
+                    {
+                        let _ = stderr.take(metadata.len()).read_to_end(&mut output);
+                    }
+                    return Err(command_failure(&command.label, status, &output));
                 }
                 Ok(None) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
@@ -347,6 +350,20 @@ impl Runner {
         let code = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
         let _ = writeln!(file, "{time} {label} {code}");
     }
+}
+
+fn command_failure(label: &str, status: ExitStatus, stderr: &[u8]) -> anyhow::Error {
+    let stderr = String::from_utf8_lossy(stderr);
+    let mut tail: Vec<&str> = stderr.trim_end().lines().rev().take(6).collect();
+    tail.reverse();
+    anyhow::anyhow!(
+        "{label} が失敗した(終わりのコード {}){}{}",
+        status
+            .code()
+            .map_or_else(|| "なし".to_string(), |c| c.to_string()),
+        if tail.is_empty() { "" } else { ": " },
+        redact(&tail.join("\n"))
+    )
 }
 
 pub(crate) fn kill_group(child: &mut Child) {

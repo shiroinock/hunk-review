@@ -139,10 +139,13 @@ fn dependency_definition(path: &str) -> bool {
         || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
         || (name.starts_with(".rubocop") && name.ends_with(".yml"))
-        || (name == "config" && dirs.rsplit('/').next() == Some(".bundle"))
         || dirs.split('/').any(|dir| {
-            matches!(dir, ".mise" | ".ruby-lsp") || (dir == "ruby_lsp" && name == "addon.rb")
+            matches!(dir, ".bundle" | ".mise" | ".ruby-lsp")
+                || (dir == "ruby_lsp" && name == "addon.rb")
         })
+        || Path::new(dirs)
+            .ancestors()
+            .any(|dir| dir.ends_with("vendor/cache") || dir.ends_with("vendor/bundle"))
         || Path::new(&path).ancestors().any(|part| {
             TYPESCRIPT_SDK_DIRS
                 .iter()
@@ -182,6 +185,12 @@ mod tests {
             "lib/.PNP.loader.MJS",
             "ruby_lsp/foo/addon.rb",
             "foo/.BuNdLe/CONFIG",
+            ".bundle/plugin/index",
+            "pkg/.BUNDLE/plugin/gems/plugin.rb",
+            "vendor/cache/library.gem",
+            "pkg/VENDOR/CACHE/plugins/library.gem",
+            "vendor/bundle/ruby/gems/library.rb",
+            "pkg/VENDOR/BUNDLE/ruby/gems/library.rb",
             "sub/.RUBY-LSP/foo.rb",
             ".nvmrc",
             "pkg/.NODE-VERSION",
@@ -211,6 +220,9 @@ mod tests {
                     "pkg/.vscode/pnpify-other/index.js".into(),
                     ".vscode/settings.json".into(),
                     "pkg/.mise-other/tasks/setup".into(),
+                    "pkg/.bundle-other/plugin/index".into(),
+                    "pkg/vendor/cache-other/library.gem".into(),
+                    "pkg/vendor/other/bundle/library.rb".into(),
                 ],
                 ..input
             }),

@@ -235,6 +235,7 @@ impl Client {
         params: Option<impl Serialize>,
         timeout: Duration,
     ) -> Result<Value> {
+        anyhow::ensure!(self.is_connected(), "言語サーバーが終了した");
         self.next_id += 1;
         let id = self.next_id;
         let mut packet = json!({ "jsonrpc": "2.0", "id": id, "method": method });
@@ -365,6 +366,25 @@ pub fn utf16_to_utf8(line: &str, character: u32) -> Option<usize> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn requests_fail_after_the_eof_error_has_been_consumed() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = Runner::with(None, &[], dir.path().into(), None);
+        let command = Command::new("fake LSP", std::path::PathBuf::from("/bin/sh"))
+            .args(["-c", "exec 1>&-; while IFS= read -r line; do :; done"]);
+        let mut client = Client::spawn(&runner, &command).unwrap();
+
+        // The server sends EOF on stdout but still reads stdin, keeping the writer alive.
+        let eof = client.replies.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(eof.unwrap_err().to_string(), "言語サーバーが終了した");
+        assert!(!client.is_connected());
+        let error = client
+            .request("test", None::<()>, Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(error.to_string(), "言語サーバーが終了した");
+        assert_eq!(client.next_id, 0);
+    }
 
     #[test]
     fn reaping_the_server_leader_also_stops_its_remaining_child() {
