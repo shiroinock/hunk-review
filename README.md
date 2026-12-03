@@ -13,7 +13,7 @@ nix run github:shiroinock/hunk-review -- 123            # 手元の clone の中
 ```
 
 - `--theme system|paper|ink`:外観。既定は OS に従う(開いたまま切り替わる)。
-- `hunk-review --clean [--dry-run]` で、窓を開かずに古い worktree を掃除する。`--dry-run` は候補と理由を表示する。
+- `hunk-review --clean [--dry-run]` で、窓を開かずに古い worktree・印・ref を掃除する。`--dry-run` は候補と理由を表示する。
 - PR の情報は `gh pr view` で取る。gh にログインしておく(`gh auth login`)。
 - 中身は手元の git で読む。キャッシュの clone と PR ごとの worktree を `$XDG_CACHE_HOME/hunk-review/` に作る。手元の clone を指定したときは object だけ借りる。手元には書かない。
 - 差分の左の溝で hunk に見た印を付けると、ファイルの一覧とタブに進みが出る。印は `$XDG_STATE_HOME/hunk-review/marks/<host>/<owner>/<repo>/pr-<番号>.json` に保存する。`XDG_STATE_HOME` の既定は `~/.local/state`。
@@ -53,7 +53,7 @@ command = ["typescript-language-server", "--stdio"]
 # tsserver = "/abs/path/to/tsserver.js"      # 省くと nix の wrapper が入れる typescript_5
 ```
 
-- アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、コマンドの名前と終わりのコード、worktree の掃除や手元の clone の利用結果を残す。
+- アプリは GitHub のトークンを読まず、引数にも入れない。ログ(`$XDG_STATE_HOME/hunk-review/log/`)には、コマンドの名前と終わりのコード、worktree・印・ref の掃除や手元の clone の利用結果を残す。
 - git・gh は、シェルを通さず、掃除した `PATH`(相対・空の項目と、キャッシュの中を除く)から探した絶対の path で起こす。fetch のほかの git は利用者の設定を切り、PR の `.gitattributes` を読まない。
 - 手元の clone の `origin` は URL にあるホスト名で照合する。`~/.ssh/config` の `Host` 別名は展開しないため、別名のまま照合できなければその clone は使わない。
 - 手元の clone の指定を外したり替えたりしても、以前の alternates の行は残る。借用済みのキャッシュで指定先の検証に失敗したときや、「手元の clone の object が無い」と出たときは、該当する窓を閉じ、標準エラーに出る `$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git` と `$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/` を両方消す。次に PR を開くと取り直す。
@@ -121,7 +121,7 @@ Linux では `⌃` は `Ctrl`。
 困ったとき
 
 - 印は `$XDG_STATE_HOME/hunk-review/marks/<host>/<owner>/<repo>/pr-<番号>.json`。窓を閉じてから消すと「見ていない」に戻る(開いたままだと、次に印を切り替えたときに書き戻される)。ログは `$XDG_STATE_HOME/hunk-review/log/`。
-- キャッシュ(clone と worktree)は `$XDG_CACHE_HOME/hunk-review/` の `repos` と `worktrees`。壊れたら、窓を閉じてから消すと、次に開くとき取り直す。
+- キャッシュ(clone と worktree)は `$XDG_CACHE_HOME/hunk-review/` の `repos` と `worktrees`。壊れたら、窓を閉じてから消すと、次に開くとき取り直す。clone を消すと `refs/hunk-review/marks/` も消えるので、`push -f` で外れた古い head に対して「前回の版なし」が出ることがある。
 - 「別の窓で開いている」は、同じ PR をもう1つの窓が開いている(または掃除中)。閉じて開き直す。
 - 手元の clone を借りたあと「手元の clone の object が無い」と出たら、窓を閉じて `repos/<host>/<owner>/<repo>.git` と `worktrees/<host>/<owner>/<repo>/` の両方を消す。
 
@@ -129,7 +129,6 @@ Linux では `⌃` は `Ctrl`。
 
 - キャレットは行末・空行で見えない。キャレットの字が選択され、⌘C でその字がコピーされる。
 - 320 px を超える hover は、後ろが読めない。
-- `refs/hunk-review/pr` の掃除は段 4b。
 
 ## 作る
 

@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hunk_review_core::cleanup::{RunOptions, run};
 use hunk_review_core::config::{Cleanup, Dirs};
 use hunk_review_core::hunk::{LineKind, Status};
 use hunk_review_core::marks::{MarkTarget, Marks, Progress, progress};
@@ -690,10 +691,10 @@ fn stage4_cleans_only_idle_worktrees() {
     let url = url::Url::from_file_path(&f.origin).unwrap();
     repo.fetch(&runner, &git, url.as_str(), 1, "main", FetchVia::Anonymous)
         .unwrap();
-    let mark_ref = "refs/hunk-review/marks/pr-1/head";
+    let mark_ref = viewed_ref(1, &f.info.head_ref_oid);
     fixture_git(
         &repo.git_dir,
-        &["update-ref", mark_ref, &f.info.head_ref_oid],
+        &["update-ref", &mark_ref, &f.info.head_ref_oid],
     );
     let marks = f.dirs.state.join("marks/example.com/o/r/pr-1.json");
     write(&f.dirs.state, "marks/example.com/o/r/pr-1.json", b"marks");
@@ -748,7 +749,7 @@ fn stage4_cleans_only_idle_worktrees() {
     fs::write(
         &shim,
         r#"#!/bin/sh
-test "$1 $2 $4 $5 $6 $7" = "pr view -R example.com/o/r --json state" || exit 1
+test "$1 $2 $4 $5 $6 $7" = "pr view -R example.com/o/r --json state,closedAt" || exit 1
 case "$3" in
   3) echo '{"state":"CLOSED"}' ;;
   4) echo '{"state":"MERGED"}' ;;
@@ -805,7 +806,344 @@ esac
     assert!(repo.git_dir.is_dir() && marks.is_file());
     assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_some());
     assert!(repo.rev_parse(&runner, &git, &base_ref("main")).is_some());
-    assert!(repo.rev_parse(&runner, &git, mark_ref).is_some());
+    assert!(repo.rev_parse(&runner, &git, &mark_ref).is_some());
+}
+
+fn mark_file(dirs: &Dirs, number: u64) -> PathBuf {
+    dirs.state
+        .join(format!("marks/example.com/o/r/pr-{number}.json"))
+}
+
+fn viewed_ref(number: u64, head: &str) -> String {
+    format!("refs/hunk-review/marks/pr-{number}/{head}")
+}
+
+fn mark_target() -> MarkTarget {
+    use hunk_review_core::hunk::{Layout, Text};
+
+    let old = Text::new(b"old\n".to_vec());
+    let new = Text::new(b"new\n".to_vec());
+    let layout = Layout::whole(b"sample.txt", &old, &new);
+    MarkTarget::new("sample.txt", &layout.hunks[0])
+}
+
+fn mark_fixture() -> (Fixture, Runner, Git, Repo) {
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let repo = Repo::ensure(&runner, &git, &Repo::path(&f.dirs, &review_pr(1))).unwrap();
+    let url = url::Url::from_file_path(&f.origin).unwrap();
+    repo.fetch(&runner, &git, url.as_str(), 1, "main", FetchVia::Anonymous)
+        .unwrap();
+    (f, runner, git, repo)
+}
+
+#[test]
+fn viewed_ref_preserves_a_force_pushed_head_and_shares_the_cleanup_lock() {
+    use std::fs::{self, File};
+    use std::time::{Duration, Instant, SystemTime};
+
+    let (f, runner, git, repo) = mark_fixture();
+    let head = &f.info.head_ref_oid;
+    let base = repo
+        .merge_base(&runner, &git, &f.info.base_ref_oid, head)
+        .unwrap();
+    let reference = viewed_ref(1, head);
+    let path = mark_file(&f.dirs, 1);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut marks = Marks::load(&f.dirs, &review_pr(1)).unwrap();
+    let clean = |dry_run| {
+        let mut reported = Vec::new();
+        run(
+            &f.dirs,
+            &Cleanup {
+                unused_days: 0,
+                closed: false,
+            },
+            &runner,
+            &git,
+            None,
+            RunOptions {
+                now: SystemTime::now(),
+                dry_run,
+            },
+            |path, _| reported.push(path.to_owned()),
+        )
+        .unwrap();
+        reported
+    };
+
+    std::thread::scope(|scope| {
+        let lock = File::create(path.with_extension("lock")).unwrap();
+        lock.lock().unwrap();
+        scope.spawn(|| {
+            marks
+                .set(&runner, &git, mark_target(), true, head, &base)
+                .unwrap()
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while repo.rev_parse(&runner, &git, &reference).is_none() {
+            assert!(Instant::now() < deadline, "ref が作られない");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!path.exists());
+        assert!(clean(false).is_empty());
+        assert_eq!(
+            repo.rev_parse(&runner, &git, &reference).as_deref(),
+            Some(head.as_str())
+        );
+        drop(lock);
+    });
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(saved["marks"][0]["mergeBase"], base);
+
+    fixture_git(
+        &repo.git_dir,
+        &["update-ref", &head_ref(1), &f.info.base_ref_oid],
+    );
+    fixture_git(
+        &repo.git_dir,
+        &["reflog", "expire", "--expire=now", "--all"],
+    );
+    assert_eq!(
+        fixture_git(
+            &repo.git_dir,
+            &["for-each-ref", "--format=%(refname)", "--points-at", head]
+        ),
+        reference
+    );
+    fixture_git(&repo.git_dir, &["gc", "--prune=now"]);
+    fixture_git(
+        &repo.git_dir,
+        &["cat-file", "-e", &format!("{head}^{{commit}}")],
+    );
+    assert!(clean(false).is_empty());
+
+    // 別の PR の ref でも、指されている head は残す。
+    let shared = viewed_ref(2, head);
+    fixture_git(&repo.git_dir, &["update-ref", &shared, head]);
+    let orphan = viewed_ref(1, &f.info.base_ref_oid);
+    fixture_git(
+        &repo.git_dir,
+        &["update-ref", &orphan, &f.info.base_ref_oid],
+    );
+    let corrupt = mark_file(&f.dirs, 3);
+    fs::write(&corrupt, "{").unwrap();
+    assert!(clean(false).is_empty());
+    assert!(repo.rev_parse(&runner, &git, &orphan).is_some());
+    fs::remove_file(&corrupt).unwrap();
+
+    assert_eq!(clean(true), [repo.git_dir.join(&orphan)]);
+    assert!(repo.rev_parse(&runner, &git, &orphan).is_some());
+    assert_eq!(clean(false), [repo.git_dir.join(&orphan)]);
+    assert!(repo.rev_parse(&runner, &git, &orphan).is_none());
+    assert!(repo.rev_parse(&runner, &git, &shared).is_some());
+
+    marks
+        .set(&runner, &git, mark_target(), false, head, &base)
+        .unwrap();
+    assert!(repo.rev_parse(&runner, &git, &reference).is_some());
+    assert_eq!(clean(false).len(), 2);
+    assert!(repo.rev_parse(&runner, &git, &reference).is_none());
+}
+
+#[test]
+fn viewed_marks_are_saved_when_the_head_cannot_be_pinned() {
+    let (f, runner, git, repo) = mark_fixture();
+    let pr = review_pr(1);
+    let head = "1234567890123456789012345678901234567890";
+    let base = &f.info.base_ref_oid;
+    let mut marks = Marks::load(&f.dirs, &pr).unwrap();
+    marks
+        .set(&runner, &git, mark_target(), true, head, base)
+        .unwrap();
+    assert!(
+        repo.rev_parse(&runner, &git, &viewed_ref(1, head))
+            .is_none()
+    );
+
+    std::fs::remove_dir_all(&repo.git_dir).unwrap();
+    marks
+        .set(
+            &runner,
+            &git,
+            mark_target(),
+            true,
+            &f.info.head_ref_oid,
+            base,
+        )
+        .unwrap();
+    assert!(Marks::load(&f.dirs, &pr).unwrap().is_viewed(&mark_target()));
+    assert!(!repo.git_dir.exists());
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert_eq!(
+        log.matches("見た印の head をキャッシュに保持できない")
+            .count(),
+        2
+    );
+}
+
+fn cleanup_gh(f: &Fixture, script: &str) -> Gh {
+    use std::os::unix::fs::PermissionsExt;
+    let path = f._tmp.path().join("cleanup-gh");
+    std::fs::write(&path, format!("#!/bin/sh\n{script}")).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    Gh {
+        program: path,
+        wrapper: vec![],
+    }
+}
+
+#[test]
+fn cleanup_retires_only_expired_idle_pull_requests() {
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let (f, runner, git, repo) = mark_fixture();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600); // 2026-01-01
+    let settings = Cleanup {
+        unused_days: 0,
+        closed: true,
+    };
+    let gh = cleanup_gh(
+        &f,
+        r#"
+test "$1 $2 $4 $5 $6 $7" = "pr view -R example.com/o/r --json state,closedAt" || exit 1
+case "$3" in
+  1|5|6|7) echo '{"state":"MERGED","closedAt":"2025-12-02T02:00:00+02:00"}' ;;
+  2) echo '{"state":"CLOSED","closedAt":"2025-12-03T00:00:00Z"}' ;;
+  3) echo '{"state":"OPEN","closedAt":"2025-12-01T00:00:00Z"}' ;;
+  4) echo '{"state":"MERGED","closedAt":null}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let head = &f.info.head_ref_oid;
+    let base = &f.info.base_ref_oid;
+    let worktree = |n| Repo::worktree_path(&f.dirs, &review_pr(n));
+    fs::create_dir_all(worktree(1)).unwrap();
+    for number in 1..=8 {
+        let pr = review_pr(number);
+        let mut marks = Marks::load(&f.dirs, &pr).unwrap();
+        marks
+            .set(&runner, &git, mark_target(), true, head, base)
+            .unwrap();
+        fixture_git(&repo.git_dir, &["update-ref", &head_ref(number), head]);
+        File::create(worktree(number).with_extension("lock"))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(2 * 86_400))
+            .unwrap();
+    }
+    // 5 は窓で使用中、6 は印の lock が使用中。7 は worktree が無い古い PR。
+    let busy = File::open(worktree(5).with_extension("lock")).unwrap();
+    busy.lock().unwrap();
+    let mark_busy = File::open(mark_file(&f.dirs, 6).with_extension("lock")).unwrap();
+    mark_busy.lock().unwrap();
+    let mark_paths = [1, 7].map(|n| mark_file(&f.dirs, n));
+    let clean = |settings: &Cleanup, dry_run| {
+        let mut paths = Vec::new();
+        run(
+            &f.dirs,
+            settings,
+            &runner,
+            &git,
+            Some(&gh),
+            RunOptions { now, dry_run },
+            |path, _| paths.push(path.to_owned()),
+        )
+        .unwrap();
+        paths
+    };
+    assert!(
+        clean(
+            &Cleanup {
+                closed: false,
+                ..settings.clone()
+            },
+            false
+        )
+        .is_empty()
+    );
+    let planned = clean(&settings, true);
+    assert!(
+        mark_paths
+            .iter()
+            .all(|path| planned.contains(path) && path.exists())
+    );
+    assert!(worktree(1).is_dir());
+    assert_eq!(clean(&settings, false), planned);
+    assert!(!worktree(1).exists());
+    for number in 1..=8 {
+        let expires = matches!(number, 1 | 7);
+        let file = mark_file(&f.dirs, number);
+        assert_eq!(file.exists(), !expires);
+        assert_eq!(file.with_extension("lock").exists(), !expires);
+        assert_eq!(worktree(number).with_extension("lock").exists(), !expires);
+        for reference in [viewed_ref(number, head), head_ref(number)] {
+            assert_eq!(repo.rev_parse(&runner, &git, &reference).is_none(), expires);
+        }
+    }
+}
+
+#[test]
+fn cleanup_queries_at_most_twenty_in_last_used_order() {
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let now = SystemTime::now();
+    let log = f._tmp.path().join("queries");
+    let gh = cleanup_gh(
+        &f,
+        &format!(
+            "printf '%s\\n' \"$3\" >> '{}'\necho '{{\"state\":\"OPEN\",\"closedAt\":null}}'\n",
+            log.display()
+        ),
+    );
+    for number in 1..=24 {
+        let pr = review_pr(number);
+        let path = if number % 2 == 0 {
+            let path = Repo::worktree_path(&f.dirs, &pr);
+            fs::create_dir_all(&path).unwrap();
+            // 同じ PR の印は別の候補には数えない。
+            write(
+                &f.dirs.state,
+                &format!("marks/example.com/o/r/pr-{number}.json"),
+                "",
+            );
+            path.with_extension("lock")
+        } else {
+            let path = mark_file(&f.dirs, number);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            path
+        };
+        File::create(path)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(2 * 86_400 + number))
+            .unwrap();
+    }
+    run(
+        &f.dirs,
+        &Cleanup {
+            unused_days: 0,
+            closed: true,
+        },
+        &runner,
+        &git,
+        Some(&gh),
+        RunOptions { now, dry_run: true },
+        |_, _| panic!("OPEN"),
+    )
+    .unwrap();
+    let numbers: Vec<_> = fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .map(|line| line.parse::<u64>().unwrap())
+        .collect();
+    assert_eq!(numbers, (5..=24).rev().collect::<Vec<_>>());
 }
 
 #[test]
@@ -1089,6 +1427,9 @@ fn carries_only_matching_marks_across_push_and_rebase() {
         (old, layout.hunks)
     };
     let (_, first) = open(&f.info);
+    let base = repo
+        .merge_base(&runner, &git, &f.info.base_ref_oid, &f.info.head_ref_oid)
+        .unwrap();
     assert_eq!(first.len(), 6);
     assert_eq!(first[1].key, first[2].key);
     assert_eq!((first[1].occurrence, first[2].occurrence), (0, 1));
@@ -1096,7 +1437,14 @@ fn carries_only_matching_marks_across_push_and_rebase() {
     for (i, span) in first.iter().enumerate() {
         if i != 2 {
             marks
-                .set(MarkTarget::new(path, span), true, &f.info.head_ref_oid)
+                .set(
+                    &runner,
+                    &git,
+                    MarkTarget::new(path, span),
+                    true,
+                    &f.info.head_ref_oid,
+                    &base,
+                )
                 .unwrap();
         }
     }

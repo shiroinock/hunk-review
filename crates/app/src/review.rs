@@ -996,7 +996,14 @@ impl Review {
         };
         if let Some(marks) = &mut ready.marks {
             // Persist in event order, before another click or window close can be handled.
-            ready.marks_error = match marks.set(target, viewed, &ready.opened.info.head_ref_oid) {
+            ready.marks_error = match marks.set(
+                &self.session.runner,
+                &self.session.git,
+                target,
+                viewed,
+                &ready.opened.info.head_ref_oid,
+                &ready.opened.merge_base,
+            ) {
                 Ok(()) => None,
                 Err(e) => {
                     eprintln!("見た印の保存失敗: {e:#}");
@@ -1482,6 +1489,10 @@ mod tests {
             state: tmp.0.join("state"),
         };
         let pr = pr::parse("Example.com/O/R#1", || unreachable!()).unwrap();
+        let runner = hunk_review_core::proc::Runner::new(&dirs).unwrap();
+        let git = hunk_review_core::repo::Git {
+            program: "git".into(),
+        };
         let mut marks = Marks::load(&dirs, &pr).unwrap();
         let path = "f.txt";
         let old = Text::new(b"before\n".to_vec());
@@ -1499,7 +1510,14 @@ mod tests {
             let (hunk, viewed) = if viewed { unified } else { split }.unwrap();
             let target = mark_target(path, &layout.hunks, hunk).unwrap();
             marks
-                .set(target, viewed, "1111111111111111111111111111111111111111")
+                .set(
+                    &runner,
+                    &git,
+                    target,
+                    viewed,
+                    "1111111111111111111111111111111111111111",
+                    "2222222222222222222222222222222222222222",
+                )
                 .unwrap();
             assert_eq!(flags(&marks), [viewed]);
         }

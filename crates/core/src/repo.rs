@@ -13,7 +13,7 @@ use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -289,6 +289,16 @@ pub(crate) fn lock_file(path: &Path, create_new: bool) -> io::Result<File> {
     Ok(file)
 }
 
+// 削除された lock の inode を待っていた側は、現在の名前を取り直す。
+pub(crate) fn lock_matches(file: &File, path: &Path) -> io::Result<bool> {
+    let held = file.metadata()?;
+    match path.symlink_metadata() {
+        Ok(named) => Ok(held.dev() == named.dev() && held.ino() == named.ino()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Git がオブジェクトを読めなくなったときの診断だけで判定する。
 /// リモート ref が無い場合や、認証・接続の失敗とは区別する。
 pub(crate) fn missing_objects(error: &anyhow::Error) -> bool {
@@ -354,6 +364,12 @@ pub fn head_ref(number: u64) -> String {
     format!("refs/hunk-review/pr/{number}")
 }
 
+pub(crate) const MARK_REFS: &str = "refs/hunk-review/marks/";
+
+pub(crate) fn mark_ref(number: u64, head: &str) -> String {
+    format!("{MARK_REFS}pr-{number}/{head}")
+}
+
 impl Repo {
     pub fn path(dirs: &Dirs, pr: &PrRef) -> PathBuf {
         dirs.repos()
@@ -386,15 +402,19 @@ impl Repo {
         }
     }
 
-    fn open_cache_lock(path: &Path) -> Result<File> {
+    pub(crate) fn cache_lock_path(path: &Path) -> Result<PathBuf> {
         let parent = path.parent().context("cache clone の親が無い")?;
         let mut name = path
             .file_name()
             .context("cache clone の名前が無い")?
             .to_os_string();
-        fs::create_dir_all(parent)?;
         name.push(".lock");
-        let lock = parent.join(name);
+        Ok(parent.join(name))
+    }
+
+    fn open_cache_lock(path: &Path) -> Result<File> {
+        let lock = Self::cache_lock_path(path)?;
+        fs::create_dir_all(lock.parent().unwrap())?;
         Ok(match lock_file(&lock, true) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => lock_file(&lock, false)?,
             result => result?,
