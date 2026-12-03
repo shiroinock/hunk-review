@@ -415,7 +415,7 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 - **付けたときの head が取れない場合**(`push -f` や rebase で PR の head から外れたとき):
   1. 印を付けるときに、キャッシュの clone の lock がすぐ取れれば、非公開の ref `refs/hunk-review/marks/pr-<番号>/<head>` を作って、その commit を gc から守る(これまでの印には付かない)。ref を作れなかったときは印だけ書く。あとで head を取るときに commit が clone の中に見つかれば、この ref を作る。
   2. 取るときは、まず clone の中を探す(ref か、まだ消えていない object)。無ければ `+<head の SHA>:refs/hunk-review/marks/pr-<番号>/<head の SHA>` を行き先のある refspec で1回だけ fetch する。やり方は「PR の head のチェックアウト」の普段の fetch と同じ(公開のリポジトリは包みを通さず、非公開は「7. gh の呼び出し」の認証の包みを通し、`-c credential.helper=` と利用者の proxy・CA の設定の決めも同じ)。GitHub は PR の古い head も SHA で取れることが多いが、保証はない。取れれば ref ができるので、次からは clone の中で済ませる。
-  3. 掃除:段 4 の古い worktree の掃除の入口に足して消すのは worktree と、**どの印の `head` も指さない** `refs/hunk-review/marks/pr-<番号>/` の ref、閉じた PR の印のファイルと ref、`refs/hunk-review/pr/<番号>`(後の2つは閉じて 30 日たったもの。worktree は段 4 の条件で決まる。下の通り。`[cleanup] closed = false` のときは、この 30 日の削除もしない)だけ。印が指す ref は、印が残る限り残す。印を付け直して `head` が新しくなると古い ref はどの印も指さなくなり、次の掃除で消える。掃除は、段 4 の掃除の入口(アプリの起動後の背景で1回・`--clean`。段 4 の worktree の条件は、開いていない・使ってから `unused_days`(既定 30)日、または閉じた・マージした PR で 1 日以上使っていない)に足して、全部の PR の印と ref を見て流す(PR を開いたとき・閉じたときには流さない)。段 4 の worktree を消すときの `refs/hunk-review/pr/<番号>` も、ここで閉じて 30 日たったものを消す。閉じた PR の印のファイルと ref は、PR が閉じて 30 日たち、印と PR の使用の猶予が過ぎたら一緒に消す(下の「段 4b で決めたこと」。開き直した PR は閉じた扱いから外れる)。閉じた日は `gh pr view --json state,closedAt` の `closedAt` で取り、段 4 の掃除の問い合わせに足す。worktree がもう無い PR は、印のファイルの一覧から PR を引いて問い合わせる。`closedAt` や状態が取れないとき(1回の上限 20 件を超えて問い合わせなかった分も)は、段 4 の worktree と同じく、印のファイルと ref を消さない。
+  3. 掃除:段 4 の古い worktree の掃除の入口に足して消すのは worktree と、**どの印の `head` も指さない** `refs/hunk-review/marks/pr-<番号>/` の ref、閉じた PR の印のファイルと ref、worktree を消すときの `refs/hunk-review/pr/<番号>`(印のファイルと ref は閉じて 30 日たったもの。worktree は段 4 の条件で決まる。下の通り。`[cleanup] closed = false` のときは、この 30 日の削除もしない)だけ。印が指す ref は、印が残る限り残す。印を付け直して `head` が新しくなると古い ref はどの印も指さなくなり、次の掃除で消える。掃除は、段 4 の掃除の入口(アプリの起動後の背景で1回・`--clean`。段 4 の worktree の条件は、開いていない・使ってから `unused_days`(既定 30)日、または閉じた・マージした PR で 1 日以上使っていない)に足して、全部の PR の印と ref を見て流す(PR を開いたとき・閉じたときには流さない)。段 4 の worktree を消すときの `refs/hunk-review/pr/<番号>` も、worktree と一緒に消す(次に開くとき fetch で作り直す)。閉じた PR の印のファイルと ref は、PR が閉じて 30 日たち、印と PR の使用の猶予が過ぎたら一緒に消す(下の「段 4b で決めたこと」。開き直した PR は閉じた扱いから外れる)。閉じた日は `gh pr view --json state,closedAt` の `closedAt` で取り、段 4 の掃除の問い合わせに足す。worktree がもう無い PR は、印のファイルの一覧から PR を引いて問い合わせる。`closedAt` や状態が取れないとき(1回の上限 20 件を超えて問い合わせなかった分も)は、段 4 の worktree と同じく、印のファイルと ref を消さない。
   4. どちらでも取れなければ、`前回から` は出さず、`変更` は決められないので、その path に触れる今の見ていない hunk に短い注(`前回の版なし`)を出すだけにする(上の「`変更` の判定」)。印は消さず、`head` はそのまま残す(あとで取れるようになったら使える)。エラーの文は「7. gh の呼び出し」と同じ伏せ字(`gh[pousr]_…`・`github_pat_…`)を通して標準エラーに出す。
 - **印の側に残すもの**:`head`・`viewedAt`(既にある)と、`mergeBase`(付けたときの merge-base の SHA。足す。無い印では `変更` を出さない)。差分そのものは保存しない(古い版は git から取れるときだけ作る)。blob の oid は持たない(GitHub は oid で blob を出さず、commit から引けば足りる)。足した `mergeBase` は省いてよい項目なので、印の形は version 1 のままでよい。
 - **決めないこと**:2つ前より古い版との比べ(いまの印は最後に付けた1つ)、名前の変更を追う interdiff、コメントとの関係(段 5)。
@@ -619,7 +619,7 @@ repos = ["github.com/owner/repo"]
 - **消す条件**(どれも使用中でないこと):
   1. 最後に使ってから `unused_days`(既定 30)日たった。PR の状態は問わない。
   2. 最後に使ってから 1 日以上たち、PR が `CLOSED` か `MERGED`。状態は `gh pr view <番号> -R <host>/<owner>/<repo> --json state` で取る(1回の掃除で最大 20 件、背景の1本のスレッド。取れない・失敗は消さない)。使ってから 1 日以内のものは状態を問わず残す(マージ直後の見直しのため)。
-- **消し方**:元の path を、`$cache/worktrees` の下の名前が `pr-<数字>` で、途中も含めて symlink でない(lstat)ことを確かめてから、実体にして元の path と同じことを確かめる(実体にしたあとでは symlink を見分けられない)。lock を握ったまま、キャッシュの clone で `git worktree remove --force <path>`(言語サーバーが作った `.ruby-lsp`・`node_modules` があるので force)、そのあと `git worktree prune`。`worktree remove` が失敗したときは、上の確かめを通した path だけを消してから prune する。`refs/hunk-review/pr/<番号>` は消さない(今の head を gc から守る。見た印の head の掃除と一緒に段 4b で扱う)。lock ファイルは消さない。
+- **消し方**:元の path を、`$cache/worktrees` の下の名前が `pr-<数字>` で、途中も含めて symlink でない(lstat)ことを確かめてから、実体にして元の path と同じことを確かめる(実体にしたあとでは symlink を見分けられない)。lock を握ったまま、キャッシュの clone で `git worktree remove --force <path>`(言語サーバーが作った `.ruby-lsp`・`node_modules` があるので force)、そのあと `git worktree prune`。`worktree remove` が失敗したときは、上の確かめを通した path だけを消してから prune する。`refs/hunk-review/pr/<番号>` は段 4 では消さない(今の head を gc から守る)。段 4b で worktree と一緒に消す(印の head は `refs/hunk-review/marks/` が持つ)。lock ファイルは消さない。
 - **いつ**:アプリの起動のあと、PR を読み込み終えてから背景で1回(画面を止めない。開いている PR は対象外)。`hunk-review --clean [--dry-run]` でも流せる(窓は開かない。消すものを標準出力に出す。`--dry-run` は消さない)。
 - **設定**:
 
@@ -630,7 +630,7 @@ closed = true      # false で、閉じた・マージした PR を理由には�
 ```
 
 - **ログ**:消した worktree の名前と、消した数、手元の clone を使わなかった理由(path は出してよく、URL の認証部分は伏せる)を `$XDG_STATE_HOME/hunk-review/log/` に残す(「7. gh の呼び出し」のログの決めに足す。トークンは入れない)。画面には出さない。
-- **段 4b との関係**:見た印のファイルと、非公開の ref `refs/hunk-review/marks/…`、`refs/hunk-review/pr/<番号>`(閉じて 30 日たったもの)の掃除は段 4b で足す(同じ掃除の入口に足す)。段 4 は worktree だけ(clone が膨らむのは段 4b まで受ける)。
+- **段 4b との関係**:見た印のファイルと、非公開の ref `refs/hunk-review/marks/…`、worktree と一緒の `refs/hunk-review/pr/<番号>` の掃除は段 4b で足す(同じ掃除の入口に足す)。段 4 は worktree だけ(clone が膨らむのは段 4b まで受ける)。
 
 #### 実装で決めること(段 4)
 
