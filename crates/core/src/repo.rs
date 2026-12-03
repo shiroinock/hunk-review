@@ -668,9 +668,9 @@ impl Repo {
         let _cache = match Self::cache_lock(&self.git_dir) {
             Ok(lock) => lock,
             Err(error) => {
-                runner.warn(&format!(
-                    "見た印の head をキャッシュに保持できない: {error}"
-                ));
+                runner.warn(&redact(&format!(
+                    "見た印の head をキャッシュに保持できない: {error:#}"
+                )));
                 return runner.run(&probe).is_ok();
             }
         };
@@ -685,9 +685,9 @@ impl Repo {
                     head,
                 ]))
             {
-                runner.warn(&format!(
-                    "見た印の head をキャッシュに保持できない: {error}"
-                ));
+                runner.warn(&redact(&format!(
+                    "見た印の head をキャッシュに保持できない: {error:#}"
+                )));
             }
             return true;
         }

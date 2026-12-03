@@ -2021,9 +2021,33 @@ fn interdiff_uses_the_latest_mark_when_hunks_join_after_a_push() {
     let saved = mark_file(&f.dirs, 1);
     let original: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    for (field, note) in [
-        ("mergeBase", None),
-        ("head", Some(Note::PreviousVersionUnavailable)),
+    let missing_oid = "1111111111111111111111111111111111111111";
+
+    let mut doc = original.clone();
+    let older = doc["marks"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|mark| mark["head"].as_str() == Some(late_head.as_str()))
+        .unwrap();
+    older["head"] = serde_json::json!(missing_oid);
+    std::fs::write(&saved, serde_json::to_vec(&doc).unwrap()).unwrap();
+    marks.reload().unwrap();
+    let mut attempted = HashSet::new();
+    let result = detect_interdiff(&f.review(&base, &head), path, &marks, &mut attempted);
+    assert!(attempted.is_empty());
+    assert_eq!(result.note, None);
+    assert_eq!(result.changed.len(), 1);
+    assert_eq!(result.changed[0].previous.head, early_head);
+
+    for (field, value, note) in [
+        ("mergeBase", None, None),
+        ("mergeBase", Some(missing_oid), None),
+        (
+            "head",
+            Some(missing_oid),
+            Some(Note::PreviousVersionUnavailable),
+        ),
     ] {
         let mut doc = original.clone();
         let latest = doc["marks"]
@@ -2032,13 +2056,96 @@ fn interdiff_uses_the_latest_mark_when_hunks_join_after_a_push() {
             .iter_mut()
             .find(|mark| mark["head"].as_str() == Some(early_head.as_str()))
             .unwrap();
-        latest[field] = serde_json::json!("1111111111111111111111111111111111111111");
+        if let Some(value) = value {
+            latest[field] = serde_json::json!(value);
+        } else {
+            latest.as_object_mut().unwrap().remove(field);
+        }
         std::fs::write(&saved, serde_json::to_vec(&doc).unwrap()).unwrap();
         marks.reload().unwrap();
         let result = detect_interdiff(&f.review(&base, &head), path, &marks, &mut HashSet::new());
         assert_eq!(result.note, note, "missing {field}");
         assert!(result.changed.is_empty(), "missing {field}");
     }
+}
+
+#[test]
+fn interdiff_keeps_the_first_change_when_the_second_mark_probe_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = InterdiffFixture::new();
+    let path = "separate.txt";
+    let contents = |first: &str, second: &str| {
+        numbered(40, |line| match line {
+            10 => Some(first.into()),
+            30 => Some(second.into()),
+            _ => None,
+        })
+    };
+    write(
+        &f.source,
+        path,
+        contents("original first", "original second"),
+    );
+    let base = f.commit("base");
+    let mut marks = Marks::load(&f.dirs, &review_pr(1)).unwrap();
+    write(&f.source, path, contents("original first", "viewed second"));
+    let older = f.commit("second hunk");
+    f.snapshot(&base, &older);
+    mark_for_interdiff(&f.review(&base, &older), &mut marks, path, 0);
+    write(&f.source, path, contents("viewed first", "viewed second"));
+    let latest = f.commit("first hunk");
+    f.snapshot(&base, &latest);
+    mark_for_interdiff(&f.review(&base, &latest), &mut marks, path, 0);
+    set_interdiff_mark_times(&f, &mut marks, &latest);
+    write(&f.source, path, contents("pushed first", "pushed second"));
+    let head = f.commit("pushed");
+    f.snapshot(&base, &head);
+
+    let shim = f.tmp.path().join("git-fail-probe");
+    let real_git = f.git.program.display();
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" cat-file --batch-check=%(objecttype) -z "*)
+    object=$(tr -d '\000')
+    if [ "$object" = "{older}:{path}" ]; then
+      echo 'injected probe failure ghp_syntheticProbe' >&2
+      exit 23
+    fi
+    printf '%s\000' "$object" | "{real_git}" "$@"
+    exit $?
+    ;;
+esac
+exec "{real_git}" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = Git { program: shim };
+    let review = Review::new(
+        &f.runner,
+        &git,
+        &f.repo,
+        &f.url,
+        1,
+        FetchVia::Anonymous,
+        &head,
+        &base,
+    );
+    let result = detect_interdiff(&review, path, &marks, &mut HashSet::new());
+    let [changed] = result.changed.as_slice() else {
+        panic!("{result:?}")
+    };
+    assert_eq!(changed.hunk, 0);
+    assert_eq!(changed.previous.head, latest);
+    assert_eq!(result.note, None);
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert!(log.contains("injected probe failure ghp_…"));
+    assert!(!log.contains("syntheticProbe"));
 }
 
 #[test]
@@ -2215,6 +2322,61 @@ fn interdiff_finds_a_force_pushed_head_by_ref_object_or_one_fetch() {
         Some(old.as_str())
     );
     assert_eq!(std::fs::read(mark_file(&f.dirs, 1)).unwrap(), saved);
+}
+
+#[test]
+fn ensure_commit_warns_when_pinning_fails_and_masks_git_diagnostics() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = InterdiffFixture::new();
+    write(&f.source, "file.txt", "base\n");
+    let base = f.commit("base");
+    f.snapshot(&base, &base);
+
+    let shim = f.tmp.path().join("git-fail-update-ref");
+    let real_git = f.git.program.display();
+    std::fs::write(
+        &shim,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" update-ref "*) echo 'injected ref failure github_pat_syntheticRef' >&2; exit 23 ;;
+esac
+exec "{real_git}" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let git = Git { program: shim };
+    let mut attempted = HashSet::new();
+    let mut ensure = |git| {
+        f.repo.ensure_commit(
+            &f.runner,
+            git,
+            &f.url,
+            1,
+            &base,
+            FetchVia::Anonymous,
+            &mut attempted,
+        )
+    };
+    assert!(ensure(&git));
+
+    let lock = f.repo.git_dir.with_extension("git.lock");
+    std::fs::remove_file(&lock).unwrap();
+    std::fs::create_dir(&lock).unwrap();
+    assert!(ensure(&f.git));
+
+    assert!(attempted.is_empty());
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert_eq!(
+        log.matches("見た印の head をキャッシュに保持できない")
+            .count(),
+        2
+    );
+    assert!(log.contains("injected ref failure github_pat_…"));
+    assert!(!log.contains("syntheticRef"));
 }
 
 #[test]

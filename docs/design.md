@@ -440,7 +440,7 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 - **判定の読み口**: `interdiff::Review::detect(file, layout, marks, attempted)` は `Result<Detection>` を返す。`attempted` は窓の生存中に共有する `HashSet<String>`。
   同じ PR の版では `Review` を使い回し、`(mergeBase, head)` ごとの差分と head ごとの取得結果を共有する。
   `Detection { changed, note, base_moved }` の `changed` は今の hunk 番号と新側の範囲、旧・新の全文と Layout、重なる interdiff の hunk 番号を持つ。
-  印は `viewedAt` の新しい順に選ぶ。使えない印と重なる可能性が残る hunk では、古い印に戻らない。旧版の hunk の作り直しが失敗したときは、伏せ字を通して警告し、すでに選んだ結果は保持する。
+  印は `viewedAt` の新しい順に選び、見ていない hunk がすべて決まった時点で打ち切る。`mergeBase` が無い印を含め、使えない印と重なる可能性が残る hunk では、古い印に戻らない。blob の有無の確認や旧版の hunk の作り直しが失敗したときは、伏せ字を通して警告し、すでに選んだ結果は保持する。
   注の候補が複数あるときは `前回の版なし` を優先する。選んだ印の merge-base が違えば `base_moved` を立て、head 同士の差分に範囲の重なる hunk があるときだけ `変更` を出す。
 - **段 4 から回されたもの**:
   - worktree を掃除するときは取得用の `refs/hunk-review/pr/<番号>` も消し、次に開いたときの fetch で作り直す。印の head は `refs/hunk-review/marks/` で保つ。

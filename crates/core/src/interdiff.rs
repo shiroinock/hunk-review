@@ -115,11 +115,7 @@ impl<'a> Review<'a> {
             return Ok(result);
         }
         let path = file.path();
-        let mut older: Vec<_> = marks
-            .uncarried(&path, &layout.hunks)
-            .into_iter()
-            .filter_map(|mark| Some((mark, mark.merge_base?)))
-            .collect();
+        let mut older = marks.uncarried(&path, &layout.hunks);
         if older.is_empty() {
             return Ok(result);
         }
@@ -145,15 +141,25 @@ impl<'a> Review<'a> {
                 result.note = Some(Note::MarkedHunkGone);
                 return Ok(result);
             }
-            Err(error) => return Ok(self.object_probe_failed(&error)),
+            Err(error) => {
+                self.warn_object_probe(&error);
+                return Ok(result);
+            }
         }
 
         let mut diffs = HashMap::new();
         let mut historical = HashMap::new();
         let mut matched = HashSet::new();
         // Saved timestamps use UTC with second precision. A tie keeps the mark order.
-        older.sort_by(|(a, _), (b, _)| b.viewed_at.cmp(a.viewed_at));
-        for (mark, base) in older {
+        older.sort_by(|a, b| b.viewed_at.cmp(a.viewed_at));
+        for mark in older {
+            if matched.len() == unseen.len() {
+                break;
+            }
+            let Some(base) = mark.merge_base else {
+                // A legacy mark could overlap any hunk that is still unclaimed.
+                break;
+            };
             let previous = diffs.entry(mark.head).or_insert_with(|| {
                 self.previous_diff(raw.path(), mark.head, current_object, attempted)
             });
@@ -164,7 +170,10 @@ impl<'a> Review<'a> {
                     break;
                 }
                 Ok(PreviousVersion::NoBlob) => break,
-                Err(error) => return Ok(self.object_probe_failed(error)),
+                Err(error) => {
+                    self.warn_object_probe(error);
+                    break;
+                }
             };
             let old_layout = historical
                 .entry((base, mark.head))
@@ -252,11 +261,10 @@ impl<'a> Review<'a> {
         }
     }
 
-    fn object_probe_failed(&self, error: &anyhow::Error) -> Detection {
+    fn warn_object_probe(&self, error: &anyhow::Error) {
         self.runner.warn(&redact(&format!(
             "差分を調べるファイルの object を確認できない: {error:#}"
         )));
-        Detection::default()
     }
 
     fn previous_diff(
