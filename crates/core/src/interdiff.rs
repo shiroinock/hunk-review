@@ -354,6 +354,13 @@ impl<'a> Review<'a> {
         )));
     }
 
+    pub(crate) fn warn_compare(&self, error: &anyhow::Error) {
+        self.runner.warn(&redact(&t_args(
+            "interdiff.compare_failed",
+            &[("error", &format_args!("{error:#}"))],
+        )));
+    }
+
     pub fn diff_from(
         &self,
         path: &[u8],
