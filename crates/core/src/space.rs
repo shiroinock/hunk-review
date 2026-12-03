@@ -133,7 +133,8 @@ fn first_commit(
         if !is_oid(sha) {
             return None;
         }
-        if test(sha)? {
+        // A commit the comparison cannot read (a rename, a binary file) is skipped, not fatal.
+        if test(sha).unwrap_or(false) {
             return Some(Commit {
                 sha: sha.into(),
                 subject: subject.into(),

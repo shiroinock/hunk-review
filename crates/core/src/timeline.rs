@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use crate::i18n::{t, t_args};
 use crate::marks::{Mark, Marks};
 use crate::pr::is_oid;
-use crate::proc::Runner;
+use crate::proc::{Runner, redact};
 use crate::repo::{Git, Repo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,7 +180,13 @@ impl Timeline {
                         .map(str::to_owned)
                         .collect()
                 })
-                .unwrap_or_else(|_| HashSet::from([sha.into()]))
+                .unwrap_or_else(|error| {
+                    self.runner.warn(&redact(&t_args(
+                        "timeline.ancestors",
+                        &[("error", &format_args!("{error:#}"))],
+                    )));
+                    HashSet::from([sha.into()])
+                })
         });
         commits
             .map(|commit| commit.sha.as_str())

@@ -236,5 +236,6 @@
   "session.layout": "{path} の差分を組めない",
   "session.read_base": "{path} の base を読めない",
   "session.read_head": "{path} の head を読めない",
-  "timeline.invalid_entry": "PR の履歴のコミットを読めない"
+  "timeline.invalid_entry": "PR の履歴のコミットを読めない",
+  "timeline.ancestors": "版の先祖を取れない: {error}"
 }
