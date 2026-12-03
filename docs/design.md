@@ -261,9 +261,10 @@ GPUI での sticky の作り方:
 - 文言はキーで引く(例:`review.mark.viewed`)。元の英語は `locales/en.json`(元の言語のファイル。Crowdin のような「元の言語+訳」の形)。訳は `locales/ja.json` などで、同じキーに入れる。訳の無いキーは英語に戻る。
 - 差し込みは `{sha}` のような名前つきの穴。数で変わる文言は `key.one` / `key.other` のように分ける(複数形の規則は言語ごと)。
 - 同梱の訳は、バイナリに埋め込む(`include_str!`。Nix store は読み取り専用で、実行時にパッケージの外を読まない)。利用者が手で直したい訳は `$XDG_CONFIG_HOME/hunk-review/locales/<言語>.json` に置けば、同梱の訳をキー単位で上書きする。
-- 言語は config.toml の `[ui] locale = "ja"`(既定 `auto`)、`auto` なら環境の `LC_ALL`・`LC_MESSAGES`・`LANG` の順で選ぶ。合う訳が無ければ英語。
-- 検査(テスト):`en.json` にあって訳に無いキー、訳にだけあるキー、穴の名前が元とずれているキーを見つけて落とす(訳の無いキーは警告でなく落とす。英語に戻る動きは実行時の保険)。
-- 実装は `crates/core` に `i18n` を置き(キーの検索と複数形と穴の埋め)、app はそれを呼ぶ。コードの中に文言の文字列を直接置かない(検査で、`ui` の描画の中の日本語・英語のリテラルを見つける)。
+- 言語は config.toml の `[ui] locale = "ja"`(既定 `auto`)、`auto` なら環境の `LC_ALL`・`LC_MESSAGES`・`LANG` の順で選び、どれも無ければ macOS は OS の言語設定(`AppleLanguages`)を読む(Dock から起動すると `LANG` が無いため)。合う訳が無ければ英語。
+- 検査(テスト):`en.json` にあって訳に無いキー、訳にだけあるキー、穴の名前が元とずれているキーを見つけて落とす(複数形は、言語ごとの規則で要るカテゴリだけを比べる。日本語は `other` だけでよく、英語の `one` に対応する訳は要らない)(訳の無いキーは警告でなく落とす。英語に戻る動きは実行時の保険)。
+- 英語の元の文言の例:`前回の版なし` は `Version unavailable`、`印の hunk が無くなった` は `Marked hunk gone`、`base が動いた` は `Base moved`。
+- 実装は `crates/core` に `i18n` を置き(キーの検索と複数形と穴の埋め)、app はそれを呼ぶ。コードの中に文言の文字列を直接置かない(検査で、`ui` の描画の中の日本語の文字を含むリテラルを見つける。英語のリテラルは、サーバー名やキーの表記などの正当なものも多いので、検査せず、レビューで見る)。
 
 ### 外観(ライト・ダーク)
 
@@ -472,21 +473,22 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 
 ### 段 4b の画面と印のかたち(ユーザー確定 2026-12-04)
 
-画面モック:https://claude.ai/artifact/67yVm3kwkrDGEsSRKA4Gnz。採用は「Your idea 5」(年表)・「Idea 5, compare pane: Space on a change that isn't in the PR diff」(Not marked)・埋もれたコメントの先の「Your idea 3」と「Idea 3 fallback」。ほかは参考。上の「付けたときの版との差分」の `変更`・`前回から` の案は、ここで確定した形に包む(判定・取得・ref・掃除はそのまま使う)。
+画面モック:https://claude.ai/artifact/67yVm3kwkrDGEsSRKA4Gnz。採用は「Your idea 5」(年表)・「Idea 5, compare pane: Space on a change that isn't in the PR diff」(Not marked)・埋もれたコメントの先の「Your idea 3」と「Idea 3 fallback」。ほかは参考。上の「付けたときの版との差分」の `変更`・`前回から` の案のうち、判定・取得・ref・掃除はそのまま使う。見せ方(`変更` の hunk の `前回から` の切り替え)は、ここの `Compare from` の `Last viewed` に置き換わる(上の「出すもの」・「範囲の端」の切り替えの記述は、この置き換えまでの案)。
 
 **1. 印のかたち**
 
 - 要求:連続する hunk の移り変わりの「どこまで見たか」を記録する。どのコミットにも印を付けられること。
 - 印 = `(T, base..T の差分の hunk)`。T は PR の枝のどのコミットでもよく、head に限らない。base は T ごとの merge-base。
 - 始点×終点の組で印を持たない(増えるのは「印を付けた回数」だけ)。
-- hunk の「最後に見た版」= その hunk に重なる印のうち、いちばん新しい T(段 4b の行の写しで T まで写して判定する)。
+- hunk の「最後に見た版」= その hunk に重なる印のうち、年表の並び(PR の枝の先祖の順)でいちばん新しい T。年表に無い T(force-push で外れた)は、年表の並びの末尾に `viewedAt` の順で置く。表示中の T より新しい T の印は使わない(逆向きの差分になるため)。重なりは、行の写しで T まで写して判定する。
+- 同じ hunk(`path`・`key`・`occurrence`)の印は、T ごとに別に持つ(`(path, key, occurrence, head)` を同じ印とみなす。同じ T で付け直すと置き換わる)。いまの「同じ `(path, key, occurrence)` の印を置き換える」は、T が同じときだけに狭める。T1 の印を T2 の印で消さないので、T1 の ref は印が残る限り残る。付けた T の ref の掃除は「どの印の `head` も指さない」のままで合う。`Space` を押して印が付いている T では外す(いまの印の切り替え・外し方と同じ)。
 - 印の形(`head`・`mergeBase`・`viewedAt`・`path`・`key`・`occurrence`)は変えない。`head` を「選んだ T」と読む。だから PR①②の印のファイル・非公開の ref(`refs/hunk-review/marks/pr-<番号>/<T>`)・掃除・取得・`mergeBase` の扱いはそのまま使える。
 - force-push で消えたコミット:印を付けた版は ref に残るので、年表に点線で出し、そこからの比較も出せる。印を付けていない消えたコミットは残らない(出ない)。
 
 **2. 画面**
 
 - 左上は PR 全体の年表(上が古い。一番上は base で固定)。行は左にコミット、右に「見た」(目のアイコン+その版で印を付けた hunk の数)とコメントの数。
-  - コミットを押す=その版 T で PR を出す(`Viewing` の札)。`[` `]` で前後の版。Shift+クリックで比べる始点を固定(`Pinned`)。
+  - コミットを押す=その版 T で PR を出す(`Viewing` の札)。`Alt+[`・`Alt+]` で前後の版(`[`・`]` は PR のファイルの移動に使っているので重ねない)。Shift+クリックで比べる始点を固定(`Pinned`)。
   - rebase されたコミットに `Rebased onto main`。force-push で消えたコミットは点線の丸と `Kept`。表示中の左右の版に付いていないコメントは点線の `buried`。
 - 左下は「`Hunks at <T>`」の一覧:`Changed since last viewed`(各行に `last viewed at <版>`、消えた版は `gone`)・`Never viewed`。この版で見たものは数だけ出して隠す。行の左のバッジは幅をそろえる。
 - 右は選んだ hunk の左右比較。`Compare from` は `Last viewed`(既定。hunk ごとに、その hunk を最後に見た版から)・`Pinned`・`main`(PR 全体の差分)。左に始点の版(行番号は青)、右に T。
