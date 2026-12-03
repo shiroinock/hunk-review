@@ -57,6 +57,10 @@ impl Ready {
 
 impl Review {
     pub(super) fn build_timeline(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        if self.comparison.fixture.entries.is_some() {
+            return;
+        }
         drop(self.timeline_task.take());
         let State::Ready(ready) = &self.state else {
             return;
@@ -402,7 +406,13 @@ impl Review {
     }
 
     pub(super) fn timeline_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let timeline = self.timeline.as_ref()?;
+        let entries = self
+            .timeline
+            .as_ref()
+            .map(|timeline| timeline.entries.as_slice());
+        #[cfg(test)]
+        let entries = self.comparison.fixture.entries.as_deref().or(entries);
+        let entries = entries?;
         let palette = *cx.palette();
         let generation = self.generation;
         let toggle = div()
@@ -425,7 +435,7 @@ impl Review {
                 .id("timeline-rows")
                 .max_h(px(170.0))
                 .overflow_y_scroll()
-                .children(timeline.entries.iter().enumerate().map(|(index, entry)| {
+                .children(entries.iter().enumerate().map(|(index, entry)| {
                     let row = div()
                         .flex()
                         .items_center()
@@ -444,6 +454,18 @@ impl Review {
                                 "review.timeline_base",
                                 &[("sha", &short_sha(merge_base))],
                             ))
+                            .children(
+                                (self.pinned.as_ref() == Some(merge_base))
+                                    .then(|| Badge::new(t("review.version_pinned"))),
+                            )
+                            .on_click(cx.listener({
+                                let sha = merge_base.clone();
+                                move |this, event: &gpui::ClickEvent, _, cx| {
+                                    if this.generation == generation && event.modifiers().shift {
+                                        this.pin_version(&sha, cx);
+                                    }
+                                }
+                            }))
                             .into_any_element();
                     };
                     let sha = commit.sha.clone();
@@ -498,7 +520,19 @@ impl Review {
                                                 .id("timeline-viewing")
                                                 .debug_selector(|| "timeline-viewing".into())
                                                 .child(Badge::new(t("review.version_viewing")))
-                                        })),
+                                        }))
+                                        .children(
+                                            (self.pinned.as_ref() == Some(&commit.sha)).then(
+                                                || {
+                                                    div()
+                                                        .id("timeline-pinned")
+                                                        .debug_selector(|| "timeline-pinned".into())
+                                                        .child(Badge::new(t(
+                                                            "review.version_pinned",
+                                                        )))
+                                                },
+                                            ),
+                                        ),
                                 ),
                         )
                         .children((count > 0).then(|| {
@@ -506,9 +540,13 @@ impl Review {
                                 .flex_none()
                                 .child(t_args("review.timeline_viewed", &[("count", &count)]))
                         }))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                             if this.generation == generation {
-                                this.view_version(&sha, cx);
+                                if event.modifiers().shift {
+                                    this.pin_version(&sha, cx);
+                                } else {
+                                    this.view_version(&sha, cx);
+                                }
                             }
                         }))
                         .into_any_element()
