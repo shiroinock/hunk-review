@@ -205,8 +205,14 @@ fn repository_dirs(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(level)
 }
 
+enum DirectoryState {
+    Present,
+    Missing,
+    NotDirectory,
+}
+
 // root から下の、実在する途中のディレクトリも確かめる。
-fn directory_exists(root: &Path, path: &Path) -> Result<bool> {
+fn directory_state(root: &Path, path: &Path) -> Result<DirectoryState> {
     let mut directory = root.to_owned();
     for part in std::iter::once(None).chain(path.strip_prefix(root)?.iter().map(Some)) {
         if let Some(part) = part {
@@ -214,17 +220,21 @@ fn directory_exists(root: &Path, path: &Path) -> Result<bool> {
         }
         match directory.symlink_metadata() {
             Ok(meta) if meta.is_dir() => (),
-            Ok(_) => bail!("掃除の対象がディレクトリでない"),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Ok(_) => return Ok(DirectoryState::NotDirectory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(DirectoryState::Missing);
+            }
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(true)
+    Ok(DirectoryState::Present)
 }
 
 fn mark_files(root: &Path, repo: &Path) -> Result<Vec<(PathBuf, PrRef)>> {
-    if !directory_exists(root, repo)? {
-        return Ok(Vec::new());
+    match directory_state(root, repo)? {
+        DirectoryState::Present => (),
+        DirectoryState::Missing => return Ok(Vec::new()),
+        DirectoryState::NotDirectory => bail!("掃除の対象がディレクトリでない"),
     }
     let mut files = Vec::new();
     for entry in fs::read_dir(repo)? {
@@ -479,8 +489,11 @@ impl Cleaner<'_> {
                     .join(&pr.repo)
                     .join(format!("pr-{}", pr.number));
                 // 印だけの候補でも、worktree 側の親を symlink 経由で作らない。
-                directory_exists(root, path.parent().unwrap())?;
-                if present(&path)? {
+                if matches!(
+                    directory_state(root, path.parent().unwrap())?,
+                    DirectoryState::NotDirectory
+                ) || present(&path)?
+                {
                     return Ok(());
                 }
                 path

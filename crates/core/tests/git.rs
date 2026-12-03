@@ -1106,6 +1106,71 @@ fn cleanup_preserves_expired_marks_if_the_worktree_becomes_a_symlink() {
 }
 
 #[test]
+fn cleanup_skips_mark_only_candidates_if_the_worktrees_root_is_a_symlink() {
+    use std::fs::{self, File};
+    use std::os::unix::fs::symlink;
+    use std::time::{Duration, SystemTime};
+
+    let (f, runner, git, repo) = mark_fixture();
+    let pr = review_pr(1);
+    let head = &f.info.head_ref_oid;
+    let mark = mark_file(&f.dirs, 1);
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600); // 2026-01-01
+    Marks::load(&f.dirs, &pr)
+        .unwrap()
+        .set(
+            &runner,
+            &git,
+            mark_target(),
+            true,
+            head,
+            &f.info.base_ref_oid,
+        )
+        .unwrap();
+    File::open(&mark)
+        .unwrap()
+        .set_modified(now - Duration::from_secs(2 * 86_400))
+        .unwrap();
+
+    let root = f.dirs.worktrees();
+    let outside = f._tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, &root).unwrap();
+    let queries = f._tmp.path().join("queries");
+    let gh = cleanup_gh(
+        &f,
+        &format!(
+            "touch '{}'\necho '{{\"state\":\"CLOSED\",\"closedAt\":\"2025-12-01T00:00:00Z\"}}'\n",
+            queries.display(),
+        ),
+    );
+    run(
+        &f.dirs,
+        &Cleanup {
+            unused_days: 0,
+            closed: true,
+        },
+        &runner,
+        &git,
+        Some(&gh),
+        RunOptions {
+            now,
+            dry_run: false,
+        },
+        |path, _| panic!("unexpected cleanup: {}", path.display()),
+    )
+    .unwrap();
+
+    assert!(!queries.exists());
+    assert!(root.is_symlink() && fs::read_dir(&outside).unwrap().next().is_none());
+    assert!(mark.is_file());
+    assert!(
+        repo.rev_parse(&runner, &git, &viewed_ref(1, head))
+            .is_some()
+    );
+}
+
+#[test]
 fn cleanup_retires_only_expired_idle_pull_requests() {
     use std::fs::{self, File};
     use std::time::{Duration, SystemTime};
