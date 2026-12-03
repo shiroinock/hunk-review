@@ -1,4 +1,4 @@
-//! The diff from the version a hunk was viewed at to the current PR head.
+//! Comparisons against the displayed PR version.
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 
+use crate::catchup::HunkState;
 use crate::hunk::{self, Block, FileChange, HunkSpan, Layout, Status, Text};
 use crate::i18n::{t, t_args};
 use crate::marks::{MarkTarget, Marks};
@@ -19,8 +20,8 @@ use crate::session::{FileView, load_file};
 /// (base, head) ごとの `Repo::diff` の結果。取れなかったものは None。
 type HistoricalFiles = HashMap<(String, String), Option<Vec<FileChange>>>;
 
-/// The current PR and the cache clone used for both versions of the file.
-/// Reuse it across files in this snapshot. Create a new one when the PR is reloaded.
+/// The displayed version T and the cache clone used for comparisons.
+/// Reuse it across files at T. Create a new one when the displayed version changes.
 pub struct Review<'a> {
     pub runner: &'a Runner,
     pub git: &'a Git,
@@ -29,16 +30,34 @@ pub struct Review<'a> {
     pub number: u64,
     pub via: FetchVia<'a>,
     pub head: &'a str,
-    /// The current PR's merge-base, as used by Repo::diff.
+    /// The merge-base of the PR base and T, as used by Repo::diff.
     pub merge_base: &'a str,
+    /// Ancestors of T when detecting against a timeline.
+    pub eligible: Option<HashSet<String>>,
     historical_files: RefCell<HistoricalFiles>,
     available_heads: RefCell<HashMap<String, bool>>,
+    descendants: RefCell<HashMap<String, bool>>,
 }
 
-enum PreviousVersion {
+#[derive(Clone, Debug)]
+pub enum PreviousVersion {
     Available(Arc<PreviousDiff>),
     Unavailable,
     NoBlob,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompareFrom {
+    Last,
+    Pinned(String),
+    Main,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MarkOrder {
+    Ancestor,
+    Gone,
+    Excluded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,8 +125,10 @@ impl<'a> Review<'a> {
             via,
             head,
             merge_base,
+            eligible: None,
             historical_files: RefCell::default(),
             available_heads: RefCell::default(),
+            descendants: RefCell::default(),
         }
     }
 
@@ -120,13 +141,52 @@ impl<'a> Review<'a> {
         marks: &Marks,
         attempted: &mut HashSet<String>,
     ) -> Result<Detection> {
+        self.detect_scoped(file, layout, marks, attempted, |head| {
+            self.eligible
+                .as_ref()
+                .map_or(MarkOrder::Ancestor, |eligible| {
+                    self.mark_order(head, eligible.contains(head))
+                })
+        })
+    }
+
+    pub(crate) fn mark_order(&self, head: &str, ancestor: bool) -> MarkOrder {
+        if ancestor || head == self.head {
+            return MarkOrder::Ancestor;
+        }
+        let mut descendants = self.descendants.borrow_mut();
+        let descendant = descendants.entry(head.to_owned()).or_insert_with(|| {
+            is_oid(head) && self.repo.contains(self.runner, self.git, self.head, head)
+        });
+        if *descendant {
+            MarkOrder::Excluded
+        } else {
+            MarkOrder::Gone
+        }
+    }
+
+    pub(crate) fn detect_scoped(
+        &self,
+        file: &FileChange,
+        layout: &Layout,
+        marks: &Marks,
+        attempted: &mut HashSet<String>,
+        mark_order: impl Fn(&str) -> MarkOrder,
+    ) -> Result<Detection> {
         let mut result = Detection::default();
         let raw = &file.raw;
         if file.binary || raw.new_mode.is_gitlink() || matches!(raw.status, Status::Renamed(_)) {
             return Ok(result);
         }
         let path = file.path();
-        let mut older = marks.uncarried(&path, &layout.hunks);
+        let mut older: Vec<_> = marks
+            .uncarried(&path, &layout.hunks)
+            .into_iter()
+            .filter_map(|mark| {
+                let order = mark_order(mark.head);
+                (order != MarkOrder::Excluded).then_some((order, mark))
+            })
+            .collect();
         if older.is_empty() {
             return Ok(result);
         }
@@ -134,7 +194,12 @@ impl<'a> Review<'a> {
             .hunks
             .iter()
             .enumerate()
-            .filter(|(_, span)| !marks.is_viewed(&MarkTarget::new(&path, span)))
+            .filter(|(_, span)| {
+                !marks
+                    .viewed_heads(&MarkTarget::new(&path, span))
+                    .iter()
+                    .any(|(head, _)| mark_order(head) != MarkOrder::Excluded)
+            })
             .map(|(index, span)| (index, span, hunk_ranges(layout, span)))
             .collect();
         if unseen.is_empty() {
@@ -162,8 +227,12 @@ impl<'a> Review<'a> {
         let mut historical = HashMap::new();
         let mut matched = HashSet::new();
         // Saved timestamps use UTC with second precision. A tie keeps the mark order.
-        older.sort_by(|a, b| b.viewed_at.cmp(a.viewed_at));
-        for mark in older {
+        older.sort_by(|(a_order, a), (b_order, b)| {
+            a_order
+                .cmp(b_order)
+                .then_with(|| b.viewed_at.cmp(a.viewed_at))
+        });
+        for (_, mark) in older {
             if matched.len() == unseen.len() {
                 break;
             }
@@ -279,16 +348,96 @@ impl<'a> Review<'a> {
         )));
     }
 
-    fn previous_diff(
+    pub fn diff_from(
         &self,
         path: &[u8],
-        head: &str,
-        current_object: &OsStr,
+        from: &str,
         attempted: &mut HashSet<String>,
     ) -> Result<PreviousVersion> {
+        let current_object = file_object(self.head, path);
+        let current_object = OsStr::from_bytes(&current_object);
+        if !self.has_blob(current_object)? {
+            return Ok(PreviousVersion::NoBlob);
+        }
+        if !self.ensure_version(from, attempted) {
+            return Ok(PreviousVersion::Unavailable);
+        }
+        let old_object = file_object(from, path);
+        let old_object = OsStr::from_bytes(&old_object);
+        if self.has_blob(old_object)? {
+            return Ok(self.compare_blobs(path, from, old_object, current_object));
+        }
+        // An explicit comparison can show a file added since its starting version.
+        // Use the full tree diff to distinguish an addition from a rename.
+        let files = self.repo.diff(self.runner, self.git, from, self.head)?;
+        let Some(file) = files
+            .iter()
+            .find(|file| file.raw.path() == path && file.raw.status == Status::Added)
+        else {
+            return Ok(PreviousVersion::NoBlob);
+        };
+        match load_file(self.runner, self.git, self.repo, file)? {
+            FileView::Text {
+                old, new, layout, ..
+            } => Ok(PreviousVersion::Available(Arc::new(PreviousDiff {
+                head: from.into(),
+                old,
+                new,
+                layout,
+            }))),
+            FileView::Binary => Ok(PreviousVersion::NoBlob),
+        }
+    }
+
+    pub fn compare_from(
+        &self,
+        from: &CompareFrom,
+        file: &FileChange,
+        hunk_state: &HunkState,
+        attempted: &mut HashSet<String>,
+    ) -> Result<Option<Arc<PreviousDiff>>> {
+        self.compare_from_with_note(from, file, hunk_state, attempted)
+            .map(|(diff, _)| diff)
+    }
+
+    /// Supplies the note for the selected comparison, independently of the hunk's state.
+    pub fn compare_from_with_note(
+        &self,
+        from: &CompareFrom,
+        file: &FileChange,
+        hunk_state: &HunkState,
+        attempted: &mut HashSet<String>,
+    ) -> Result<(Option<Arc<PreviousDiff>>, Option<Note>)> {
+        let raw = &file.raw;
+        let from = match from {
+            CompareFrom::Last => {
+                return Ok(match hunk_state {
+                    HunkState::Changed { change, .. } => (Some(Arc::clone(&change.previous)), None),
+                    HunkState::Note(note) => (None, Some(*note)),
+                    _ => (None, None),
+                });
+            }
+            CompareFrom::Pinned(sha) => sha.as_str(),
+            CompareFrom::Main => self.merge_base,
+        };
+        if file.binary
+            || raw.new_mode.is_gitlink()
+            || matches!(raw.status, Status::Renamed(_))
+            || !raw.has_new()
+        {
+            return Ok((None, None));
+        }
+        Ok(match self.diff_from(raw.path(), from, attempted)? {
+            PreviousVersion::Available(diff) => (Some(diff), None),
+            PreviousVersion::Unavailable => (None, Some(Note::PreviousVersionUnavailable)),
+            PreviousVersion::NoBlob => (None, None),
+        })
+    }
+
+    pub(crate) fn ensure_version(&self, head: &str, attempted: &mut HashSet<String>) -> bool {
         let head_key = head.to_ascii_lowercase();
         let available = self.available_heads.borrow().get(&head_key).copied();
-        let available = available.unwrap_or_else(|| {
+        available.unwrap_or_else(|| {
             let available = self.repo.ensure_commit(
                 self.runner,
                 self.git,
@@ -302,8 +451,17 @@ impl<'a> Review<'a> {
                 .borrow_mut()
                 .insert(head_key, available);
             available
-        });
-        if !available {
+        })
+    }
+
+    fn previous_diff(
+        &self,
+        path: &[u8],
+        head: &str,
+        current_object: &OsStr,
+        attempted: &mut HashSet<String>,
+    ) -> Result<PreviousVersion> {
+        if !self.ensure_version(head, attempted) {
             return Ok(PreviousVersion::Unavailable);
         }
         let object = file_object(head, path);
@@ -311,7 +469,17 @@ impl<'a> Review<'a> {
         if !self.has_blob(object)? {
             return Ok(PreviousVersion::NoBlob);
         }
-        Ok(match self.blob_diff(path, head, object, current_object) {
+        Ok(self.compare_blobs(path, head, object, current_object))
+    }
+
+    fn compare_blobs(
+        &self,
+        path: &[u8],
+        head: &str,
+        old_object: &OsStr,
+        new_object: &OsStr,
+    ) -> PreviousVersion {
+        match self.blob_diff(path, head, old_object, new_object) {
             Ok(Some(previous)) => PreviousVersion::Available(previous),
             Ok(None) => PreviousVersion::NoBlob,
             Err(error) => {
@@ -321,7 +489,7 @@ impl<'a> Review<'a> {
                 )));
                 PreviousVersion::Unavailable
             }
-        })
+        }
     }
 
     fn blob_diff(
@@ -434,7 +602,7 @@ fn change_ranges<'a>(
         })
 }
 
-fn hunk_ranges(layout: &Layout, span: &HunkSpan) -> Vec<Range<u32>> {
+pub(crate) fn hunk_ranges(layout: &Layout, span: &HunkSpan) -> Vec<Range<u32>> {
     let mut ranges: Vec<_> = change_ranges(layout, span).collect();
     if ranges.iter().any(|range| !range.is_empty()) {
         let start = span.new_start - 1;
@@ -444,7 +612,7 @@ fn hunk_ranges(layout: &Layout, span: &HunkSpan) -> Vec<Range<u32>> {
     ranges
 }
 
-fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
+pub(crate) fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
     if a.is_empty() || b.is_empty() {
         a.start <= b.end && b.start <= a.end
     } else {
