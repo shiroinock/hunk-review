@@ -3,17 +3,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, AppContext, Context, IntoElement, ParentElement, SharedString, Styled,
-    Subscription, div, px,
+    AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, div,
 };
 use hunk_review_core::lsp::target::read_worktree_text;
 use hunk_review_core::lsp::trust_store::Source;
-use hunk_review_core::lsp::{Language as LspLanguage, Reason, Status, Trust, utf8_to_utf16};
+use hunk_review_core::lsp::{
+    HoverPosition, Language as LspLanguage, Reason, Status, Trust, utf8_to_utf16,
+};
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
-use lievre_gpui::tokens::space;
 use lievre_gpui::ui::banner::{Banner, Tone};
-use lievre_gpui::ui::button::{Badge, Button, Size};
+use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::{CodeView, CodeViewEvent};
+use lievre_gpui::ui::status_bar::{KeyHint, StatusBar, StatusItem};
 
 use super::{FileState, Ready, Review, State, top_row};
 use crate::history::TabId;
@@ -21,6 +23,25 @@ use crate::jump::{self, Action, BannerSpec};
 use crate::lsp_worker::{DefinitionOutcome, Request, Worker};
 
 const OUTSIDE_LIMIT: u64 = 2_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Key {
+    Definition,
+    Back,
+}
+
+pub(super) fn key_label(key: Key) -> &'static str {
+    match key {
+        Key::Definition => "F12",
+        Key::Back if cfg!(target_os = "macos") => "⌃-",
+        Key::Back => "Ctrl+-",
+    }
+}
+
+fn status_hints(has_worker: bool, has_back: bool) -> &'static [(Key, &'static str)] {
+    const HINTS: &[(Key, &str)] = &[(Key::Definition, "定義"), (Key::Back, "戻る")];
+    &HINTS[usize::from(!has_worker)..1 + usize::from(has_back)]
+}
 
 pub(super) struct OutsideTab {
     pub path: PathBuf,
@@ -208,6 +229,7 @@ impl Review {
     }
 
     pub(super) fn definition_at_press(&mut self, cx: &mut Context<Self>) {
+        self.clear_hover(cx);
         let (Some(_), State::Ready(ready)) = (&self.worker, &self.state) else {
             return;
         };
@@ -242,7 +264,7 @@ impl Review {
         }
     }
 
-    fn send_definition(&self, request: DefinitionRequest, cx: &mut Context<Self>) {
+    fn send_definition(&mut self, request: DefinitionRequest, cx: &mut Context<Self>) {
         let Some(worker) = &self.worker else { return };
         let (reply, result) = async_channel::bounded(1);
         worker.send(Request::Definition {
@@ -252,9 +274,15 @@ impl Review {
             request_id: request.request_id,
             reply,
         });
+        self.pending_definition = Some(request.request_id);
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = result.recv().await;
             this.update(cx, |this, cx| {
+                if this.pending_definition == Some(request.request_id) {
+                    this.pending_definition = None;
+                    cx.notify();
+                }
                 let latest = this.request_id.load(Ordering::Acquire);
                 let Some(origin) = request.current_origin(latest) else {
                     return;
@@ -370,18 +398,7 @@ impl Review {
                         });
                         let tab = TabId::Outside(path.clone());
                         let subscription = cx.subscribe(&view, move |this, view, event, cx| {
-                            let CodeViewEvent::Pressed {
-                                position,
-                                modifiers,
-                            } = event;
-                            let press = view.read(cx).line(position.line).and_then(|line| {
-                                Press::new(
-                                    u32::try_from(position.line).ok()?,
-                                    position.column,
-                                    line,
-                                )
-                            });
-                            this.record_press(tab.clone(), press, modifiers.secondary(cx), cx);
+                            this.outside_code_event(&tab, &view, event, cx);
                         });
                         ready.outside.push(OutsideTab {
                             path: path.clone(),
@@ -401,6 +418,34 @@ impl Review {
             .ok();
         })
         .detach();
+    }
+
+    pub(super) fn outside_code_event(
+        &mut self,
+        tab: &TabId,
+        view: &gpui::Entity<CodeView>,
+        event: &CodeViewEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            CodeViewEvent::Pressed {
+                position,
+                modifiers,
+            } => {
+                let press = view.read(cx).line(position.line).and_then(|line| {
+                    Press::new(u32::try_from(position.line).ok()?, position.column, line)
+                });
+                self.record_press(tab.clone(), press, modifiers.secondary(cx), cx);
+            }
+            CodeViewEvent::Hovered { position, point } => {
+                let hover = u32::try_from(position.line).ok().map(|line| HoverPosition {
+                    line,
+                    byte: position.column,
+                });
+                self.hover_at(tab, hover, *point, cx);
+            }
+            CodeViewEvent::HoverEnded => self.hover_ended(tab, cx),
+        }
     }
 
     fn show_outside_jump(
@@ -423,6 +468,7 @@ impl Review {
 
     pub(super) fn select_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
         self.clear_note(cx);
+        self.clear_hover(cx);
         match tab {
             TabId::Pr(index) => self.open_file(index, cx),
             TabId::Outside(path) => {
@@ -447,6 +493,7 @@ impl Review {
     }
 
     fn close_outside(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.clear_hover(cx);
         let State::Ready(ready) = &mut self.state else {
             return;
         };
@@ -471,6 +518,7 @@ impl Review {
     }
 
     pub(super) fn go_back(&mut self, cx: &mut Context<Self>) {
+        self.clear_hover(cx);
         let Some((tab, row)) = self.history.pop() else {
             return;
         };
@@ -521,91 +569,100 @@ impl Review {
     }
 
     pub(super) fn lsp_status(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
-        let head: SharedString = ready
-            .opened
-            .info
-            .head_ref_oid
-            .chars()
-            .take(7)
-            .collect::<String>()
-            .into();
-        let mut bar = div().flex().flex_wrap().items_center().gap(px(space::S2));
+        let mut bar = StatusBar::new("lsp-status");
         if let Some(status) = self.worker.as_ref().and_then(Worker::snapshot) {
             bar = bar
-                .child(Badge::new(status.label(LspLanguage::Ruby)))
-                .child(Badge::new(status.label(LspLanguage::TypeScript)));
+                .start(StatusItem::badge(
+                    status.label(LspLanguage::Ruby),
+                    Tone::Neutral,
+                ))
+                .start(StatusItem::badge(
+                    status.label(LspLanguage::TypeScript),
+                    Tone::Neutral,
+                ));
             match status.trust {
                 Trust::Untrusted(Reason::NotConfigured)
                     if *status.status(LspLanguage::Ruby) == Status::Off
                         && ready.opened.pr.host == "github.com" =>
                 {
-                    let view = cx.entity();
                     if self.confirm_trust {
-                        let cancel = view.clone();
                         bar = bar
-                            .child("PR のコードを動かす")
-                            .child(Button::new("trust-allow", "許す").size(Size::Sm).on_click(
-                                move |_, _, cx| {
-                                    view.update(cx, |this, cx| this.set_trust(true, cx))
-                                },
+                            .start(StatusItem::text("PR のコードを動かす"))
+                            .start(StatusItem::button(
+                                "trust-allow",
+                                "許す",
+                                cx.listener(|this, _, _, cx| this.set_trust(true, cx)),
                             ))
-                            .child(
-                                Button::new("trust-cancel", "やめる")
-                                    .size(Size::Sm)
-                                    .on_click(move |_, _, cx| {
-                                        cancel.update(cx, |this, cx| {
-                                            this.confirm_trust = false;
-                                            cx.notify();
-                                        })
-                                    }),
-                            );
-                    } else {
-                        bar = bar.child(
-                            Button::new("trust-confirm", "信頼する")
-                                .size(Size::Sm)
-                                .on_click(move |_, _, cx| {
-                                    view.update(cx, |this, cx| {
-                                        this.confirm_trust = true;
-                                        cx.notify();
-                                    })
+                            .start(StatusItem::button(
+                                "trust-cancel",
+                                "やめる",
+                                cx.listener(|this, _, _, cx| {
+                                    this.confirm_trust = false;
+                                    cx.notify();
                                 }),
-                        );
+                            ));
+                    } else {
+                        bar = bar.start(StatusItem::button(
+                            "trust-confirm",
+                            "信頼する",
+                            cx.listener(|this, _, _, cx| {
+                                this.confirm_trust = true;
+                                cx.notify();
+                            }),
+                        ));
                     }
                 }
-                Trust::Untrusted(Reason::CrossRepository) => bar = bar.child("フォーク"),
-                Trust::Untrusted(Reason::DependencyDefinition(_)) => bar = bar.child("依存を変更"),
-                Trust::Trusted if status.source == Some(Source::Config) => bar = bar.child("設定"),
+                Trust::Untrusted(Reason::CrossRepository) => {
+                    bar = bar.start(StatusItem::text("フォーク"));
+                }
+                Trust::Untrusted(Reason::DependencyDefinition(_)) => {
+                    bar = bar.start(StatusItem::text("依存を変更"));
+                }
+                Trust::Trusted if status.source == Some(Source::Config) => {
+                    bar = bar.start(StatusItem::text("設定"));
+                }
                 Trust::Trusted if status.source == Some(Source::Store) => {
-                    let view = cx.entity();
-                    bar = bar.child(
-                        Button::new("trust-remove", "信頼を外す")
-                            .size(Size::Sm)
-                            .on_click(move |_, _, cx| {
-                                view.update(cx, |this, cx| this.set_trust(false, cx))
-                            }),
-                    );
+                    bar = bar.start(StatusItem::button(
+                        "trust-remove",
+                        "信頼を外す",
+                        cx.listener(|this, _, _, cx| this.set_trust(false, cx)),
+                    ));
                 }
                 _ => {}
             }
         }
-        if !self.queued_lsp.is_empty() {
-            bar = bar.child(Badge::new("LSP 要求は再読込待ち"));
+        if !self.queued_lsp.is_empty()
+            || self.pending_definition == Some(self.request_id.load(Ordering::Acquire))
+            || self.hover.waiting
+        {
+            bar = bar.start(StatusItem::text("…"));
         }
         if self.trust_save_failed {
-            bar = bar.child(Badge::new("信頼の保存失敗").tone(Tone::Danger));
+            bar = bar.start(StatusItem::badge("信頼の保存失敗", Tone::Danger));
         }
-        let view = cx.entity();
-        bar.child(head)
-            .child(
-                Button::new("status-back", "⌃- 戻る")
-                    .size(Size::Sm)
-                    .disabled(self.history.is_empty())
-                    .on_click(move |_, _, cx| view.update(cx, |this, cx| this.go_back(cx))),
-            )
-            .into_any_element()
+        for &(key, label) in status_hints(self.worker.is_some(), !self.history.is_empty()) {
+            let hint = KeyHint::new(key_label(key), label);
+            bar = match key {
+                Key::Definition => bar.end(hint),
+                Key::Back => bar.end(
+                    div()
+                        .id("status-back")
+                        .debug_selector(|| "status-back".into())
+                        .role(gpui::Role::Button)
+                        .aria_label(label)
+                        .focusable()
+                        .tab_stop(true)
+                        .cursor_pointer()
+                        .child(hint)
+                        .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+                ),
+            };
+        }
+        bar.into_any_element()
     }
 
     fn set_trust(&mut self, allow: bool, cx: &mut Context<Self>) {
+        self.clear_hover(cx);
         self.confirm_trust = false;
         self.trust_save_failed = false;
         self.request_id.fetch_add(1, Ordering::AcqRel);
@@ -724,8 +781,250 @@ fn read_outside(root: &Path, path: &Path) -> Result<OutsideContent> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use gpui::{TestAppContext, VisualTestContext, point, px};
+    use hunk_review_core::config::{Config, Dirs};
+    use hunk_review_core::hunk::{FileChange, Mode as FileMode, RawEntry, Status as Change};
+    use hunk_review_core::lsp::HoverInfo;
+    use hunk_review_core::pr::{self, Gh, PrInfo};
+    use hunk_review_core::proc::Runner;
+    use hunk_review_core::repo::{Git, Repo};
+    use hunk_review_core::session::{Context as Session, Opened};
+    use lievre_gpui::core::code::Position;
+    use lievre_gpui::core::theme::{Mode, Theme};
+    use lievre_gpui::tokens::SCHEMES;
+    use lievre_gpui::ui::LievreTheme;
+
+    use crate::diff_mode::tests::TempDir;
     use crate::history::JumpHistory;
+    use crate::lsp_worker::{HoverReply, HoverRequest};
+    use crate::review::hover::diff_hover_position;
+    use crate::review_progress::FileProgress;
     use lievre_gpui::core::diff::{FileDiff, Kind, Row};
+
+    fn hover_review(temp: &Path, worker: Worker, cx: &mut Context<Review>) -> Review {
+        let pr = pr::parse("owner/repo#1", || unreachable!()).unwrap();
+        let head = "1".repeat(40);
+        let file = FileChange {
+            raw: RawEntry {
+                status: Change::Modified,
+                old_mode: FileMode(0o100644),
+                new_mode: FileMode(0o100644),
+                old_oid: "0".repeat(40),
+                new_oid: head.clone(),
+                old_path: b"pr.ts".to_vec(),
+                new_path: b"pr.ts".to_vec(),
+            },
+            hunks: Vec::new(),
+            binary: false,
+        };
+        let progress = vec![FileProgress::new(&file, None)];
+        let opened = Arc::new(Opened {
+            pr: pr.clone(),
+            info: PrInfo {
+                number: 1,
+                title: "Test".into(),
+                url: String::new(),
+                state: "OPEN".into(),
+                base_ref_name: "main".into(),
+                base_ref_oid: "0".repeat(40),
+                head_ref_name: "topic".into(),
+                head_ref_oid: head,
+                is_cross_repository: false,
+            },
+            merge_base: "0".repeat(40),
+            files: vec![file],
+            repo: Repo {
+                git_dir: temp.into(),
+            },
+            worktree: temp.into(),
+        });
+        let session = Arc::new(Session {
+            dirs: Dirs {
+                cache: temp.join("cache"),
+                config: temp.join("config"),
+                state: temp.join("state"),
+            },
+            config: Config::default(),
+            runner: Runner::with(None, &[], temp.into(), None),
+            git: Git {
+                program: "git".into(),
+            },
+            gh: Gh {
+                program: "gh".into(),
+                wrapper: Vec::new(),
+            },
+        });
+        let path = PathBuf::from("outside.ts");
+        let view = cx.new(|cx| CodeView::new("const value = 42;", None, cx));
+        let tab = TabId::Outside(path.clone());
+        let subscription = cx.subscribe(&view, move |this, view, event, cx| {
+            this.outside_code_event(&tab, &view, event, cx);
+        });
+        Review {
+            state: State::Ready(Box::new(Ready {
+                opened,
+                tabs: vec![0],
+                selected: Some(0),
+                files: Default::default(),
+                outside: vec![OutsideTab {
+                    path: path.clone(),
+                    view,
+                    source: TabId::Pr(0),
+                    _subscription: subscription,
+                }],
+                selected_outside: Some(path),
+                jump_scroll: Default::default(),
+                scroll_anchors: Default::default(),
+                progress,
+                scanning: false,
+                marks: None,
+                marks_error: None,
+            })),
+            worker: Some(worker),
+            ..Review::unloaded(session, pr, true)
+        }
+    }
+
+    fn advance(cx: &TestAppContext, ms: u64) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+    }
+
+    fn hover_reply(request: &HoverRequest) -> HoverReply {
+        HoverReply {
+            request_id: request.request_id,
+            outcome: Ok(Some(HoverInfo {
+                markdown: "value".into(),
+                plain: false,
+            })),
+        }
+    }
+
+    #[gpui::test]
+    fn hover_debounces_code_events_ignores_late_answers_and_clears_on_end(cx: &mut TestAppContext) {
+        let temp = TempDir::new();
+        let (worker, mut take_hover) = Worker::fake_hover();
+        cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+        let (review, cx) = cx.add_window_view(|_, cx| hover_review(&temp.0, worker, cx));
+        let code = cx.read(|cx| {
+            let State::Ready(ready) = &review.read(cx).state else {
+                unreachable!()
+            };
+            ready.selected_outside().unwrap().view.clone()
+        });
+        let emit = |cx: &mut VisualTestContext, event: CodeViewEvent| {
+            cx.update(|_, cx| code.update(cx, |_, cx| cx.emit(event)));
+            cx.run_until_parked();
+        };
+        let hovered = |byte| CodeViewEvent::Hovered {
+            position: Position::new(0, byte),
+            point: point(px(400.0), px(100.0)),
+        };
+        emit(cx, hovered(6));
+        advance(cx, 200);
+        emit(cx, hovered(7));
+        advance(cx, 299);
+        assert!(take_hover().is_none());
+        advance(cx, 1);
+        let first = take_hover().unwrap();
+        assert_eq!(first.position, HoverPosition { line: 0, byte: 7 });
+        assert!(!first.start);
+        emit(cx, hovered(8));
+        assert!(first.reply.try_send(hover_reply(&first)).is_err());
+        advance(cx, 300);
+        let latest = take_hover().unwrap();
+        assert_ne!(first.request_id, latest.request_id);
+        assert!(cx.read(|cx| review.read(cx).hover_element().is_none()));
+        latest.reply.try_send(hover_reply(&latest)).unwrap();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| review.read(cx).hover_element().is_some()));
+        emit(cx, CodeViewEvent::HoverEnded);
+        assert!(cx.read(|cx| review.read(cx).hover_element().is_none()));
+    }
+
+    #[gpui::test]
+    fn hover_uses_only_head_diff_positions(cx: &mut TestAppContext) {
+        let temp = TempDir::new();
+        let (worker, mut take_hover) = Worker::fake_hover();
+        cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+        let (review, cx) = cx.add_window_view(|_, cx| hover_review(&temp.0, worker, cx));
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                ready.selected_outside = None;
+                cx.notify();
+            })
+        });
+        for (left, new) in [(false, None), (true, Some(4)), (false, Some(4))] {
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review.hover_at(
+                        &TabId::Pr(0),
+                        diff_hover_position(left, new, 1),
+                        gpui::Point::default(),
+                        cx,
+                    );
+                })
+            });
+            advance(cx, 300);
+            let request = take_hover();
+            if !left && new.is_some() {
+                let request = request.unwrap();
+                assert_eq!(request.path, Path::new("pr.ts"));
+                assert_eq!(request.position, HoverPosition { line: 3, byte: 1 });
+            } else {
+                assert!(request.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn status_hints_list_only_available_keys() {
+        assert_eq!(status_hints(true, false), &[(Key::Definition, "定義")]);
+        assert_eq!(
+            status_hints(true, true),
+            &[(Key::Definition, "定義"), (Key::Back, "戻る")]
+        );
+        assert_eq!(key_label(Key::Definition), "F12");
+        assert_eq!(
+            key_label(Key::Back),
+            if cfg!(target_os = "macos") {
+                "⌃-"
+            } else {
+                "Ctrl+-"
+            }
+        );
+    }
+
+    #[test]
+    fn status_hints_hide_f12_without_worker() {
+        assert!(status_hints(false, false).is_empty());
+        assert_eq!(status_hints(false, true), &[(Key::Back, "戻る")]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn status_bar_hides_back_until_history_has_an_entry(cx: &mut TestAppContext) {
+        let temp = TempDir::new();
+        let (worker, _take_hover) = Worker::fake_hover();
+        cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+        let (review, cx) = cx.add_window_view(|_, cx| hover_review(&temp.0, worker, cx));
+        assert!(cx.debug_bounds("status-back").is_none());
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.history.push(TabId::Pr(0), 0);
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("status-back").is_some());
+    }
 
     #[test]
     fn outside_labels_add_only_the_parent_components_needed_for_collisions() {

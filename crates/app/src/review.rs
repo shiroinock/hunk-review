@@ -37,7 +37,9 @@ use crate::review_progress::{
 use crate::scroll_anchor::ScrollAnchor;
 
 mod definition;
+mod hover;
 use definition::{OutsideTab, PrScroll, Press, QueuedLsp, invalidate_on_tab_change};
+use hover::{PointerHover, diff_hover_position};
 
 #[derive(Clone)]
 pub enum DiffView {
@@ -142,14 +144,14 @@ fn split_top_to_diff_row(rows: &[SplitRow], top: usize) -> usize {
 fn unified_viewed(event: &UnifiedDiffEvent) -> Option<(usize, bool)> {
     match *event {
         UnifiedDiffEvent::Viewed { hunk, viewed } => Some((hunk, viewed)),
-        UnifiedDiffEvent::Pressed { .. } => None,
+        _ => None,
     }
 }
 
 fn split_viewed(event: &SplitDiffEvent) -> Option<(usize, bool)> {
     match *event {
         SplitDiffEvent::Viewed { hunk, viewed } => Some((hunk, viewed)),
-        SplitDiffEvent::Pressed { .. } => None,
+        _ => None,
     }
 }
 
@@ -256,6 +258,8 @@ pub struct Review {
     lsp_enabled: bool,
     queued_lsp: Vec<QueuedLsp>,
     request_id: Arc<AtomicU64>,
+    pending_definition: Option<u64>,
+    hover: PointerHover,
     checkout_trust: Arc<CheckoutTrust>,
     presses: HashMap<TabId, Press>,
     history: JumpHistory,
@@ -359,7 +363,13 @@ impl Review {
         lsp_enabled: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let this = Self {
+        let this = Self::unloaded(session, pr, lsp_enabled);
+        this.load(cx);
+        this
+    }
+
+    fn unloaded(session: Arc<Session>, pr: PrRef, lsp_enabled: bool) -> Self {
+        Self {
             mode: diff_mode::load(&session.dirs.state.join("diff-mode")),
             session,
             pr,
@@ -372,6 +382,8 @@ impl Review {
             lsp_enabled,
             queued_lsp: Vec::new(),
             request_id: Arc::new(AtomicU64::new(0)),
+            pending_definition: None,
+            hover: PointerHover::default(),
             checkout_trust: Arc::new(CheckoutTrust::default()),
             presses: HashMap::new(),
             history: JumpHistory::default(),
@@ -379,9 +391,7 @@ impl Review {
             confirm_trust: false,
             trust_save_failed: false,
             timings: Vec::new(),
-        };
-        this.load(cx);
-        this
+        }
     }
 
     fn load(&self, cx: &mut Context<Self>) {
@@ -598,6 +608,7 @@ impl Review {
             self.reload_failed = false;
             self.request_id.fetch_add(1, Ordering::AcqRel);
             self.clear_note(cx);
+            self.clear_hover(cx);
             self.load(cx);
             cx.notify();
         }
@@ -607,6 +618,7 @@ impl Review {
         if self.mode == mode {
             return;
         }
+        self.clear_hover(cx);
         self.mode = mode;
         self.view_generation += 1;
         self.presses
@@ -632,6 +644,7 @@ impl Review {
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
         self.clear_note(cx);
+        self.clear_hover(cx);
         let State::Ready(ready) = &mut self.state else {
             return;
         };
@@ -779,6 +792,21 @@ impl Review {
                                                 ),
                                                 cx,
                                             );
+                                        } else if let UnifiedDiffEvent::Hovered {
+                                            position,
+                                            new,
+                                            point,
+                                            ..
+                                        } = event
+                                        {
+                                            this.hover_at(
+                                                &TabId::Pr(index),
+                                                diff_hover_position(false, *new, position.column),
+                                                *point,
+                                                cx,
+                                            );
+                                        } else if matches!(event, UnifiedDiffEvent::HoverEnded) {
+                                            this.hover_ended(&TabId::Pr(index), cx);
                                         } else {
                                             save_viewed(this, unified_viewed(event), cx);
                                         }
@@ -834,6 +862,26 @@ impl Review {
                                                 ),
                                                 cx,
                                             );
+                                        } else if let SplitDiffEvent::Hovered {
+                                            side,
+                                            position,
+                                            new,
+                                            point,
+                                            ..
+                                        } = event
+                                        {
+                                            this.hover_at(
+                                                &TabId::Pr(index),
+                                                diff_hover_position(
+                                                    *side == Side::Left,
+                                                    *new,
+                                                    position.column,
+                                                ),
+                                                *point,
+                                                cx,
+                                            );
+                                        } else if matches!(event, SplitDiffEvent::HoverEnded) {
+                                            this.hover_ended(&TabId::Pr(index), cx);
                                         } else {
                                             save_viewed(this, split_viewed(event), cx);
                                         }
@@ -1220,9 +1268,19 @@ impl Render for Review {
         let root = div()
             .size_full()
             .flex()
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.clear_note(cx)))
+            .child(self.hover_input(cx))
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.clear_note(cx);
+                this.clear_hover(cx);
+            }))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                    this.hover_modifiers(event.modifiers.secondary(cx), cx);
+                },
+            ))
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 this.clear_note(cx);
+                this.clear_hover(cx);
                 let key = &event.keystroke;
                 if key.key == "f12" && !key.modifiers.modified() {
                     this.definition_at_press(cx);
@@ -1271,21 +1329,30 @@ impl Render for Review {
                 let body = self.body(ready, cx);
                 let banner = self.note.clone().or_else(|| ready.outside_banner());
                 let status = self.lsp_status(ready, cx);
-                root.child(list).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S3))
-                        .p(px(space::S4))
-                        .child(header)
-                        .child(tabs)
-                        .children(banner.map(|spec| self.banner_element(&spec, cx)))
-                        .child(div().flex_1().min_h_0().child(body))
-                        .child(status),
-                )
+                root.child(list)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S3))
+                                    .p(px(space::S4))
+                                    .child(header)
+                                    .child(tabs)
+                                    .children(banner.map(|spec| self.banner_element(&spec, cx)))
+                                    .child(div().flex_1().min_h_0().child(body)),
+                            )
+                            .child(status),
+                    )
+                    .children(self.hover_element())
             }
         }
     }
