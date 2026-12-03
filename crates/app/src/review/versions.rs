@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, div, px,
+    StatefulInteractiveElement, Styled, Task, div, px,
 };
 use hunk_review_core::catchup::{self, HunkState};
 use hunk_review_core::i18n::{t, t_args};
@@ -16,12 +16,23 @@ use lievre_gpui::ui::button::Badge;
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
 use super::keys::Direction;
-use super::{FileState, Ready, Review, State};
+use super::{FileCatchup, FileState, Ready, Review, State};
 use crate::lsp_worker::Request;
 use crate::review_progress::{FileProgress, pending_order, restore_tabs};
 
 pub(super) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
+}
+
+pub(super) struct CatchupTask {
+    stopped: Arc<AtomicBool>,
+    _task: Task<()>,
+}
+
+impl Drop for CatchupTask {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+    }
 }
 
 fn warn(key: &str, error: &anyhow::Error) {
@@ -53,6 +64,8 @@ impl Review {
         let opened = ready.opened.clone();
         let marks = ready.marks.clone();
         let session = self.session.clone();
+        self.timeline_generation += 1;
+        let generation = self.timeline_generation;
         let task = cx.background_executor().spawn(async move {
             Timeline::build(
                 &session.runner,
@@ -65,72 +78,146 @@ impl Review {
         });
         self.timeline_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(timeline) => {
-                    this.timeline = Some(timeline);
-                    this.classify_hunks(cx);
-                    cx.notify();
+            let _ = this.update(cx, |this, cx| {
+                if this.timeline_generation != generation {
+                    return;
                 }
-                Err(error) => warn("review.timeline_error", &error),
+                this.timeline_task = None;
+                this.timeline_failed = result.is_err();
+                match result {
+                    Ok(timeline) => this.timeline = Some(timeline),
+                    Err(error) => warn("review.timeline_error", &error),
+                }
+                this.start_catchup(cx);
+                cx.notify();
             });
         }));
     }
 
-    pub(super) fn classify_hunks(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn classify_hunks(&mut self, path: Option<&[u8]>, cx: &mut Context<Self>) {
         drop(self.catchup_task.take());
+        let State::Ready(ready) = &mut self.state else {
+            return;
+        };
+        if let Some(marks) = &ready.marks {
+            // Keep unfinished paths when a new mark supersedes an in-flight pass.
+            ready
+                .catchup_pending
+                .extend(
+                    ready
+                        .opened
+                        .files
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, file)| {
+                            (!file.binary
+                                && path.map_or_else(
+                                    || marks.has_path(&file.path()),
+                                    |path| path == file.raw.path(),
+                                ))
+                            .then_some(index)
+                        }),
+                );
+        }
+        self.start_catchup(cx);
+    }
+
+    fn start_catchup(&mut self, cx: &mut Context<Self>) {
         let (State::Ready(ready), Some(timeline)) = (&mut self.state, &self.timeline) else {
             return;
         };
         let Some(marks) = ready.marks.clone() else {
             return;
         };
-        if !ready
-            .opened
-            .files
-            .iter()
-            .any(|file| marks.has_path(&file.path()))
-        {
-            ready.catchup.clear();
+        if self.timeline_task.is_some() || ready.catchup_pending.is_empty() {
             return;
         }
         let timeline = timeline.clone();
         let opened = ready.opened.clone();
+        let pending = ready.catchup_pending.clone();
         let session = self.session.clone();
+        let generation = self.generation;
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stop = stopped.clone();
         let task = cx.background_executor().spawn(async move {
+            let check_cancelled = || -> anyhow::Result<()> {
+                if stop.load(Ordering::Acquire) {
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
+                }
+                Ok(())
+            };
             let url = opened.pr.https_url();
             let review = opened.interdiff(&session, &url);
-            let mut states = HashMap::new();
-            for (index, file) in opened.files.iter().enumerate() {
-                if file.binary || !marks.has_path(&file.path()) {
-                    continue;
+            let mut states = Vec::with_capacity(pending.len());
+            for index in pending {
+                if check_cancelled().is_err() {
+                    return None;
                 }
-                let result = opened
-                    .load_file(&session, file)
-                    .and_then(|view| match view {
-                        FileView::Binary => Ok(Vec::new()),
-                        FileView::Text { layout, .. } => opened.with_attempted(|attempted| {
-                            catchup::classify(&review, file, &layout, &marks, &timeline, attempted)
-                        }),
+                let file = &opened.files[index];
+                let state = if marks.has_path(&file.path()) {
+                    let result = opened.load_file(&session, file).and_then(|view| {
+                        check_cancelled()?;
+                        match view {
+                            FileView::Binary => Ok(Vec::new()),
+                            FileView::Text { layout, .. } => catchup::classify_cancellable(
+                                &review,
+                                file,
+                                &layout,
+                                &marks,
+                                &timeline,
+                                |head| {
+                                    opened.with_attempted(|attempted| {
+                                        !stop.load(Ordering::Acquire)
+                                            && review.ensure_version(head, attempted)
+                                    })
+                                },
+                                check_cancelled,
+                            ),
+                        }
                     });
-                match result {
-                    Ok(hunks) => {
-                        states.insert(index, hunks);
+                    if check_cancelled().is_err() {
+                        return None;
                     }
-                    Err(error) => warn("review.catchup_error", &error),
-                }
+                    Some(match result {
+                        Ok(hunks) => FileCatchup::Hunks(hunks),
+                        Err(error) => {
+                            warn("review.catchup_error", &error);
+                            FileCatchup::CannotClassify
+                        }
+                    })
+                } else {
+                    None
+                };
+                states.push((index, state));
             }
-            states
+            Some(states)
         });
-        self.catchup_task = Some(cx.spawn(async move |this, cx| {
-            let states = task.await;
-            let _ = this.update(cx, |this, cx| {
-                if let State::Ready(ready) = &mut this.state {
-                    ready.catchup = states;
-                    ready.refresh_mark_views(cx);
-                    cx.notify();
-                }
-            });
-        }));
+        let stop = stopped.clone();
+        self.catchup_task = Some(CatchupTask {
+            stopped,
+            _task: cx.spawn(async move |this, cx| {
+                let Some(states) = task.await else {
+                    return;
+                };
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation != generation || stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let State::Ready(ready) = &mut this.state {
+                        for (index, state) in states {
+                            ready.catchup_pending.remove(&index);
+                            if let Some(state) = state {
+                                ready.catchup.insert(index, state);
+                            } else {
+                                ready.catchup.remove(&index);
+                            }
+                        }
+                        ready.refresh_mark_views(cx);
+                        cx.notify();
+                    }
+                });
+            }),
+        });
     }
 
     pub(super) fn cancel_version(&mut self) {
@@ -178,10 +265,10 @@ impl Review {
                                     if commit.sha == opened.shown_head() && !commit.available)
                             })
                         });
-                        this.show_version(Arc::new(opened), cx);
                         if recovered {
                             this.build_timeline(cx);
                         }
+                        this.show_version(Arc::new(opened), cx);
                     }
                     Err(error) => {
                         warn("review.version_error", &error);
@@ -212,6 +299,8 @@ impl Review {
             &ready.tabs,
             ready.selected,
         );
+        let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
+        ready.remap_cursors(&opened, &tabs, &mut self.cursors, cx);
         let marks = ready.marks.take();
         let progress: Vec<_> = opened
             .files
@@ -225,7 +314,6 @@ impl Review {
         self.pending_definition = None;
         self.queued_lsp.clear();
         self.history = Default::default();
-        self.cursors.clear();
         self.pressed_caret = None;
         self.deferred_navigation = None;
         self.confirm_trust = false;
@@ -239,20 +327,22 @@ impl Review {
             selected_outside: None,
             jump_scroll: HashMap::new(),
             navigation: HashMap::new(),
-            scroll_anchors: HashMap::new(),
+            scroll_anchors,
             progress,
             scanning: !order.is_empty(),
             marks,
             marks_error: ready.marks_error,
             catchup: HashMap::new(),
+            catchup_pending: Default::default(),
         }));
+        self.start_lsp(cx);
         if let Some(selected) = selected {
             self.open_file(selected, cx);
         }
         if !order.is_empty() {
             self.scan_progress(opened, order, cx);
         }
-        self.classify_hunks(cx);
+        self.classify_hunks(None, cx);
         cx.notify();
     }
 
@@ -276,7 +366,8 @@ impl Review {
             })
             .chain(std::iter::once(head))
             .collect();
-        let Some(index) = versions.iter().position(|sha| *sha == shown) else {
+        let position = |shown: &str| versions.iter().position(|sha| *sha == shown);
+        let Some(index) = position(shown).or_else(|| position(ready.opened.shown_head())) else {
             return;
         };
         let next = match direction {
@@ -298,7 +389,7 @@ impl Review {
         ))
     }
 
-    pub(super) fn timeline_panel(&self, ready: &Ready, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn timeline_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let timeline = self.timeline.as_ref()?;
         let palette = *cx.palette();
         let generation = self.generation;
@@ -346,10 +437,7 @@ impl Review {
                     let sha = commit.sha.clone();
                     let gone = commit.state == CommitState::Gone;
                     let viewing = self.viewing.as_deref() == Some(commit.sha.as_str());
-                    let count = ready
-                        .marks
-                        .as_ref()
-                        .map_or(commit.viewed, |marks| marks.count_at(&sha));
+                    let count = commit.viewed;
                     let label = format!("{} {}", short_sha(&sha), commit.subject);
                     let selector = format!("timeline-version-{index}");
                     row.id(("timeline-version", index))
@@ -430,22 +518,46 @@ impl Review {
         let marks = ready.marks.as_ref()?;
         let palette = *cx.palette();
         let generation = self.generation;
-        let mut changed = Vec::new();
-        let mut never = Vec::new();
-        let mut notes = Vec::new();
+        let mut changed: Vec<gpui::AnyElement> = Vec::new();
+        let mut never: Vec<gpui::AnyElement> = Vec::new();
+        let mut notes: Vec<gpui::AnyElement> = Vec::new();
         let mut viewed = 0;
         for (file, change) in ready.opened.files.iter().enumerate() {
             let path = change.path();
+            let states = ready.catchup.get(&file);
+            if matches!(states, Some(FileCatchup::CannotClassify)) {
+                notes.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2))
+                        .px(px(space::S4))
+                        .py(px(space::S1))
+                        .child(
+                            div()
+                                .w(px(72.0))
+                                .flex_none()
+                                .child(Badge::new(t("review.hunk_note"))),
+                        )
+                        .child(div().flex_1().min_w_0().child(div().truncate().child(path)))
+                        .child(
+                            div()
+                                .text_color(hsla(palette.muted))
+                                .child(t("review.cannot_classify")),
+                        )
+                        .into_any_element(),
+                );
+                continue;
+            }
             let Some(spans) = ready.progress[file].hunks.spans() else {
                 continue;
             };
-            let states = ready.catchup.get(&file);
             if states.is_none() && marks.has_path(&path) {
                 continue;
             }
             for (hunk, span) in spans.iter().enumerate() {
                 let state = states
-                    .and_then(|states| states.get(hunk))
+                    .and_then(|states| states.hunk(hunk))
                     .unwrap_or(&HunkState::Never);
                 let (rows, badge, detail) = match state {
                     HunkState::Viewed { .. } => {
@@ -502,7 +614,8 @@ impl Review {
                             if this.generation == generation {
                                 this.reveal_hunk(file, hunk, cx);
                             }
-                        })),
+                        }))
+                        .into_any_element(),
                 );
             }
         }

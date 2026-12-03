@@ -141,13 +141,20 @@ impl<'a> Review<'a> {
         marks: &Marks,
         attempted: &mut HashSet<String>,
     ) -> Result<Detection> {
-        self.detect_scoped(file, layout, marks, attempted, |head| {
-            self.eligible
-                .as_ref()
-                .map_or(MarkOrder::Ancestor, |eligible| {
-                    self.mark_order(head, eligible.contains(head))
-                })
-        })
+        self.detect_scoped(
+            file,
+            layout,
+            marks,
+            |head| self.ensure_version(head, attempted),
+            |head| {
+                self.eligible
+                    .as_ref()
+                    .map_or(MarkOrder::Ancestor, |eligible| {
+                        self.mark_order(head, eligible.contains(head))
+                    })
+            },
+            || Ok(()),
+        )
     }
 
     pub(crate) fn mark_order(&self, head: &str, ancestor: bool) -> MarkOrder {
@@ -176,38 +183,39 @@ impl<'a> Review<'a> {
         file: &FileChange,
         layout: &Layout,
         marks: &Marks,
-        attempted: &mut HashSet<String>,
+        mut ensure_version: impl FnMut(&str) -> bool,
         mark_order: impl Fn(&str) -> MarkOrder,
+        check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<Detection> {
+        check_cancelled()?;
         let mut result = Detection::default();
         let raw = &file.raw;
         if file.binary || raw.new_mode.is_gitlink() || matches!(raw.status, Status::Renamed(_)) {
             return Ok(result);
         }
         let path = file.path();
-        let mut older: Vec<_> = marks
-            .uncarried(&path, &layout.hunks)
-            .into_iter()
-            .filter_map(|mark| {
-                let order = mark_order(mark.head);
-                (order != MarkOrder::Excluded).then_some((order, mark))
-            })
-            .collect();
+        let mut older = Vec::new();
+        for mark in marks.uncarried(&path, &layout.hunks) {
+            check_cancelled()?;
+            let order = mark_order(mark.head);
+            if order != MarkOrder::Excluded {
+                older.push((order, mark));
+            }
+        }
         if older.is_empty() {
             return Ok(result);
         }
-        let unseen: Vec<_> = layout
-            .hunks
-            .iter()
-            .enumerate()
-            .filter(|(_, span)| {
-                !marks
-                    .viewed_heads(&MarkTarget::new(&path, span))
-                    .iter()
-                    .any(|(head, _)| mark_order(head) != MarkOrder::Excluded)
-            })
-            .map(|(index, span)| (index, span, hunk_ranges(layout, span)))
-            .collect();
+        let mut unseen = Vec::new();
+        for (index, span) in layout.hunks.iter().enumerate() {
+            check_cancelled()?;
+            if !marks
+                .viewed_heads(&MarkTarget::new(&path, span))
+                .iter()
+                .any(|(head, _)| mark_order(head) != MarkOrder::Excluded)
+            {
+                unseen.push((index, span, hunk_ranges(layout, span)));
+            }
+        }
         if unseen.is_empty() {
             return Ok(result);
         }
@@ -217,6 +225,7 @@ impl<'a> Review<'a> {
         }
         let current_object = file_object(self.head, raw.path());
         let current_object = OsStr::from_bytes(&current_object);
+        check_cancelled()?;
         match self.has_blob(current_object) {
             Ok(true) => (),
             Ok(false) => {
@@ -239,6 +248,7 @@ impl<'a> Review<'a> {
                 .then_with(|| b.viewed_at.cmp(a.viewed_at))
         });
         for (_, mark) in older {
+            check_cancelled()?;
             if matched.len() == unseen.len() {
                 break;
             }
@@ -247,8 +257,15 @@ impl<'a> Review<'a> {
                 break;
             };
             let previous = diffs.entry(mark.head).or_insert_with(|| {
-                self.previous_diff(raw.path(), mark.head, current_object, attempted)
+                self.previous_diff(
+                    raw.path(),
+                    mark.head,
+                    current_object,
+                    &mut ensure_version,
+                    &check_cancelled,
+                )
             });
+            check_cancelled()?;
             let previous = match previous {
                 Ok(PreviousVersion::Available(previous)) => previous,
                 Ok(PreviousVersion::Unavailable) => {
@@ -265,6 +282,7 @@ impl<'a> Review<'a> {
                 .entry((base, mark.head))
                 .or_insert_with(|| self.historical_layout(raw.path(), base, mark.head))
                 .as_ref();
+            check_cancelled()?;
             let Some(old_layout) = old_layout else {
                 // Without the old layout, any still-unclaimed hunk could overlap this mark.
                 break;
@@ -287,6 +305,7 @@ impl<'a> Review<'a> {
                 continue;
             }
             for (index, span, ranges) in &unseen {
+                check_cancelled()?;
                 if !ranges
                     .iter()
                     .any(|range| mapped.iter().any(|m| overlaps(range, m)))
@@ -458,7 +477,7 @@ impl<'a> Review<'a> {
         })
     }
 
-    pub(crate) fn ensure_version(&self, head: &str, attempted: &mut HashSet<String>) -> bool {
+    pub fn ensure_version(&self, head: &str, attempted: &mut HashSet<String>) -> bool {
         let head_key = head.to_ascii_lowercase();
         let available = self.available_heads.borrow().get(&head_key).copied();
         available.unwrap_or_else(|| {
@@ -483,16 +502,19 @@ impl<'a> Review<'a> {
         path: &[u8],
         head: &str,
         current_object: &OsStr,
-        attempted: &mut HashSet<String>,
+        ensure_version: impl FnOnce(&str) -> bool,
+        check_cancelled: impl Fn() -> Result<()>,
     ) -> Result<PreviousVersion> {
-        if !self.ensure_version(head, attempted) {
+        if !ensure_version(head) {
             return Ok(PreviousVersion::Unavailable);
         }
+        check_cancelled()?;
         let object = file_object(head, path);
         let object = OsStr::from_bytes(&object);
         if !self.has_blob(object)? {
             return Ok(PreviousVersion::NoBlob);
         }
+        check_cancelled()?;
         Ok(self.compare_blobs(path, head, object, current_object))
     }
 

@@ -1,7 +1,7 @@
 //! The window: the PR's files on the left (lievre's FileList), the open files as tabs (Tabs),
 //! and the selected file's whole diff on the right, in one or two columns.
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -50,6 +50,7 @@ mod versions;
 use definition::{OutsideTab, PrJump, PrScroll, QueuedLsp, invalidate_on_tab_change};
 use hover::{KeyHover, PointerHover, diff_hover_position};
 use keys::{Cursor, Key, Navigation};
+use versions::CatchupTask;
 
 fn warn(key: &str, error: &anyhow::Error) {
     eprintln!("{}", t_args(key, &[("error", &format_args!("{error:#}"))]));
@@ -187,6 +188,20 @@ pub enum FileState {
     },
 }
 
+enum FileCatchup {
+    Hunks(Vec<HunkState>),
+    CannotClassify,
+}
+
+impl FileCatchup {
+    fn hunk(&self, index: usize) -> Option<&HunkState> {
+        match self {
+            Self::Hunks(hunks) => hunks.get(index),
+            Self::CannotClassify => None,
+        }
+    }
+}
+
 pub struct Ready {
     pub opened: Arc<Opened>,
     /// The open tabs, as indices into `opened.files`.
@@ -203,7 +218,8 @@ pub struct Ready {
     scanning: bool,
     marks: Option<Marks>,
     marks_error: Option<&'static str>,
-    catchup: HashMap<usize, Vec<HunkState>>,
+    catchup: HashMap<usize, FileCatchup>,
+    catchup_pending: BTreeSet<usize>,
 }
 
 impl Ready {
@@ -226,6 +242,35 @@ impl Ready {
             .collect()
     }
 
+    fn remap_cursors(
+        &self,
+        opened: &Opened,
+        tabs: &[usize],
+        cursors: &mut HashMap<TabId, Cursor>,
+        cx: &Context<Review>,
+    ) {
+        let by_path: HashMap<_, _> = tabs
+            .iter()
+            .map(|&index| (opened.files[index].raw.path(), index))
+            .collect();
+        *cursors = std::mem::take(cursors)
+            .into_iter()
+            .filter_map(|(tab, mut cursor)| {
+                let TabId::Pr(old) = tab else { return None };
+                let new = *by_path.get(self.opened.files.get(old)?.raw.path())?;
+                if let Some(FileState::Shown { view, .. }) = self.files.get(&old) {
+                    let diff = view.diff(cx);
+                    cursor.anchor = u32::try_from(cursor.position.line)
+                        .ok()
+                        .and_then(|line| line.checked_add(1))
+                        .and_then(|line| diff.row_of_new(line))
+                        .map(|row| Arc::new(ScrollAnchor::new(&diff.rows, row)));
+                }
+                Some((TabId::Pr(new), cursor))
+            })
+            .collect();
+    }
+
     fn viewed(&self, index: usize) -> Vec<bool> {
         if !self.opened.is_head() {
             let path = self.opened.files[index].path();
@@ -237,7 +282,7 @@ impl Ready {
                 .iter()
                 .enumerate()
                 .map(|(hunk, span)| {
-                    let last = match states.and_then(|states| states.get(hunk)) {
+                    let last = match states.and_then(|states| states.hunk(hunk)) {
                         Some(HunkState::Viewed { last }) => last.as_deref(),
                         _ => None,
                     };
@@ -322,12 +367,14 @@ pub struct Review {
     head: Option<Arc<Opened>>,
     timeline: Option<Timeline>,
     timeline_task: Option<Task<()>>,
+    timeline_generation: u64,
+    timeline_failed: bool,
     timeline_folded: bool,
     pending_version: Option<String>,
     version_task: Option<Task<()>>,
     /// Keep the failed position so the next version key can continue past it.
     version_error: Option<String>,
-    catchup_task: Option<Task<()>>,
+    catchup_task: Option<CatchupTask>,
     cleanup_started: bool,
     worker: Option<Worker>,
     lsp_enabled: bool,
@@ -463,6 +510,8 @@ impl Review {
             head: None,
             timeline: None,
             timeline_task: None,
+            timeline_generation: 0,
+            timeline_failed: false,
             timeline_folded: false,
             pending_version: None,
             version_task: None,
@@ -501,6 +550,8 @@ impl Review {
         };
         let start = Instant::now();
         let checkout_session = session.clone();
+        let version_session = session.clone();
+        let viewing = self.viewing.clone();
         let checkout_trust = self.checkout_trust.clone();
         let task = cx.background_executor().spawn(async move {
             match previous {
@@ -536,6 +587,28 @@ impl Review {
                 },
                 (result, _) => (result, false),
             };
+            let result = match (result, viewing) {
+                (Ok(head), Some(sha)) if sha != head.shown_head() => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            let head = Arc::new(head);
+                            let (opened, unavailable) =
+                                match head.at_version(&version_session, &sha) {
+                                    Ok(opened) => (Arc::new(opened), None),
+                                    Err(error) => {
+                                        warn("review.version_error", &error);
+                                        (head.clone(), Some(sha))
+                                    }
+                                };
+                            Ok((head, opened, unavailable))
+                        })
+                        .await
+                }
+                (result, _) => result.map(|head| {
+                    let head = Arc::new(head);
+                    (head.clone(), head, None)
+                }),
+            };
             this.update(cx, |this, cx| {
                 this.timings
                     .push((t("review.open_pr").into(), start.elapsed()));
@@ -545,7 +618,7 @@ impl Review {
                 }
                 let reloaded = result.is_ok();
                 match result {
-                    Ok(opened) => {
+                    Ok((head, opened, unavailable)) => {
                         if !this.cleanup_started {
                             this.cleanup_started = true;
                             hunk_review_core::cleanup::start(this.session.clone());
@@ -579,27 +652,7 @@ impl Review {
                                     ready.selected,
                                 );
                                 let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
-                                this.cursors = std::mem::take(&mut this.cursors)
-                                    .into_iter()
-                                    .filter_map(|(tab, mut cursor)| {
-                                        let TabId::Pr(old) = tab else { return None };
-                                        let new = *by_path
-                                            .get(ready.opened.files.get(old)?.raw.path())?;
-                                        if let Some(FileState::Shown { view, .. }) =
-                                            ready.files.get(&old)
-                                        {
-                                            let rows = view.diff(cx);
-                                            cursor.anchor = u32::try_from(cursor.position.line)
-                                                .ok()
-                                                .and_then(|line| line.checked_add(1))
-                                                .and_then(|line| rows.row_of_new(line))
-                                                .map(|row| {
-                                                    Arc::new(ScrollAnchor::new(&rows.rows, row))
-                                                });
-                                        }
-                                        Some((TabId::Pr(new), cursor))
-                                    })
-                                    .collect();
+                                ready.remap_cursors(&opened, &tabs, &mut this.cursors, cx);
                                 (tabs, selected, scroll_anchors)
                             }
                             _ => {
@@ -622,13 +675,10 @@ impl Review {
                             .map(|change| FileProgress::new(change, marks.as_ref()))
                             .collect();
                         let order = pending_order(&progress);
-                        let opened = Arc::new(opened);
                         this.generation += 1;
-                        this.viewing = None;
-                        this.head = Some(opened.clone());
-                        this.timeline = None;
-                        this.catchup_task = None;
-                        this.version_error = None;
+                        this.viewing = (!opened.is_head()).then(|| opened.shown_head().to_owned());
+                        this.head = Some(head);
+                        this.version_error = unavailable;
                         this.state = State::Ready(Box::new(Ready {
                             opened: opened.clone(),
                             tabs,
@@ -644,8 +694,10 @@ impl Review {
                             marks,
                             marks_error,
                             catchup: HashMap::new(),
+                            catchup_pending: BTreeSet::new(),
                         }));
                         this.build_timeline(cx);
+                        this.classify_hunks(None, cx);
                         this.start_lsp(cx);
                         if let Some(selected) = selected {
                             this.open_file(selected, cx);
@@ -753,11 +805,6 @@ impl Review {
             self.reloading = true;
             self.cancel_version();
             self.version_error = None;
-            if self.viewing.is_some()
-                && let Some(head) = self.head.clone()
-            {
-                self.show_version(head, cx);
-            }
             self.reload_error = None;
             self.request_id.fetch_add(1, Ordering::AcqRel);
             self.deferred_navigation = None;
@@ -1109,7 +1156,9 @@ impl Review {
         }
         // The merged snapshot may also have edits saved by the other window.
         ready.refresh_mark_views(cx);
-        self.classify_hunks(cx);
+        let path = ready.opened.files[index].raw.path().to_vec();
+        self.build_timeline(cx);
+        self.classify_hunks(Some(&path), cx);
         cx.notify();
     }
 
@@ -1233,6 +1282,7 @@ impl Review {
                     self.version_error
                         .as_ref()
                         .map(|_| t("review.version_unavailable")),
+                    self.timeline_failed.then(|| t("review.timeline_failed")),
                     ready.marks_error,
                 ]
                 .into_iter()
@@ -1319,7 +1369,7 @@ impl Review {
                     .text_size(px(text::MD))
                     .child("hunk-review"),
             )
-            .children(self.timeline_panel(ready, cx))
+            .children(self.timeline_panel(cx))
             .children(self.hunks_panel(ready, cx))
             .child(div().flex_1().min_h_0().child(
                 FileList::new("pr-files", rows, selected).on_select(move |i, _, cx| {
