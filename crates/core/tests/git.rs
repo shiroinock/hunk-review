@@ -964,6 +964,8 @@ fn viewed_marks_are_saved_when_the_head_cannot_be_pinned() {
     );
 
     std::fs::remove_dir_all(&repo.git_dir).unwrap();
+    let cache_lock = repo.git_dir.with_extension("git.lock");
+    std::fs::remove_file(&cache_lock).unwrap();
     marks
         .set(
             &runner,
@@ -976,6 +978,7 @@ fn viewed_marks_are_saved_when_the_head_cannot_be_pinned() {
         .unwrap();
     assert!(Marks::load(&f.dirs, &pr).unwrap().is_viewed(&mark_target()));
     assert!(!repo.git_dir.exists());
+    assert!(!cache_lock.exists());
     let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
     assert_eq!(
         log.matches("見た印の head をキャッシュに保持できない")
@@ -1011,7 +1014,7 @@ fn cleanup_retires_only_expired_idle_pull_requests() {
         r#"
 test "$1 $2 $4 $5 $6 $7" = "pr view -R example.com/o/r --json state,closedAt" || exit 1
 case "$3" in
-  1|5|6|7) echo '{"state":"MERGED","closedAt":"2025-12-02T02:00:00+02:00"}' ;;
+  1|5|6|7|8|9) echo '{"state":"MERGED","closedAt":"2025-12-02T02:00:00+02:00"}' ;;
   2) echo '{"state":"CLOSED","closedAt":"2025-12-03T00:00:00Z"}' ;;
   3) echo '{"state":"OPEN","closedAt":"2025-12-01T00:00:00Z"}' ;;
   4) echo '{"state":"MERGED","closedAt":null}' ;;
@@ -1023,19 +1026,25 @@ esac
     let base = &f.info.base_ref_oid;
     let worktree = |n| Repo::worktree_path(&f.dirs, &review_pr(n));
     fs::create_dir_all(worktree(1)).unwrap();
-    for number in 1..=8 {
+    let old = now - Duration::from_secs(2 * 86_400);
+    for number in 1..=9 {
         let pr = review_pr(number);
         let mut marks = Marks::load(&f.dirs, &pr).unwrap();
         marks
             .set(&runner, &git, mark_target(), true, head, base)
             .unwrap();
         fixture_git(&repo.git_dir, &["update-ref", &head_ref(number), head]);
+        File::open(mark_file(&f.dirs, number))
+            .unwrap()
+            .set_modified(if number == 8 { now } else { old })
+            .unwrap();
         File::create(worktree(number).with_extension("lock"))
             .unwrap()
-            .set_modified(now - Duration::from_secs(2 * 86_400))
+            .set_modified(if number == 9 { now } else { old })
             .unwrap();
     }
     // 5 は窓で使用中、6 は印の lock が使用中。7 は worktree が無い古い PR。
+    // 8 は今日付けた印、9 は今日使った PR に残っている古い印。
     let busy = File::open(worktree(5).with_extension("lock")).unwrap();
     busy.lock().unwrap();
     let mark_busy = File::open(mark_file(&f.dirs, 6).with_extension("lock")).unwrap();
@@ -1074,7 +1083,7 @@ esac
     assert!(worktree(1).is_dir());
     assert_eq!(clean(&settings, false), planned);
     assert!(!worktree(1).exists());
-    for number in 1..=8 {
+    for number in 1..=9 {
         let expires = matches!(number, 1 | 7);
         let file = mark_file(&f.dirs, number);
         assert_eq!(file.exists(), !expires);
@@ -1087,7 +1096,7 @@ esac
 }
 
 #[test]
-fn cleanup_queries_at_most_twenty_in_last_used_order() {
+fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
     use std::fs::{self, File};
     use std::time::{Duration, SystemTime};
 
@@ -1104,25 +1113,23 @@ fn cleanup_queries_at_most_twenty_in_last_used_order() {
         ),
     );
     for number in 1..=24 {
-        let pr = review_pr(number);
-        let path = if number % 2 == 0 {
-            let path = Repo::worktree_path(&f.dirs, &pr);
-            fs::create_dir_all(&path).unwrap();
-            // 同じ PR の印は別の候補には数えない。
-            write(
-                &f.dirs.state,
-                &format!("marks/example.com/o/r/pr-{number}.json"),
-                "",
-            );
-            path.with_extension("lock")
-        } else {
-            let path = mark_file(&f.dirs, number);
-            fs::create_dir_all(path.parent().unwrap()).unwrap();
-            path
-        };
-        File::create(path)
+        write(
+            &f.dirs.state,
+            &format!("marks/example.com/o/r/pr-{number}.json"),
+            "",
+        );
+        File::open(mark_file(&f.dirs, number))
             .unwrap()
-            .set_modified(now - Duration::from_secs(2 * 86_400 + number))
+            .set_modified(now - Duration::from_secs(3 * 86_400 + number))
+            .unwrap();
+    }
+    // 21 件の印だけの候補は、どの worktree 候補よりも古い。
+    for (number, age) in [(22, 3_600), (23, 86_400), (24, 2 * 86_400)] {
+        let worktree = Repo::worktree_path(&f.dirs, &review_pr(number));
+        fs::create_dir_all(&worktree).unwrap();
+        File::create(worktree.with_extension("lock"))
+            .unwrap()
+            .set_modified(now - Duration::from_secs(age))
             .unwrap();
     }
     run(
@@ -1143,7 +1150,8 @@ fn cleanup_queries_at_most_twenty_in_last_used_order() {
         .lines()
         .map(|line| line.parse::<u64>().unwrap())
         .collect();
-    assert_eq!(numbers, (5..=24).rev().collect::<Vec<_>>());
+    let expected: Vec<_> = [24, 23].into_iter().chain((4..=21).rev()).collect();
+    assert_eq!(numbers, expected);
 }
 
 #[test]

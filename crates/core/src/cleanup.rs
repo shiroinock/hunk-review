@@ -337,7 +337,7 @@ fn candidates(dirs: &Dirs, root: &Path, include_marks: bool) -> Result<Vec<Candi
         }
     }
     let mut candidates: Vec<_> = candidates.into_values().collect();
-    candidates.sort_by_key(|candidate| candidate.modified);
+    candidates.sort_by_key(|candidate| (candidate.worktree.is_none(), candidate.modified));
     Ok(candidates)
 }
 
@@ -491,6 +491,7 @@ impl Cleaner<'_> {
             && self.settings.unused_days != 0
             && age.as_secs() / DAY.as_secs() >= self.settings.unused_days;
         let closed = if self.settings.closed
+            && (worktree.is_none() || age >= DAY)
             && ((!created && lock_stamp.is_some()) || mark.is_some())
             && self.queries < MAX_STATE_QUERIES
             && let Some(gh) = self.gh
@@ -519,11 +520,12 @@ impl Cleaner<'_> {
         } else {
             None
         };
-        let expired = closed.and_then(|state| state.at).is_some_and(|at| {
-            self.now
-                .duration_since(at)
-                .is_ok_and(|age| age >= MARK_RETENTION)
-        });
+        let expired = (lock_stamp.is_none() || age >= DAY)
+            && closed.and_then(|state| state.at).is_some_and(|at| {
+                self.now
+                    .duration_since(at)
+                    .is_ok_and(|age| age >= MARK_RETENTION)
+            });
         if reason.is_none() && !expired {
             return Ok(());
         }
@@ -689,7 +691,11 @@ impl Cleaner<'_> {
         } else {
             existing_lock(&mark_lock)?
         };
-        if matches!(marks_lock, CleanupLock::Busy) {
+        // cache の lock を取れなかった印付けも、印の lock を取ってから書く。
+        if matches!(marks_lock, CleanupLock::Busy)
+            || modified(&mark)?
+                .is_some_and(|stamp| self.now.duration_since(stamp).unwrap_or_default() < DAY)
+        {
             return Ok(());
         }
         if has_clone && Repo::cache_exists(self.dirs, git_dir)? {

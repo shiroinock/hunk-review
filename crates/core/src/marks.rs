@@ -182,9 +182,15 @@ impl Marks {
         let _cache = if viewed {
             let git_dir = Repo::path(&self.dirs, &self.pr);
             // ref と印がそろうまで、キャッシュの掃除を止める。
-            match Repo::cache_exists(&self.dirs, &git_dir).and_then(|_| Repo::cache_lock(&git_dir))
-            {
-                Ok(lock) => {
+            let lock = Repo::cache_exists(&self.dirs, &git_dir).and_then(|exists| {
+                if exists {
+                    Repo::try_cache_lock(&git_dir)
+                } else {
+                    Ok(None)
+                }
+            });
+            match lock {
+                Ok(Some(lock)) => {
                     let saved = Repo::cache_exists(&self.dirs, &git_dir).and_then(|exists| {
                         ensure!(exists && is_oid(head), "印の head を保持できない");
                         let kind = runner.run(
@@ -205,7 +211,7 @@ impl Marks {
                     }
                     Some(lock)
                 }
-                Err(_) => {
+                Ok(None) | Err(_) => {
                     runner.warn("見た印の head をキャッシュに保持できない");
                     None
                 }
