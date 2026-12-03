@@ -63,7 +63,9 @@ impl Review {
         point: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(&self.state, State::Ready(ready) if ready.active_tab().as_ref() == Some(tab)) {
+        if self.viewing.is_some()
+            || !matches!(&self.state, State::Ready(ready) if ready.active_tab().as_ref() == Some(tab))
+        {
             return;
         }
         self.clear_hover(cx);
@@ -159,7 +161,7 @@ impl Review {
         let (Some((tab, at)), State::Ready(ready)) = (self.active_caret(), &self.state) else {
             return;
         };
-        if self.reloading {
+        if self.reloading || self.viewing.is_some() {
             return;
         }
         let Some(worker) = &self.worker else {

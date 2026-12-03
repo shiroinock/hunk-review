@@ -32,7 +32,7 @@ pub enum TimelineEntry {
     Commit(Commit),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Timeline {
     pub entries: Vec<TimelineEntry>,
     runner: Runner,
@@ -43,13 +43,13 @@ pub struct Timeline {
 }
 
 impl Timeline {
-    pub fn build(
+    pub fn build<'a>(
         runner: &Runner,
         git: &Git,
         repo: &Repo,
         base_oid: &str,
         head: &str,
-        marks: &Marks,
+        marks: impl Into<Option<&'a Marks>>,
     ) -> Result<Self> {
         for oid in [base_oid, head] {
             ensure!(is_oid(oid), t_args("pr.invalid_commit", &[("sha", &oid)]));
@@ -68,7 +68,7 @@ impl Timeline {
         ]))?;
 
         let mut marked: BTreeMap<&str, Vec<&Mark>> = BTreeMap::new();
-        for mark in marks.iter() {
+        for mark in marks.into().into_iter().flat_map(Marks::iter) {
             marked.entry(&mark.head).or_default().push(mark);
         }
         let mut entries = vec![TimelineEntry::Base {

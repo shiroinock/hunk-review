@@ -50,6 +50,7 @@ pub(super) enum Motion {
 pub(super) enum Command {
     Hunk(Direction),
     File(Direction),
+    Version(Direction),
     Unviewed,
     Mark,
     Move(Motion),
@@ -89,6 +90,8 @@ pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Op
         (Character("k"), _, _) if state.pr => Some(Hunk(Previous)),
         (Character("]"), _, _) if state.pr => Some(File(Next)),
         (Character("["), _, _) if state.pr => Some(File(Previous)),
+        (Character(","), _, _) => Some(Version(Previous)),
+        (Character("."), _, _) => Some(Version(Next)),
         (Character("n"), _, _) => Some(Unviewed),
         (Named("space") | Character(" "), _, _) if state.pr => Some(Mark),
         (Character("v"), _, _) => Some(Mode),
@@ -558,6 +561,7 @@ impl Review {
             Command::Definition => self.definition_at_caret(cx),
             Command::Hover => self.hover_at_caret(cx),
             Command::Back => self.go_back(cx),
+            Command::Version(direction) => self.step_version(direction, cx),
             Command::Mode => self.set_mode(
                 match self.mode {
                     DiffMode::Unified => DiffMode::Split,
@@ -689,7 +693,7 @@ impl Review {
         }
     }
 
-    fn reveal_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
+    pub(super) fn reveal_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
         let State::Ready(ready) = &mut self.state else {
             return;
         };

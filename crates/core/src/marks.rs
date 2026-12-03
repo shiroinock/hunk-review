@@ -110,7 +110,7 @@ pub fn progress(marks: &Marks, path: &str, hunks: &[HunkSpan]) -> Progress {
 }
 
 /// A snapshot for one PR. Each update merges one edit into the current file under a lock.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Marks {
     dirs: Dirs,
     path: PathBuf,
