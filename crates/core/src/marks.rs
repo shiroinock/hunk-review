@@ -323,8 +323,8 @@ impl Marks {
             }
         };
         let mut entries = self.read()?;
-        let entry = (id.clone(), head.to_owned());
         if viewed {
+            let entry = (id.clone(), head.to_owned());
             let extra = entries
                 .remove(&entry)
                 .map_or_else(BTreeMap::new, |mark| mark.extra);
@@ -338,7 +338,7 @@ impl Marks {
             };
             entries.insert(entry, mark);
         } else {
-            entries.remove(&entry);
+            entries.retain(|_, mark| mark.id != id || mark.count != count);
         }
         let doc = Document {
             version: VERSION,
@@ -482,6 +482,28 @@ mod tests {
         let marks = Marks::load(&dirs, &pr).unwrap();
         assert!(!marks.is_viewed(&target(0)));
         assert!(marks.is_viewed(&target(1)));
+    }
+
+    #[test]
+    fn unmarks_matching_counts_across_versions() {
+        let (_tmp, dirs, pr) = setup();
+        let mut marks = Marks::load(&dirs, &pr).unwrap();
+        let displayed = "3333333333333333333333333333333333333333";
+        let other_count = MarkTarget::new("f.txt", &span(0, 1));
+        marks.update(target(0), true, HEAD, BASE).unwrap();
+        marks.update(target(0), true, BASE, BASE).unwrap();
+        marks
+            .update(other_count.clone(), true, displayed, BASE)
+            .unwrap();
+        marks.update(target(1), true, HEAD, BASE).unwrap();
+
+        let hunks = [span(0, 2), span(1, 2)];
+        assert_eq!(progress(&marks, "f.txt", &hunks).viewed, 2);
+        marks.update(target(0), false, displayed, BASE).unwrap();
+        let marks = Marks::load(&dirs, &pr).unwrap();
+        assert_eq!(progress(&marks, "f.txt", &hunks).viewed, 1);
+        assert!(marks.is_viewed(&target(1)));
+        assert!(marks.is_viewed(&other_count));
     }
 
     #[test]

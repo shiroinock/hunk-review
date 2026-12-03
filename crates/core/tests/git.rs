@@ -2100,14 +2100,17 @@ fn marks_keep_the_same_hunk_at_multiple_versions() {
     assert!(clean().is_empty());
     assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t1).is_some());
     assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t3).is_some());
-    save(&mut marks, &t1, false);
+    save(&mut marks, &t2, false);
     let marks = Marks::load(&f.dirs, &pr).unwrap();
     assert_eq!(marks.count_at(&t1), 0);
-    assert_eq!(marks.count_at(&t3), 1);
-    assert!(marks.is_viewed(&target(&t1)));
-    assert_eq!(clean(), [f.repo.git_dir.join(&ref_t1)]);
+    assert_eq!(marks.count_at(&t3), 0);
+    assert!(!marks.is_viewed(&target(&t2)));
+    assert_eq!(
+        clean().into_iter().collect::<HashSet<_>>(),
+        HashSet::from([f.repo.git_dir.join(&ref_t1), f.repo.git_dir.join(&ref_t3)])
+    );
     assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t1).is_none());
-    assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t3).is_some());
+    assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t3).is_none());
 }
 
 #[test]
@@ -2178,7 +2181,7 @@ fn timeline_keeps_force_pushed_marks_and_recognizes_a_rebase() {
     );
     assert_eq!(
         timeline.ancestors_of(&t2),
-        HashSet::from([base.as_str(), t1.as_str(), t2.as_str()])
+        HashSet::from([t1.as_str(), t2.as_str()])
     );
     assert!(f.repo.rev_parse(&f.runner, &f.git, &missing).is_none());
 

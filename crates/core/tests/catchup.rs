@@ -398,6 +398,41 @@ fn limits_marks_to_ancestors_and_uses_gone_marks_for_other_hunks() {
 }
 
 #[test]
+fn timeline_uses_git_ancestry_across_a_merge() {
+    let f = Fixture::new();
+    let base = f.commit("base\n", "base");
+    let pr = f.commit("PR\n", "PR change");
+    f.reset_to(&base);
+    fs::write(f.source.join("main.txt"), b"main\n").unwrap();
+    let merged_main = f.commit("base\n", "main change");
+    f.reset_to(&pr);
+    git(
+        &f.source,
+        &[
+            "merge",
+            "--quiet",
+            "--no-ff",
+            "-m",
+            "merge main",
+            &merged_main,
+        ],
+    );
+    let head = git(&f.source, &["rev-parse", "HEAD"]);
+    f.snapshot(&base, &head);
+
+    let timeline = f.timeline(&base, &head, &f.marks());
+    assert_eq!(timeline.ancestors_of(&pr), HashSet::from([pr.as_str()]));
+    assert_eq!(
+        timeline.ancestors_of(&merged_main),
+        HashSet::from([merged_main.as_str()])
+    );
+    assert_eq!(
+        timeline.ancestors_of(&head),
+        HashSet::from([pr.as_str(), merged_main.as_str(), head.as_str()])
+    );
+}
+
+#[test]
 fn marks_all_overlapping_hunks_in_the_displayed_version() {
     let f = Fixture::new();
     let base = f.commit(&lines(|_| false, '_'), "0");
@@ -414,7 +449,7 @@ fn marks_all_overlapping_hunks_in_the_displayed_version() {
     };
     assert_eq!(compare.layout.hunks.len(), 1);
     assert_eq!(
-        space::targets(&compare, 0, &current, PATH.as_bytes()),
+        space::targets(&compare, 0, &current),
         SpaceTarget::Mark(vec![0, 1])
     );
 }
@@ -442,7 +477,7 @@ fn explains_a_change_between_versions_that_was_reverted() {
     let files = f.repo.diff(&f.runner, &f.git, &base, &t2).unwrap();
     assert!(files.iter().all(|file| file.raw.path() != PATH.as_bytes()));
     assert_eq!(
-        space::targets(&compare, 0, &Layout::default(), PATH.as_bytes()),
+        space::targets(&compare, 0, &Layout::default()),
         SpaceTarget::NotMarked
     );
     let reason = space::explain_not_marked(&review, PATH.as_bytes(), &t1, 1..2, attempted).unwrap();
@@ -458,6 +493,65 @@ fn explains_a_change_between_versions_that_was_reverted() {
         Some(Commit {
             sha: t2,
             subject: "2".into()
+        })
+    );
+}
+
+#[test]
+fn explains_removal_in_the_rebased_pr_instead_of_main() {
+    let f = Fixture::new();
+    let base = f.commit("0\n2\n", "base");
+    let from = f.commit("0\n1\n2\n", "introduced");
+    let old_head = f.commit("0\n2\n", "removed");
+    f.snapshot(&base, &old_head);
+    f.reset_to(&base);
+    fs::write(f.source.join("main.txt"), b"advanced main\n").unwrap();
+    let new_base = f.commit("0\n2\n", "advanced main");
+    f.reset_to(&old_head);
+    git(&f.source, &["rebase", &new_base]);
+    let head = git(&f.source, &["rev-parse", "HEAD"]);
+    f.snapshot(&new_base, &head);
+
+    let reason = space::explain_not_marked(
+        &f.review(&new_base, &head),
+        PATH.as_bytes(),
+        &from,
+        1..2,
+        &mut HashSet::new(),
+    )
+    .unwrap();
+    assert_eq!(
+        reason.removed,
+        Some(Commit {
+            sha: head,
+            subject: "removed".into(),
+        })
+    );
+}
+
+#[test]
+fn does_not_attribute_a_line_already_present_in_the_merge_base() {
+    let f = Fixture::new();
+    let base = f.commit("0\n1\n2\n", "base");
+    fs::write(f.source.join("another"), b"0\n").unwrap();
+    let from = f.commit("0\n1\n2\n", "unrelated PR change");
+    let head = f.commit("0\n2\n", "removed");
+    f.snapshot(&base, &head);
+
+    let reason = space::explain_not_marked(
+        &f.review(&base, &head),
+        PATH.as_bytes(),
+        &from,
+        1..2,
+        &mut HashSet::new(),
+    )
+    .unwrap();
+    assert_eq!(reason.introduced, None);
+    assert_eq!(
+        reason.removed,
+        Some(Commit {
+            sha: head,
+            subject: "removed".into(),
         })
     );
 }
