@@ -36,7 +36,7 @@ pub struct Review<'a> {
     pub eligible: Option<HashSet<String>>,
     historical_files: RefCell<HistoricalFiles>,
     available_heads: RefCell<HashMap<String, bool>>,
-    descendants: RefCell<HashMap<String, bool>>,
+    descendants: RefCell<HashMap<String, MarkOrder>>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,14 +155,20 @@ impl<'a> Review<'a> {
             return MarkOrder::Ancestor;
         }
         let mut descendants = self.descendants.borrow_mut();
-        let descendant = descendants.entry(head.to_owned()).or_insert_with(|| {
-            is_oid(head) && self.repo.contains(self.runner, self.git, self.head, head)
+        let order = descendants.entry(head.to_owned()).or_insert_with(|| {
+            if !is_oid(head) {
+                MarkOrder::Gone
+            } else if self.repo.contains(self.runner, self.git, self.head, head) {
+                MarkOrder::Excluded
+            } else if self.repo.contains(self.runner, self.git, head, self.head) {
+                // A real ancestor outside the timeline (for example, a commit that reached
+                // the merge-base through main) is not a force-pushed version.
+                MarkOrder::Ancestor
+            } else {
+                MarkOrder::Gone
+            }
         });
-        if *descendant {
-            MarkOrder::Excluded
-        } else {
-            MarkOrder::Gone
-        }
+        *order
     }
 
     pub(crate) fn detect_scoped(
@@ -357,7 +363,10 @@ impl<'a> Review<'a> {
         match self.try_diff_from(path, from, attempted) {
             Ok(previous) => Ok(previous),
             Err(error) => {
-                self.warn_object_probe(&error);
+                self.runner.warn(&redact(&t_args(
+                    "interdiff.previous_diff",
+                    &[("error", &format_args!("{error:#}"))],
+                )));
                 Ok(PreviousVersion::Unavailable)
             }
         }
