@@ -300,7 +300,12 @@ struct Candidate {
     modified: Option<SystemTime>,
 }
 
-fn candidates(dirs: &Dirs, root: &Path, include_marks: bool) -> Result<Vec<Candidate>> {
+fn candidates(
+    dirs: &Dirs,
+    root: &Path,
+    include_marks: bool,
+    now: SystemTime,
+) -> Result<Vec<Candidate>> {
     let mut candidates = BTreeMap::new();
     for repo in repository_dirs(root)? {
         for path in directories(&repo)? {
@@ -337,7 +342,26 @@ fn candidates(dirs: &Dirs, root: &Path, include_marks: bool) -> Result<Vec<Candi
         }
     }
     let mut candidates: Vec<_> = candidates.into_values().collect();
+    candidates.retain(|candidate| {
+        candidate.worktree.is_some()
+            || candidate
+                .modified
+                .and_then(|stamp| now.duration_since(stamp).ok())
+                .is_some_and(|age| age >= DAY)
+    });
     candidates.sort_by_key(|candidate| (candidate.worktree.is_none(), candidate.modified));
+    let first_mark_only = candidates.partition_point(|candidate| candidate.worktree.is_some());
+    let mark_only = &mut candidates[first_mark_only..];
+    if !mark_only.is_empty() {
+        let day = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / DAY.as_secs();
+        // 古い OPEN の印が問い合わせ枠を占め続けないよう、日ごとに先頭をずらす。
+        let offset = (day % mark_only.len() as u64) as usize;
+        mark_only.rotate_left(offset);
+    }
     Ok(candidates)
 }
 
@@ -372,7 +396,7 @@ pub fn run(
     };
     let mut error = None;
     if settings.unused_days != 0 || settings.closed {
-        for candidate in candidates(dirs, &root, settings.closed && gh.is_some())? {
+        for candidate in candidates(dirs, &root, settings.closed && gh.is_some(), options.now)? {
             if let Err(failure) = cleaner.inspect(&root, &candidate, &mut report)
                 && error.is_none()
             {

@@ -1103,7 +1103,7 @@ fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
     let f = fixture();
     let runner = Runner::new(&f.dirs).unwrap();
     let git = Git::new(&runner).unwrap();
-    let now = SystemTime::now();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(21_000 * 86_400);
     let log = f._tmp.path().join("queries");
     let gh = cleanup_gh(
         &f,
@@ -1152,6 +1152,74 @@ fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
         .collect();
     let expected: Vec<_> = [24, 23].into_iter().chain((4..=21).rev()).collect();
     assert_eq!(numbers, expected);
+}
+
+#[test]
+fn cleanup_rotates_mark_only_state_queries_by_day() {
+    use std::collections::BTreeSet;
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let day = Duration::from_secs(86_400);
+    let hour = Duration::from_secs(3_600);
+    // 21 件の候補のうち、初日は 3 番目から問い合わせる。
+    let midnight = SystemTime::UNIX_EPOCH + day * 21_002;
+    let now = midnight + hour * 2;
+    let log = f._tmp.path().join("queries");
+    let gh = cleanup_gh(
+        &f,
+        &format!(
+            "printf '%s\\n' \"$3\" >> '{}'\necho '{{\"state\":\"OPEN\",\"closedAt\":null}}'\n",
+            log.display()
+        ),
+    );
+    for number in 1..=22 {
+        write(
+            &f.dirs.state,
+            &format!("marks/example.com/o/r/pr-{number}.json"),
+            "",
+        );
+        let modified = if number == 22 {
+            midnight + hour
+        } else {
+            now - day * 2 + Duration::from_secs(number)
+        };
+        File::open(mark_file(&f.dirs, number))
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+    }
+    let queried = |now| -> Vec<u64> {
+        fs::write(&log, "").unwrap();
+        run(
+            &f.dirs,
+            &Cleanup {
+                unused_days: 0,
+                closed: true,
+            },
+            &runner,
+            &git,
+            Some(&gh),
+            RunOptions { now, dry_run: true },
+            |_, _| panic!("OPEN"),
+        )
+        .unwrap();
+        fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(|line| line.parse().unwrap())
+            .collect()
+    };
+    let first = queried(now);
+    assert_eq!(first, (3..=21).chain([1]).collect::<Vec<u64>>());
+    assert_eq!(queried(now + hour), first);
+    let second = queried(midnight + day);
+    assert_eq!(second, (4..=21).chain([1, 2]).collect::<Vec<u64>>());
+    let all: BTreeSet<_> = first.into_iter().chain(second).collect();
+    assert_eq!(all, (1..=21).collect::<BTreeSet<u64>>());
 }
 
 #[test]
