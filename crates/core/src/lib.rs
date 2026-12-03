@@ -9,6 +9,7 @@
 //! - [`marks`]: the local review marks and their progress in the current diff.
 //! - [`session`]: opening a PR from end to end, and loading one file.
 //! - [`lsp`]: language servers for a PR worktree, trust, and definition targets.
+pub mod cleanup;
 pub mod config;
 pub mod hunk;
 pub mod lsp;

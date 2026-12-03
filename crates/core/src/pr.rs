@@ -48,7 +48,7 @@ impl PrRef {
         )
     }
 
-    fn checked(host: &str, owner: &str, repo: &str, number: &str) -> Result<Self> {
+    pub(crate) fn checked(host: &str, owner: &str, repo: &str, number: &str) -> Result<Self> {
         if !is_host(host) {
             bail!("host が読めない: {host}");
         }

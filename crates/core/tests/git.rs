@@ -3,10 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use hunk_review_core::config::Dirs;
+use hunk_review_core::config::{Cleanup, Dirs};
 use hunk_review_core::hunk::{LineKind, Status};
 use hunk_review_core::marks::{MarkTarget, Marks, Progress, progress};
-use hunk_review_core::pr::PrInfo;
+use hunk_review_core::pr::{Gh, PrInfo, PrRef};
 use hunk_review_core::proc::Runner;
 use hunk_review_core::repo::{FetchVia, Git, Repo, base_ref, head_ref};
 use hunk_review_core::session::{FileView, load_file};
@@ -141,6 +141,671 @@ fn fixture() -> Fixture {
         origin,
         info,
     }
+}
+
+fn review_pr(number: u64) -> PrRef {
+    PrRef {
+        host: "example.com".into(),
+        owner: "o".into(),
+        repo: "r".into(),
+        number,
+    }
+}
+
+fn git_snapshot(path: &Path) -> std::collections::BTreeMap<PathBuf, Option<Vec<u8>>> {
+    fn read(
+        root: &Path,
+        path: &Path,
+        files: &mut std::collections::BTreeMap<PathBuf, Option<Vec<u8>>>,
+    ) {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            let directory = entry.file_type().unwrap().is_dir();
+            let value = (!directory).then(|| std::fs::read(&path).unwrap());
+            files.insert(path.strip_prefix(root).unwrap().to_owned(), value);
+            if directory {
+                read(root, &path, files);
+            }
+        }
+    }
+    let mut files = std::collections::BTreeMap::new();
+    read(path, path, &mut files);
+    files
+}
+
+#[test]
+fn stage4_borrows_objects_without_writing_to_the_local_clone() {
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let pr = review_pr(1);
+    let dir = f._tmp.path();
+    let remote = dir.join("remote.git");
+    fixture_git(
+        dir,
+        &[
+            "clone",
+            "--quiet",
+            "--bare",
+            "--no-local",
+            f.origin.to_str().unwrap(),
+            remote.to_str().unwrap(),
+        ],
+    );
+    fixture_git(
+        &remote,
+        &["update-ref", "refs/pull/1/head", &f.info.head_ref_oid],
+    );
+    let url = url::Url::from_file_path(&remote).unwrap();
+    let local = dir.join("local");
+    fixture_git(
+        dir,
+        &[
+            "clone",
+            "--quiet",
+            "--no-local",
+            url.as_str(),
+            local.to_str().unwrap(),
+        ],
+    );
+    fixture_git(&local, &["fetch", "--quiet", "origin", "refs/pull/1/head"]);
+    fixture_git(
+        &local,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            "../linked",
+            "HEAD",
+        ],
+    );
+    fixture_git(
+        &local,
+        &["remote", "set-url", "origin", "git@EXAMPLE.com:O/R.git"],
+    );
+    let before = git_snapshot(&local.join(".git"));
+    let repo = Repo::ensure(&runner, &git, &Repo::path(&f.dirs, &pr)).unwrap();
+    let other = dir.join("other.git");
+    fixture_git(dir, &["init", "--quiet", "--bare", other.to_str().unwrap()]);
+    let foreign_row = format!("{}/objects\n", other.display());
+    write(&repo.git_dir, "objects/info/alternates", &foreign_row);
+    let path = repo.git_dir.join("objects/info/alternates");
+    let worktree = Repo::worktree_path(&f.dirs, &pr);
+    repo.configure_alternate(&runner, &git, &pr, Some(&dir.join("linked")), &worktree)
+        .unwrap();
+    let objects = local.join(".git/objects").canonicalize().unwrap();
+    let expected = format!("{foreign_row}{}\n", objects.display());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    repo.fetch(&runner, &git, url.as_str(), 1, "main", FetchVia::Anonymous)
+        .unwrap();
+    repo.check_fetched(&runner, &git, &f.info).unwrap();
+    let count = fixture_git(&repo.git_dir, &["count-objects", "-v"]);
+    assert!(count.lines().any(|line| line == "count: 0"), "{count}");
+    assert!(count.lines().any(|line| line == "in-pack: 0"), "{count}");
+    assert_eq!(before, git_snapshot(&local.join(".git")));
+
+    repo.configure_alternate(&runner, &git, &pr, None, &worktree)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    repo.configure_alternate(&runner, &git, &pr, Some(&local), &worktree)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+    fixture_git(
+        &remote,
+        &["remote", "set-url", "origin", "https://example.com/o/r"],
+    );
+    repo.configure_alternate(&runner, &git, &pr, Some(&remote), &worktree)
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        format!(
+            "{expected}{}/objects\n",
+            remote.canonicalize().unwrap().display()
+        )
+    );
+}
+
+#[test]
+fn stage4_unusable_clones_fall_back_to_fetch() {
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let local = f.origin.join("not-a-clone");
+    std::fs::create_dir(&local).unwrap();
+    fixture_git(
+        &f.origin,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://user:do-not-log@example.com/o/other.git",
+        ],
+    );
+    let origin_url = url::Url::from_file_path(&f.origin).unwrap();
+    let shallow = f._tmp.path().join("shallow");
+    fixture_git(
+        f._tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            "--depth=1",
+            origin_url.as_str(),
+            shallow.to_str().unwrap(),
+        ],
+    );
+    fixture_git(
+        &shallow,
+        &["remote", "set-url", "origin", "https://example.com/o/r"],
+    );
+    let partial = f._tmp.path().join("partial");
+    fixture_git(
+        f._tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            origin_url.as_str(),
+            partial.to_str().unwrap(),
+        ],
+    );
+    fixture_git(
+        &partial,
+        &["remote", "set-url", "origin", "https://example.com/o/r"],
+    );
+    fixture_git(
+        &partial,
+        &["config", "remote.other.partialclonefilter", "blob:none"],
+    );
+    for (index, source) in [
+        &f.origin,
+        &local,
+        &PathBuf::from("relative"),
+        &shallow,
+        &partial,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let repo = Repo::ensure(&runner, &git, &f.dirs.repos().join(index.to_string())).unwrap();
+        let pr = review_pr(1);
+        let worktree = Repo::worktree_path(&f.dirs, &pr);
+        repo.configure_alternate(&runner, &git, &pr, Some(source), &worktree)
+            .unwrap();
+        assert!(!repo.git_dir.join("objects/info/alternates").exists());
+        repo.fetch(
+            &runner,
+            &git,
+            origin_url.as_str(),
+            1,
+            "main",
+            FetchVia::Anonymous,
+        )
+        .unwrap();
+        repo.check_fetched(&runner, &git, &f.info).unwrap();
+    }
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert!(!log.contains("do-not-log"));
+    assert!(log.contains("浅い clone は使えない"));
+    assert!(log.contains("部分 clone は使えない"));
+}
+
+fn clone_session(f: &Fixture, pr: &PrRef) -> (hunk_review_core::session::Context, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    use hunk_review_core::config::{Config, FetchAuth};
+    use hunk_review_core::session::Context;
+
+    let runner = Runner::new(&f.dirs).unwrap();
+    let real_git = Git::new(&runner).unwrap();
+    let dir = f._tmp.path();
+    let source = url::Url::from_file_path(&f.origin).unwrap();
+    let local = dir.join("local");
+    fixture_git(
+        dir,
+        &["clone", "--quiet", source.as_str(), local.to_str().unwrap()],
+    );
+    fixture_git(&local, &["remote", "set-url", "origin", &pr.https_url()]);
+    let git = dir.join("fake-git");
+    write(
+        dir,
+        "fake-git",
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" fetch "*) exec "{git}" -c "url.{source}.insteadOf={url}" "$@" ;;
+  *) exec "{git}" "$@" ;;
+esac
+"#,
+            git = real_git.program.display(),
+            url = pr.https_url(),
+        ),
+    );
+    std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = dir.join("fake-gh");
+    write(
+        dir,
+        "fake-gh",
+        format!(
+            "#!/bin/sh\nwhile IFS= read -r line || [ -n \"$line\" ]; do printf '%s\\n' \"$line\"; done < \"{}/facts.json\"\n",
+            dir.display(),
+        ),
+    );
+    std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write(
+        dir,
+        "facts.json",
+        serde_json::json!({
+            "number": 1, "title": "test", "url": "", "state": "OPEN",
+            "baseRefName": "main", "baseRefOid": f.info.base_ref_oid,
+            "headRefName": "feat", "headRefOid": f.info.head_ref_oid, "isCrossRepository": false,
+        })
+        .to_string(),
+    );
+    let mut config = Config::default();
+    config.git.fetch_auth = FetchAuth::None;
+    config.clones.insert(pr.repo_arg(), local.clone());
+    let context = Context {
+        dirs: f.dirs.clone(),
+        config,
+        runner,
+        git: Git { program: git },
+        gh: Gh {
+            program: gh,
+            wrapper: vec![],
+        },
+    };
+    (context, local)
+}
+
+#[test]
+fn stage4_cache_lock_leaves_gh_unlocked_and_checks_clone_once_on_retry() {
+    use std::fs::{self, File};
+    use std::time::{Duration, Instant};
+
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (context, local) = clone_session(&f, &pr);
+    fixture_git(
+        &local,
+        &["remote", "set-url", "origin", "EXAMPLE.COM:O/R.git"],
+    );
+    let dir = f._tmp.path();
+    let facts = fs::read_to_string(dir.join("facts.json")).unwrap();
+    write(
+        dir,
+        "old-facts.json",
+        facts.replace(&f.info.head_ref_oid, &f.info.base_ref_oid),
+    );
+    write(
+        dir,
+        "fake-gh",
+        format!(
+            r#"#!/bin/sh
+cd "{}" || exit 1
+if [ -f first-view ]; then
+  turn=second
+  facts=facts.json
+else
+  turn=first
+  facts=old-facts.json
+fi
+: > "$turn-view"
+i=0
+while [ "$i" -lt 3000000 ]; do
+  if [ -f "allow-$turn" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$facts"
+    exit 0
+  fi
+  i=$((i + 1))
+done
+exit 1
+"#,
+            dir.display(),
+        ),
+    );
+    let git_dir = Repo::path(&f.dirs, &pr);
+    let cache_lock = git_dir.with_extension("git.lock");
+    let thread = std::thread::spawn(move || open(&context, &pr));
+    for turn in ["first", "second"] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !dir.join(format!("{turn}-view")).is_file() {
+            assert!(Instant::now() < deadline, "{turn} gh pr view が来ない");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // gh の応答を待つ間、cache の lock は放してある。
+        wait_unlocked(&File::open(&cache_lock).unwrap());
+        write(dir, &format!("allow-{turn}"), b"");
+    }
+    let opened = thread.join().unwrap().unwrap();
+    assert!(git_dir.join("objects/info/alternates").is_file());
+    assert_eq!(opened.info.head_ref_oid, f.info.head_ref_oid);
+    let log = fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert_eq!(log.matches(" git remote ").count(), 1);
+    assert_eq!(log.matches(" git fetch ").count(), 2);
+}
+
+/// lease や cache の lock を放した直後でも(取れたら握ったまま返る)、別 thread が git を起動する fork から exec までの間は、
+/// 子がロックの記述を持つ。その間だけ flock が残るので、取れるまで少し待つ。
+/// (並列のテストで稀に起きる。lease 自体の解放漏れではない。単独実行では起きない。)
+fn wait_unlocked(file: &std::fs::File) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while file.try_lock().is_err() {
+        assert!(std::time::Instant::now() < deadline, "lock が解放されない");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn stage4_followup_cleanup_skips_a_busy_cache_until_next_run() {
+    use std::fs::File;
+    use std::sync::mpsc;
+    use std::time::{Duration, SystemTime};
+
+    use hunk_review_core::cleanup::{RunOptions, run};
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (context, _) = clone_session(&f, &pr);
+    let opened = open(&context, &pr).unwrap();
+    let worktree = opened.worktree.clone();
+    let cache_lock = File::open(opened.repo.git_dir.with_extension("git.lock")).unwrap();
+    let lease = File::open(worktree.with_extension("lock")).unwrap();
+    drop(opened);
+    let now = SystemTime::now();
+    lease
+        .set_modified(now - Duration::from_secs(31 * 86_400))
+        .unwrap();
+    wait_unlocked(&cache_lock);
+
+    let clean = || {
+        run(
+            &context.dirs,
+            &context.config.cleanup,
+            &context.runner,
+            &context.git,
+            None,
+            RunOptions {
+                now,
+                dry_run: false,
+            },
+            |_, _| {},
+        )
+    };
+    std::thread::scope(|scope| {
+        let (done, result) = mpsc::channel();
+        scope.spawn(move || done.send(clean()).unwrap());
+        let result = result.recv_timeout(Duration::from_secs(5));
+        cache_lock.unlock().unwrap();
+        result.expect("掃除が cache lock を待った").unwrap();
+    });
+    assert!(worktree.is_dir());
+    wait_unlocked(&lease);
+    lease.unlock().unwrap();
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert!(log.contains("worktree の掃除は次回に回す example.com/o/r/pr-1"));
+    clean().unwrap();
+    assert!(!worktree.exists());
+}
+
+#[test]
+fn stage4_rejects_new_partial_clone_when_cache_already_borrows_objects() {
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (context, local) = clone_session(&f, &pr);
+    let opened = open(&context, &pr).unwrap();
+    let repo = opened.repo.git_dir.clone();
+    let worktrees = opened.worktree.parent().unwrap().to_owned();
+    drop(opened);
+    let before = git_snapshot(&repo);
+    assert!(before.contains_key(Path::new("objects/info/alternates")));
+    let log_path = f.dirs.log().join("hunk-review.log");
+    let before_log = std::fs::read_to_string(&log_path).unwrap();
+
+    fixture_git(&local, &["config", "remote.origin.promisor", "true"]);
+    let error = open(&context, &pr).unwrap_err().to_string();
+    let after_log = std::fs::read_to_string(&log_path).unwrap();
+    let added_log = after_log.strip_prefix(&before_log).unwrap();
+    for message in [error.as_str(), added_log] {
+        assert!(message.contains("部分 clone は使えない"), "{message}");
+        assert!(message.contains("窓を閉じ"), "{message}");
+        assert!(message.contains(repo.to_str().unwrap()), "{message}");
+        assert!(message.contains(worktrees.to_str().unwrap()), "{message}");
+    }
+    assert!(!added_log.contains("git fetch"), "{added_log}");
+    assert_eq!(git_snapshot(&repo), before);
+    assert!(worktrees.join("pr-1").is_dir());
+}
+
+#[test]
+fn stage4_rejects_partial_clone_on_a_different_alternates_row() {
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (mut context, local) = clone_session(&f, &pr);
+    let opened = open(&context, &pr).unwrap();
+    let repo = opened.repo.git_dir.clone();
+    let worktrees = opened.worktree.parent().unwrap().to_owned();
+    drop(opened);
+
+    let earlier = f._tmp.path().join("other-clone");
+    fixture_git(
+        f._tmp.path(),
+        &[
+            "clone",
+            "--quiet",
+            f.origin.to_str().unwrap(),
+            earlier.to_str().unwrap(),
+        ],
+    );
+    fixture_git(&earlier, &["remote", "set-url", "origin", &pr.https_url()]);
+    context.config.clones.insert(pr.repo_arg(), earlier.clone());
+    drop(open(&context, &pr).unwrap());
+    let rows = std::fs::read_to_string(repo.join("objects/info/alternates")).unwrap();
+    let first = local.join(".git/objects").canonicalize().unwrap();
+    let second = earlier.join(".git/objects").canonicalize().unwrap();
+    assert_eq!(
+        rows.lines().collect::<Vec<_>>(),
+        [first.to_str().unwrap(), second.to_str().unwrap()]
+    );
+
+    fixture_git(
+        &earlier,
+        &["config", "remote.another.partialclonefilter", "blob:none"],
+    );
+    let before = git_snapshot(&repo);
+    let log_path = f.dirs.log().join("hunk-review.log");
+    let before_log = std::fs::read_to_string(&log_path).unwrap();
+    context.config.clones.insert(pr.repo_arg(), local);
+    for _ in 0..2 {
+        let error = open(&context, &pr).unwrap_err().to_string();
+        assert!(error.contains("部分 clone は使えない"), "{error}");
+        assert!(error.contains(second.to_str().unwrap()), "{error}");
+        assert!(error.contains(repo.to_str().unwrap()), "{error}");
+        assert!(error.contains(worktrees.to_str().unwrap()), "{error}");
+        context.config.clones.remove(&pr.repo_arg());
+    }
+    let log = std::fs::read_to_string(log_path).unwrap();
+    let added_log = log.strip_prefix(&before_log).unwrap();
+    assert!(added_log.contains("部分 clone は使えない"), "{added_log}");
+    assert!(!added_log.contains("git fetch"), "{added_log}");
+    assert_eq!(git_snapshot(&repo), before);
+    assert!(worktrees.join("pr-1").is_dir());
+}
+
+#[test]
+fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
+    use hunk_review_core::repo::MissingAlternate;
+    use hunk_review_core::session::open;
+
+    let f = fixture();
+    let pr = review_pr(1);
+    let (context, local) = clone_session(&f, &pr);
+    let opened = open(&context, &pr).unwrap();
+    let lock_path = opened.worktree.with_extension("lock");
+    let other = std::fs::File::open(&lock_path).unwrap();
+    assert!(matches!(
+        other.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let change = opened
+        .files
+        .iter()
+        .find(|file| file.path() == "src/a.ts")
+        .unwrap();
+    opened.load_file(&context, change).unwrap();
+    let alternates = opened.repo.git_dir.join("objects/info/alternates");
+    let rows = std::fs::read(&alternates).unwrap();
+    std::fs::remove_dir_all(local.join(".git/objects")).unwrap();
+    let error = opened.load_file(&context, change).unwrap_err();
+    assert!(error.is::<MissingAlternate>(), "{error:#}");
+    assert_eq!(error.to_string(), MissingAlternate::MESSAGE);
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert!(log.contains(MissingAlternate::MESSAGE));
+    assert!(log.contains(opened.repo.git_dir.to_str().unwrap()));
+    assert!(log.contains(opened.worktree.parent().unwrap().to_str().unwrap()));
+    assert_eq!(std::fs::read(&alternates).unwrap(), rows);
+    assert!(opened.worktree.join("src/a.ts").is_file());
+    drop(opened);
+    wait_unlocked(&other);
+    assert!(lock_path.is_file());
+}
+
+#[test]
+fn stage4_cleans_only_idle_worktrees() {
+    use std::fs::{self, File};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::{Duration, SystemTime};
+
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let repo = Repo::ensure(&runner, &git, &Repo::path(&f.dirs, &review_pr(1))).unwrap();
+    let url = url::Url::from_file_path(&f.origin).unwrap();
+    repo.fetch(&runner, &git, url.as_str(), 1, "main", FetchVia::Anonymous)
+        .unwrap();
+    let mark_ref = "refs/hunk-review/marks/pr-1/head";
+    fixture_git(
+        &repo.git_dir,
+        &["update-ref", mark_ref, &f.info.head_ref_oid],
+    );
+    let marks = f.dirs.state.join("marks/example.com/o/r/pr-1.json");
+    write(&f.dirs.state, "marks/example.com/o/r/pr-1.json", b"marks");
+    let now = SystemTime::now();
+    let worktree = |n| Repo::worktree_path(&f.dirs, &review_pr(n));
+    let one = worktree(1);
+    repo.worktree(
+        &runner,
+        &git,
+        &f.dirs.worktrees(),
+        &one,
+        &f.info.head_ref_oid,
+    )
+    .unwrap();
+    // pr-1 は登録済み。残りは checkout が中断されたときと同じ未登録のディレクトリ。
+    for (n, hours) in [
+        (1, 31 * 24),
+        (2, 31 * 24),
+        (3, 48),
+        (4, 1),
+        (6, 48),
+        (7, 31 * 24),
+    ] {
+        fs::create_dir_all(worktree(n)).unwrap();
+        let path = if n == 7 {
+            worktree(n)
+        } else {
+            worktree(n).with_extension("lock")
+        };
+        let file = if n == 7 {
+            File::open(path).unwrap()
+        } else {
+            File::create(path).unwrap()
+        };
+        file.set_modified(now - Duration::from_secs(hours * 3_600))
+            .unwrap();
+    }
+    let active = File::open(worktree(2).with_extension("lock")).unwrap();
+    active.try_lock().unwrap();
+    let another = File::open(worktree(2).with_extension("lock")).unwrap();
+    assert!(matches!(
+        another.try_lock(),
+        Err(std::fs::TryLockError::WouldBlock)
+    ));
+    let legacy = worktree(1).with_extension("lock");
+    let invalid = one.with_file_name("pr-12x");
+    fs::create_dir(&invalid).unwrap();
+    let outside = f._tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    symlink(&outside, worktree(5)).unwrap();
+    let shim = f._tmp.path().join("fake-gh");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+test "$1 $2 $4 $5 $6 $7" = "pr view -R example.com/o/r --json state" || exit 1
+case "$3" in
+  3) echo '{"state":"CLOSED"}' ;;
+  4) echo '{"state":"MERGED"}' ;;
+  *) exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    let gh = Gh {
+        program: shim,
+        wrapper: vec![],
+    };
+    let clean = |dry_run| {
+        let mut removed = Vec::new();
+        hunk_review_core::cleanup::run(
+            &f.dirs,
+            &Cleanup::default(),
+            &runner,
+            &git,
+            Some(&gh),
+            hunk_review_core::cleanup::RunOptions { now, dry_run },
+            |p, reason| {
+                removed.push((
+                    p.file_name().unwrap().to_str().unwrap().to_owned(),
+                    reason.to_owned(),
+                ))
+            },
+        )
+        .unwrap();
+        removed
+    };
+    let dry_run = clean(true);
+    assert_eq!(
+        dry_run,
+        [
+            ("pr-1".into(), "長期間未使用".into()),
+            ("pr-3".into(), "終了".into())
+        ]
+    );
+    assert!(one.exists() && worktree(3).exists() && legacy.exists());
+    assert!(!worktree(7).with_extension("lock").exists());
+    assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_some());
+    assert_eq!(clean(false), dry_run);
+    assert!(!one.exists() && !worktree(3).exists() && legacy.exists());
+    assert!(worktree(2).exists() && worktree(4).exists() && worktree(6).exists());
+    assert!(worktree(7).exists());
+    let initialized = fs::metadata(worktree(7).with_extension("lock"))
+        .unwrap()
+        .modified()
+        .unwrap();
+    assert!(now.duration_since(initialized).unwrap_or_default() < Duration::from_secs(1));
+    assert!(worktree(5).is_symlink() && outside.exists() && invalid.exists());
+    assert!(repo.git_dir.is_dir() && marks.is_file());
+    assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_some());
+    assert!(repo.rev_parse(&runner, &git, &base_ref("main")).is_some());
+    assert!(repo.rev_parse(&runner, &git, mark_ref).is_some());
 }
 
 #[test]

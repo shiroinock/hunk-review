@@ -1,13 +1,15 @@
 //! Opening a PR from end to end, and loading one of its files.
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 
+use crate::cleanup::WorktreeLease;
 use crate::config::{Config, Dirs, FetchAuth};
 use crate::hunk::{FileChange, Layout, Text};
 use crate::pr::{self, Gh, PrInfo, PrRef};
 use crate::proc::{Command, Runner};
-use crate::repo::{FetchVia, Git, Repo};
+use crate::repo::{FetchVia, Git, Repo, missing_objects};
 
 /// Lines longer than this are not colored (minified code); they are still shown in full.
 pub const LONG_LINE: usize = 2000;
@@ -62,6 +64,43 @@ pub struct Opened {
     pub files: Vec<FileChange>,
     pub repo: Repo,
     pub worktree: PathBuf,
+    lease: Arc<WorktreeLease>,
+}
+
+impl Opened {
+    /// 窓の試験用:git に触れず、`lease_base` の隣の lock を握った `Opened` を作る。
+    #[doc(hidden)]
+    pub fn detached(
+        pr: PrRef,
+        info: PrInfo,
+        merge_base: String,
+        files: Vec<FileChange>,
+        repo: Repo,
+        worktree: PathBuf,
+        lease_base: &Path,
+    ) -> Result<Self> {
+        let lease = Arc::new(WorktreeLease::open(lease_base)?);
+        Ok(Self {
+            pr,
+            info,
+            merge_base,
+            files,
+            repo,
+            worktree,
+            lease,
+        })
+    }
+
+    /// PR の lock を引き継いで、新しい head の差分を読み込む。
+    pub fn reload_prepare(&self, cx: &Context) -> Result<Self> {
+        prepare(cx, &self.pr, self.worktree.clone(), self.lease.clone())
+    }
+
+    /// 全文を読み込む。開いている作業ツリーはオブジェクトが欠けても残す。
+    pub fn load_file(&self, cx: &Context, change: &FileChange) -> Result<FileView> {
+        load_file(&cx.runner, &cx.git, &self.repo, change)
+            .map_err(|error| self.repo.explain_missing(&cx.runner, &self.worktree, error))
+    }
 }
 
 /// Asks gh about the PR, fetches it into the cache clone, takes the diff from the merge-base
@@ -74,39 +113,35 @@ pub fn open(cx: &Context, pr: &PrRef) -> Result<Opened> {
 
 /// checkout の前に新しい head の差分を確定する。
 pub fn open_prepare(cx: &Context, pr: &PrRef) -> Result<Opened> {
+    let pr = pr.canonical()?;
+    let worktree = Repo::worktree_path(&cx.dirs, &pr);
+    let lease = Arc::new(WorktreeLease::open(&worktree)?);
+    prepare(cx, &pr, worktree, lease)
+}
+
+fn prepare(
+    cx: &Context,
+    pr: &PrRef,
+    worktree: PathBuf,
+    lease: Arc<WorktreeLease>,
+) -> Result<Opened> {
     let via = match cx.config.git.fetch_auth {
         FetchAuth::Gh => FetchVia::Gh(&cx.gh),
         FetchAuth::None => FetchVia::Anonymous,
-        FetchAuth::Auto => {
-            if cx.gh.is_private(&cx.runner, pr)? {
-                FetchVia::Gh(&cx.gh)
-            } else {
-                FetchVia::Anonymous
-            }
-        }
+        FetchAuth::Auto if cx.gh.is_private(&cx.runner, pr)? => FetchVia::Gh(&cx.gh),
+        FetchAuth::Auto => FetchVia::Anonymous,
     };
-    let repo = Repo::ensure(&cx.runner, &cx.git, &Repo::path(&cx.dirs, pr))?;
-    // A push between gh's answer and the fetch leaves the fetched head past gh's: ask again once.
-    let mut info = cx.gh.pr_view(&cx.runner, pr)?;
-    for attempt in 0..2 {
-        repo.fetch(
-            &cx.runner,
-            &cx.git,
-            &pr.https_url(),
-            pr.number,
-            &info.base_ref_name,
-            via.clone(),
-        )?;
-        match repo.check_fetched(&cx.runner, &cx.git, &info) {
-            Ok(()) => break,
-            Err(e) if attempt == 1 => return Err(e),
-            Err(_) => info = cx.gh.pr_view(&cx.runner, pr)?,
-        }
-    }
-    let merge_base =
-        repo.merge_base(&cx.runner, &cx.git, &info.base_ref_oid, &info.head_ref_oid)?;
-    let files = repo.diff(&cx.runner, &cx.git, &merge_base, &info.head_ref_oid)?;
-    let worktree = Repo::worktree_path(&cx.dirs, pr);
+    let path = Repo::path(&cx.dirs, pr);
+    Repo::cache_exists(&cx.dirs, &path)?;
+    let alternate = cx.config.clones.get(&pr.repo_arg()).map(PathBuf::as_path);
+    let repo = {
+        let _cache = Repo::cache_lock(&path)?;
+        let repo = Repo::ensure(&cx.runner, &cx.git, &path)?;
+        repo.configure_alternate(&cx.runner, &cx.git, pr, alternate, &worktree)?;
+        repo
+    };
+    let (info, merge_base, files) = fetch_diff(cx, pr, &repo, via)
+        .map_err(|error| repo.explain_missing(&cx.runner, &worktree, error))?;
     Ok(Opened {
         pr: pr.clone(),
         info,
@@ -114,18 +149,62 @@ pub fn open_prepare(cx: &Context, pr: &PrRef) -> Result<Opened> {
         files,
         repo,
         worktree,
+        lease,
     })
+}
+
+fn fetch_diff(
+    cx: &Context,
+    pr: &PrRef,
+    repo: &Repo,
+    via: FetchVia<'_>,
+) -> Result<(PrInfo, String, Vec<FileChange>)> {
+    // A push between gh's answer and the fetch leaves the fetched head past gh's: ask again once.
+    let mut info = cx.gh.pr_view(&cx.runner, pr)?;
+    for attempt in 0..2 {
+        {
+            let _cache = Repo::cache_lock(&repo.git_dir)?;
+            repo.fetch(
+                &cx.runner,
+                &cx.git,
+                &pr.https_url(),
+                pr.number,
+                &info.base_ref_name,
+                via.clone(),
+            )?;
+        }
+        match repo.check_fetched(&cx.runner, &cx.git, &info) {
+            Ok(()) => break,
+            Err(e) if attempt == 1 || missing_objects(&e) => return Err(e),
+            Err(_) => info = cx.gh.pr_view(&cx.runner, pr)?,
+        }
+    }
+    let merge_base =
+        repo.merge_base(&cx.runner, &cx.git, &info.base_ref_oid, &info.head_ref_oid)?;
+    let files = repo.diff(&cx.runner, &cx.git, &merge_base, &info.head_ref_oid)?;
+    Ok((info, merge_base, files))
 }
 
 /// 信頼を再判定してから、新しい head を作業ツリーに置く。
 pub fn open_checkout(cx: &Context, opened: &Opened) -> Result<()> {
-    opened.repo.worktree(
-        &cx.runner,
-        &cx.git,
-        &cx.dirs.worktrees(),
-        &opened.worktree,
-        &opened.info.head_ref_oid,
-    )
+    let cache = Repo::cache_lock(&opened.repo.git_dir)?;
+    opened
+        .repo
+        .worktree(
+            &cx.runner,
+            &cx.git,
+            &cx.dirs.worktrees(),
+            &opened.worktree,
+            &opened.info.head_ref_oid,
+        )
+        .map_err(|error| {
+            opened
+                .repo
+                .explain_missing(&cx.runner, &opened.worktree, error)
+        })?;
+    drop(cache);
+    opened.lease.opened(&cx.runner);
+    Ok(())
 }
 
 /// One file, ready to show.

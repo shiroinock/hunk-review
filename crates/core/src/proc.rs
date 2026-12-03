@@ -368,6 +368,12 @@ impl Runner {
     }
 
     fn log(&self, label: &str, code: Option<i32>) {
+        let code = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
+        self.note(&format!("{label} {code}"));
+    }
+
+    /// Records an application event without command arguments or child output.
+    pub(crate) fn note(&self, message: &str) {
         let Some(path) = &self.log else { return };
         let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
@@ -379,8 +385,14 @@ impl Runner {
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
-        let code = code.map_or_else(|| "signal".to_string(), |c| c.to_string());
-        let _ = writeln!(file, "{time} {label} {code}");
+        let _ = writeln!(file, "{time} {}", message.replace(['\r', '\n'], " "));
+    }
+
+    /// 標準エラーとログにアプリの警告を1行出す。
+    pub fn warn(&self, message: &str) {
+        let message = message.replace(['\r', '\n'], " ");
+        eprintln!("{message}");
+        self.note(&message);
     }
 }
 
@@ -388,15 +400,34 @@ fn command_failure(label: &str, status: ExitStatus, stderr: &[u8]) -> anyhow::Er
     let stderr = String::from_utf8_lossy(stderr);
     let mut tail: Vec<&str> = stderr.trim_end().lines().rev().take(6).collect();
     tail.reverse();
-    anyhow::anyhow!(
+    let message = format!(
         "{label} が失敗した(終わりのコード {}){}{}",
         status
             .code()
             .map_or_else(|| "なし".to_string(), |c| c.to_string()),
         if tail.is_empty() { "" } else { ": " },
         redact(&tail.join("\n"))
-    )
+    );
+    CommandFailure {
+        code: status.code(),
+        message,
+    }
+    .into()
 }
+
+#[derive(Debug)]
+pub(crate) struct CommandFailure {
+    pub code: Option<i32>,
+    message: String,
+}
+
+impl std::fmt::Display for CommandFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CommandFailure {}
 
 pub(crate) fn kill_group(child: &mut Child) {
     use rustix::process::{Pid, Signal, kill_process_group};
