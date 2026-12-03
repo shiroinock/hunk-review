@@ -1274,6 +1274,14 @@ mod tests {
             cx.simulate_click(row, shift);
             draw(cx);
             assert!(cx.debug_bounds("timeline-pinned").is_some());
+            // Rebuilding the timeline must leave the pinned comparison usable.
+            let entries = cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review.timeline = None;
+                    cx.notify();
+                    review.comparison.fixture.entries.take().unwrap()
+                })
+            });
             cx.simulate_keystrokes("c");
             draw(cx);
             cx.read(|cx| {
@@ -1292,6 +1300,12 @@ mod tests {
             draw(cx);
             assert!(cx.debug_bounds("compare-not-marked").is_some());
             count_marks(cx, 0);
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review.comparison.fixture.entries = Some(entries);
+                    cx.notify();
+                })
+            });
             cx.simulate_keystrokes("escape");
             draw(cx);
             assert!(cx.debug_bounds("compare-not-marked").is_none());
