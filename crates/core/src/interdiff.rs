@@ -36,7 +36,7 @@ pub struct Review<'a> {
     pub eligible: Option<HashSet<String>>,
     historical_files: RefCell<HistoricalFiles>,
     available_heads: RefCell<HashMap<String, bool>>,
-    descendants: RefCell<HashMap<String, MarkOrder>>,
+    mark_orders: RefCell<HashMap<String, MarkOrder>>,
 }
 
 #[derive(Clone, Debug)]
@@ -128,7 +128,7 @@ impl<'a> Review<'a> {
             eligible: None,
             historical_files: RefCell::default(),
             available_heads: RefCell::default(),
-            descendants: RefCell::default(),
+            mark_orders: RefCell::default(),
         }
     }
 
@@ -154,8 +154,8 @@ impl<'a> Review<'a> {
         if ancestor || head == self.head {
             return MarkOrder::Ancestor;
         }
-        let mut descendants = self.descendants.borrow_mut();
-        let order = descendants.entry(head.to_owned()).or_insert_with(|| {
+        let mut mark_orders = self.mark_orders.borrow_mut();
+        let order = mark_orders.entry(head.to_owned()).or_insert_with(|| {
             if !is_oid(head) {
                 MarkOrder::Gone
             } else if self.repo.contains(self.runner, self.git, self.head, head) {
@@ -364,7 +364,7 @@ impl<'a> Review<'a> {
             Ok(previous) => Ok(previous),
             Err(error) => {
                 self.runner.warn(&redact(&t_args(
-                    "interdiff.previous_diff",
+                    "interdiff.compare_failed",
                     &[("error", &format_args!("{error:#}"))],
                 )));
                 Ok(PreviousVersion::Unavailable)

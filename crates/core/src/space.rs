@@ -133,8 +133,7 @@ fn first_commit(
         if !is_oid(sha) {
             return None;
         }
-        // A commit the comparison cannot read (a rename, a binary file) is skipped, not fatal.
-        if test(sha).unwrap_or(false) {
+        if test(sha)? {
             return Some(Commit {
                 sha: sha.into(),
                 subject: subject.into(),
@@ -169,16 +168,17 @@ fn overlaps_change(
     else {
         return Some(false);
     };
+    // A rename, a submodule, or a binary file has no lines to overlap: skip the commit.
     if matches!(file.raw.status, Status::Renamed(_))
         || file.raw.old_mode.is_gitlink()
         || file.raw.new_mode.is_gitlink()
     {
-        return None;
+        return Some(false);
     }
     let FileView::Text { layout, .. } =
         load_file(review.runner, review.git, review.repo, &file).ok()?
     else {
-        return None;
+        return Some(false);
     };
     Some(layout.blocks.iter().any(|block| match block {
         Block::Change { old, new } => overlaps(
