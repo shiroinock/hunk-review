@@ -645,6 +645,8 @@ impl Repo {
 
     /// Finds or fetches a viewed head, keeping it under this PR's mark ref when possible.
     /// Only actual fetch attempts are recorded in the caller's process-wide set.
+    /// Takes a blocking cache lock and may fetch over the network. Call off the UI thread
+    /// and without holding the cache lock.
     #[allow(clippy::too_many_arguments)] // fetch と同じ引数(url・number・via)に head と記録を足したもの
     pub fn ensure_commit(
         &self,

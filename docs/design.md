@@ -432,14 +432,16 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 上の「段 4b の実装で決めること」と、段 4 の「実装で決めること」のうち 4b に回したものへの答え。PR は 3 つに分ける(①印と ref と掃除(core)、② `変更` の判定と取得(core)、③ 画面(app))。
 
 - **幅 0 の位置と接する端**:行の範囲は 0 始まりの半開区間 `[始, 終)`。削除だけの hunk(新側の行が無い)は、次の新側の行の位置に幅 0 の `[p, p)` を持つ。ファイル末尾なら `p` は行数(最後の行の次)。重なりは、幅のある同士なら本当に共通の行があるときだけ。幅 0 の `[p, p)` は、相手が `[s, e)` で `s <= p <= e`(端に接するのも含む)なら重なる。-U3 で文脈がつながる隣は 1 つの hunk になるので、接するだけの別の hunk は、近い削除どうしに限られ、誤検出は小さい。
-- **path が片側に無いとき**:`git diff` を流す前に、付けたときの head と今の head のそれぞれで `git cat-file -e <head>:<path>` を確かめる(流して失敗させない)。両方ある:流す。今の head に無い(消えた):`印の hunk が無くなった` の注。付けたときの head に無く今はある(印がファイル削除の hunk だったか、あとで足された):行を写せないので `変更` も注も出さない。
+- **path が片側に無いとき**:`git diff` を流す前に、付けたときの head と今の head のそれぞれで `git cat-file --batch-check` を使って blob の有無を確かめる。両方あるときに差分を取る。今の head に無い(消えた)ときは `印の hunk が無くなった` の注を出す。付けたときの head に無く今はあるとき(印がファイル削除の hunk だったか、あとで足された)は行を写せない。確認自体が失敗したファイルには、伏せ字を通した警告だけを出す。
 - **印付けと掃除の競合**。clone があるときだけ `Repo::try_cache_lock` で lock を試し、取れれば握ったまま **ref を先・印のファイルを後**の順で書く。印付けは clone の lock を待たず、clone が無い場合は lock ファイルも作らない。lock が取れない場合や commit が無い場合を含め、ref を作れなければ警告をログに残して印だけ書く。のちの取得は「取れない場合」に任せる。掃除も同じ lock がすぐ取れた回に、全部の PR の印を読み直してから、どの印も指さない ref を消す。
 - **取れない場合の fetch の再試行**:PR を開くとき・読み込み直すときに、clone の中に無い head は、**1 つの窓(プロセス)の中で head ごとに 1 回だけ**取りに行く。失敗の記録は保存しない(次に窓を開いたとき 1 回また試す)。成功すれば ref ができるので、以降は clone の中で済む。
 - **`mergeBase` と読み手**:印の形は version 1 のまま、`mergeBase` は省ける項目。読み手が知らない項目を落とさないよう、`Mark` に `#[serde(flatten)] extra: BTreeMap<String, serde_json::Value>` を持たせ、書き戻しでも保つ。version は上げない。
 - **mergeBase から付けたときの head の hunk の作り直し**:「差分の取り方」と同じ呼び出し(`Repo::diff(mergeBase, 付けたときの head)`:範囲全体・`-M -U3`・利用者の設定を切る・attributes を読ませない)で hunk を作り、`Layout::build` と同じ key・occurrence の付け方にする(別の経路を作らない)。
 - **判定の読み口**: `interdiff::Review::detect(file, layout, marks, attempted)` は `Result<Detection>` を返す。`attempted` は窓の生存中に共有する `HashSet<String>`。
+  同じ PR の版では `Review` を使い回し、`(mergeBase, head)` ごとの差分と head ごとの取得結果を共有する。
   `Detection { changed, note, base_moved }` の `changed` は今の hunk 番号と新側の範囲、旧・新の全文と Layout、重なる interdiff の hunk 番号を持つ。
-  注の候補が複数あるときは `前回の版なし` を優先し、選んだ版のいずれかで merge-base が違えば `base_moved` を立てる。
+  印は `viewedAt` の新しい順に選ぶ。使えない印と重なる可能性が残る hunk では、古い印に戻らない。旧版の hunk の作り直しが失敗したときは、伏せ字を通して警告し、すでに選んだ結果は保持する。
+  注の候補が複数あるときは `前回の版なし` を優先する。選んだ印の merge-base が違えば `base_moved` を立て、head 同士の差分に範囲の重なる hunk があるときだけ `変更` を出す。
 - **段 4 から回されたもの**:
   - worktree を掃除するときは取得用の `refs/hunk-review/pr/<番号>` も消し、次に開いたときの fetch で作り直す。印の head は `refs/hunk-review/marks/` で保つ。
   - `pr-<番号>.lock` は、閉じた PR の掃除(30 日)で、worktree・印のファイルと一緒に消す。

@@ -1846,16 +1846,16 @@ impl InterdiffFixture {
     }
 
     fn review<'a>(&'a self, base: &'a str, head: &'a str) -> Review<'a> {
-        Review {
-            runner: &self.runner,
-            git: &self.git,
-            repo: &self.repo,
-            url: &self.url,
-            number: 1,
-            via: FetchVia::Anonymous,
+        Review::new(
+            &self.runner,
+            &self.git,
+            &self.repo,
+            &self.url,
+            1,
+            FetchVia::Anonymous,
             head,
-            merge_base: base,
-        }
+            base,
+        )
     }
 }
 
@@ -2017,6 +2017,28 @@ fn interdiff_uses_the_latest_mark_when_hunks_join_after_a_push() {
     };
     assert_eq!(changed.hunk, 0);
     assert_eq!(changed.previous.head, early_head);
+
+    let saved = mark_file(&f.dirs, 1);
+    let original: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    for (field, note) in [
+        ("mergeBase", None),
+        ("head", Some(Note::PreviousVersionUnavailable)),
+    ] {
+        let mut doc = original.clone();
+        let latest = doc["marks"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mark| mark["head"].as_str() == Some(early_head.as_str()))
+            .unwrap();
+        latest[field] = serde_json::json!("1111111111111111111111111111111111111111");
+        std::fs::write(&saved, serde_json::to_vec(&doc).unwrap()).unwrap();
+        marks.reload().unwrap();
+        let result = detect_interdiff(&f.review(&base, &head), path, &marks, &mut HashSet::new());
+        assert_eq!(result.note, note, "missing {field}");
+        assert!(result.changed.is_empty(), "missing {field}");
+    }
 }
 
 #[test]
@@ -2135,16 +2157,15 @@ fn interdiff_finds_a_force_pushed_head_by_ref_object_or_one_fetch() {
     let mut attempted = HashSet::new();
     let reference = viewed_ref(1, &old);
     fixture_git(&f.repo.git_dir, &["gc", "--prune=now"]);
-    let review = f.review(&base, &head);
     assert_eq!(
-        detect_interdiff(&review, path, &marks, &mut attempted)
+        detect_interdiff(&f.review(&base, &head), path, &marks, &mut attempted)
             .changed
             .len(),
         1
     );
     fixture_git(&f.repo.git_dir, &["update-ref", "-d", &reference]);
     assert_eq!(
-        detect_interdiff(&review, path, &marks, &mut attempted)
+        detect_interdiff(&f.review(&base, &head), path, &marks, &mut attempted)
             .changed
             .len(),
         1
@@ -2163,13 +2184,21 @@ fn interdiff_finds_a_force_pushed_head_by_ref_object_or_one_fetch() {
     let url = url::Url::from_file_path(&fresh_origin).unwrap().to_string();
     let repo = Repo::ensure(&f.runner, &f.git, &f.tmp.path().join("fresh.git")).unwrap();
     f.fetch(&repo, &url);
-    let review = Review {
-        repo: &repo,
-        url: &url,
-        ..review
+    let review = || {
+        Review::new(
+            &f.runner,
+            &f.git,
+            &repo,
+            &url,
+            1,
+            FetchVia::Anonymous,
+            &head,
+            &base,
+        )
     };
+    let open_review = review();
     let missing = |attempted: &mut HashSet<String>| {
-        let result = detect_interdiff(&review, path, &marks, attempted);
+        let result = detect_interdiff(&open_review, path, &marks, attempted);
         assert_eq!(result.note, Some(Note::PreviousVersionUnavailable));
         assert!(result.changed.is_empty());
     };
@@ -2179,7 +2208,7 @@ fn interdiff_finds_a_force_pushed_head_by_ref_object_or_one_fetch() {
     missing(&mut attempted);
     assert!(repo.rev_parse(&f.runner, &f.git, &reference).is_none());
 
-    let fresh_process = detect_interdiff(&review, path, &marks, &mut HashSet::new());
+    let fresh_process = detect_interdiff(&review(), path, &marks, &mut HashSet::new());
     assert_eq!(fresh_process.changed.len(), 1);
     assert_eq!(
         repo.rev_parse(&f.runner, &f.git, &reference).as_deref(),
@@ -2295,6 +2324,35 @@ fn interdiff_reports_a_moved_merge_base_and_a_path_missing_in_both_heads() {
     let deleted = detect_interdiff(&review, "removed.txt", &marks, &mut HashSet::new());
     assert_eq!(deleted.note, Some(Note::MarkedHunkGone));
     assert!(deleted.changed.is_empty());
+}
+
+#[test]
+fn interdiff_reports_a_moved_base_without_a_change_between_heads() {
+    let f = InterdiffFixture::new();
+    let path = "rebased.txt";
+    write(&f.source, path, "old base\n");
+    let base = f.commit("old base");
+    write(&f.source, path, "viewed\n");
+    let old = f.commit("viewed change");
+    f.snapshot(&base, &old);
+    let mut marks = Marks::load(&f.dirs, &review_pr(1)).unwrap();
+    mark_for_interdiff(&f.review(&base, &old), &mut marks, path, 0);
+
+    fixture_git(&f.source, &["switch", "--quiet", "--detach", &base]);
+    write(&f.source, path, "new base\n");
+    let new_base = f.commit("new base");
+    write(&f.source, path, "viewed\n");
+    let head = f.commit("same change after rebase");
+    f.snapshot(&new_base, &head);
+    let review = f.review(&new_base, &head);
+    let (file, layout) = interdiff_file(&review, path);
+    assert_eq!(marks.uncarried(path, &layout.hunks).len(), 1);
+    let result = review
+        .detect(&file, &layout, &marks, &mut HashSet::new())
+        .unwrap();
+    assert!(result.base_moved);
+    assert!(result.changed.is_empty());
+    assert_eq!(result.note, None);
 }
 
 #[test]

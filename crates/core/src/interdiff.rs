@@ -1,5 +1,6 @@
 //! The diff from the version a hunk was viewed at to the current PR head.
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -14,7 +15,11 @@ use crate::proc::{Runner, redact};
 use crate::repo::{FetchVia, Git, Repo};
 use crate::session::{FileView, load_file};
 
+/// (base, head) ごとの `Repo::diff` の結果。取れなかったものは None。
+type HistoricalFiles = HashMap<(String, String), Option<Vec<FileChange>>>;
+
 /// The current PR and the cache clone used for both versions of the file.
+/// Reuse it across files in this snapshot. Create a new one when the PR is reloaded.
 pub struct Review<'a> {
     pub runner: &'a Runner,
     pub git: &'a Git,
@@ -25,6 +30,14 @@ pub struct Review<'a> {
     pub head: &'a str,
     /// The current PR's merge-base, as used by Repo::diff.
     pub merge_base: &'a str,
+    historical_files: RefCell<HistoricalFiles>,
+    available_heads: RefCell<HashMap<String, bool>>,
+}
+
+enum PreviousVersion {
+    Available(Arc<PreviousDiff>),
+    Unavailable,
+    NoBlob,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +74,32 @@ pub struct PreviousDiff {
     pub layout: Layout,
 }
 
-impl Review<'_> {
+impl<'a> Review<'a> {
+    #[allow(clippy::too_many_arguments)] // The repo, fetch settings, and current snapshot.
+    pub fn new(
+        runner: &'a Runner,
+        git: &'a Git,
+        repo: &'a Repo,
+        url: &'a str,
+        number: u64,
+        via: FetchVia<'a>,
+        head: &'a str,
+        merge_base: &'a str,
+    ) -> Self {
+        Self {
+            runner,
+            git,
+            repo,
+            url,
+            number,
+            via,
+            head,
+            merge_base,
+            historical_files: RefCell::default(),
+            available_heads: RefCell::default(),
+        }
+    }
+
     /// Detects changed hunks in a file from the current PR's diff. Share the same
     /// attempted set across files, PRs, and reloads for the life of the process.
     pub fn detect(
@@ -95,11 +133,19 @@ impl Review<'_> {
         if unseen.is_empty() {
             return Ok(result);
         }
-        let current_object = file_object(self.head, raw.path());
-        let current_object = OsStr::from_bytes(&current_object);
-        if !self.has_object(current_object) || !raw.has_new() {
+        if !raw.has_new() {
             result.note = Some(Note::MarkedHunkGone);
             return Ok(result);
+        }
+        let current_object = file_object(self.head, raw.path());
+        let current_object = OsStr::from_bytes(&current_object);
+        match self.has_blob(current_object) {
+            Ok(true) => (),
+            Ok(false) => {
+                result.note = Some(Note::MarkedHunkGone);
+                return Ok(result);
+            }
+            Err(error) => return Ok(self.object_probe_failed(&error)),
         }
 
         let mut diffs = HashMap::new();
@@ -112,34 +158,37 @@ impl Review<'_> {
                 self.previous_diff(raw.path(), mark.head, current_object, attempted)
             });
             let previous = match previous {
-                Ok(Some(previous)) => previous,
-                Ok(None) => continue,
-                Err(()) => {
+                Ok(PreviousVersion::Available(previous)) => previous,
+                Ok(PreviousVersion::Unavailable) => {
                     result.note = Some(Note::PreviousVersionUnavailable);
-                    continue;
+                    break;
                 }
+                Ok(PreviousVersion::NoBlob) => break,
+                Err(error) => return Ok(self.object_probe_failed(error)),
             };
-            let old_layout = match historical.entry((base, mark.head)) {
-                Entry::Occupied(entry) => entry.into_mut(),
-                Entry::Vacant(entry) => {
-                    entry.insert(self.historical_layout(raw.path(), base, mark.head)?)
-                }
-            };
+            let old_layout = historical
+                .entry((base, mark.head))
+                .or_insert_with(|| self.historical_layout(raw.path(), base, mark.head))
+                .as_ref();
             let Some(old_layout) = old_layout else {
-                continue;
+                // Without the old layout, any still-unclaimed hunk could overlap this mark.
+                break;
             };
-            let Some(old_span) = old_layout
+            let old_span = old_layout
                 .hunks
                 .iter()
-                .find(|span| span.key == mark.key && span.occurrence == mark.occurrence)
-            else {
-                continue;
-            };
-            let mapped: Vec<_> = change_ranges(old_layout, old_span)
+                .find(|span| span.key == mark.key && span.occurrence == mark.occurrence);
+            // If the identity cannot be recovered, any old hunk is a possible source.
+            let candidates = old_span.map_or(old_layout.hunks.as_slice(), std::slice::from_ref);
+            let mapped: Vec<_> = candidates
+                .iter()
+                .flat_map(|span| change_ranges(old_layout, span))
                 .flat_map(|range| map_range(&previous.layout, &range))
                 .collect();
             if mapped.is_empty() {
-                result.note.get_or_insert(Note::MarkedHunkGone);
+                if old_span.is_some() {
+                    result.note.get_or_insert(Note::MarkedHunkGone);
+                }
                 continue;
             }
             for (index, span, ranges) in &unseen {
@@ -150,11 +199,15 @@ impl Review<'_> {
                 {
                     continue;
                 }
+                if old_span.is_none() {
+                    continue;
+                }
+                result.base_moved |= base != self.merge_base;
                 // The latest mark still governs a hunk whose content stayed the same.
                 if span.key == mark.key {
                     continue;
                 }
-                let interdiff_hunks = previous
+                let interdiff_hunks: Vec<_> = previous
                     .layout
                     .hunks
                     .iter()
@@ -165,7 +218,9 @@ impl Review<'_> {
                     })
                     .map(|(index, _)| index)
                     .collect();
-                result.base_moved |= base != self.merge_base;
+                if interdiff_hunks.is_empty() {
+                    continue;
+                }
                 result.changed.push(ChangedHunk {
                     hunk: *index,
                     previous: Arc::clone(previous),
@@ -178,16 +233,30 @@ impl Review<'_> {
         Ok(result)
     }
 
-    fn has_object(&self, object: &OsStr) -> bool {
-        self.runner
-            .run(
-                &self
-                    .repo
-                    .git(self.git, "git cat-file")
-                    .args(["cat-file", "-e"])
-                    .arg(object),
-            )
-            .is_ok()
+    fn has_blob(&self, object: &OsStr) -> Result<bool> {
+        // The batch protocol reports missing objects separately from process failures.
+        // NUL-delimited input also supports paths containing newlines.
+        let object = object.as_bytes();
+        let mut command = self.repo.git(self.git, "git cat-file").args([
+            "cat-file",
+            "--batch-check=%(objecttype)",
+            "-z",
+        ]);
+        command.stdin = Some([object, b"\0"].concat());
+        let answer = self.runner.run(&command)?;
+        match answer.as_slice() {
+            b"blob\n" => Ok(true),
+            b"tree\n" | b"commit\n" | b"tag\n" => Ok(false),
+            answer if answer.strip_suffix(b" missing\n") == Some(object) => Ok(false),
+            _ => anyhow::bail!("git cat-file の応答を読めない"),
+        }
+    }
+
+    fn object_probe_failed(&self, error: &anyhow::Error) -> Detection {
+        self.runner.warn(&redact(&format!(
+            "差分を調べるファイルの object を確認できない: {error:#}"
+        )));
+        Detection::default()
     }
 
     fn previous_diff(
@@ -196,40 +265,42 @@ impl Review<'_> {
         head: &str,
         current_object: &OsStr,
         attempted: &mut HashSet<String>,
-    ) -> Result<Option<Arc<PreviousDiff>>, ()> {
-        if !self.repo.ensure_commit(
-            self.runner,
-            self.git,
-            self.url,
-            self.number,
-            head,
-            self.via.clone(),
-            attempted,
-        ) {
-            return Err(());
+    ) -> Result<PreviousVersion> {
+        let head_key = head.to_ascii_lowercase();
+        let available = self.available_heads.borrow().get(&head_key).copied();
+        let available = available.unwrap_or_else(|| {
+            let available = self.repo.ensure_commit(
+                self.runner,
+                self.git,
+                self.url,
+                self.number,
+                head,
+                self.via.clone(),
+                attempted,
+            );
+            self.available_heads
+                .borrow_mut()
+                .insert(head_key, available);
+            available
+        });
+        if !available {
+            return Ok(PreviousVersion::Unavailable);
         }
         let object = file_object(head, path);
         let object = OsStr::from_bytes(&object);
-        if !self.has_object(object)
-            || !self
-                .runner
-                .run(
-                    &self
-                        .repo
-                        .git(self.git, "git cat-file")
-                        .args(["cat-file", "-t"])
-                        .arg(object),
-                )
-                .is_ok_and(|kind| kind.as_slice() == b"blob\n")
-        {
-            return Ok(None);
+        if !self.has_blob(object)? {
+            return Ok(PreviousVersion::NoBlob);
         }
-        self.blob_diff(path, head, object, current_object)
-            .map_err(|error| {
+        Ok(match self.blob_diff(path, head, object, current_object) {
+            Ok(Some(previous)) => PreviousVersion::Available(previous),
+            Ok(None) => PreviousVersion::NoBlob,
+            Err(error) => {
                 self.runner.warn(&redact(&format!(
                     "付けたときの版との差分を取れない: {error:#}"
                 )));
-            })
+                PreviousVersion::Unavailable
+            }
+        })
     }
 
     fn blob_diff(
@@ -286,21 +357,42 @@ impl Review<'_> {
         })))
     }
 
-    fn historical_layout(&self, path: &[u8], base: &str, head: &str) -> Result<Option<Layout>> {
-        if !is_oid(base) {
-            return Ok(None);
-        }
-        let files = self.repo.diff(self.runner, self.git, base, head)?;
-        let Some(file) = files.iter().find(|file| file.raw.path() == path) else {
-            return Ok(None);
-        };
+    fn historical_layout(&self, path: &[u8], base: &str, head: &str) -> Option<Layout> {
+        let mut cache = self.historical_files.borrow_mut();
+        let files = cache.entry((base.into(), head.into())).or_insert_with(|| {
+            if !is_oid(base) {
+                self.runner.warn("見た印の merge-base が読めない");
+                return None;
+            }
+            match self.repo.diff(self.runner, self.git, base, head) {
+                Ok(files) => Some(files),
+                Err(error) => {
+                    self.warn_historical_layout(&error);
+                    None
+                }
+            }
+        });
+        let file = files
+            .as_ref()?
+            .iter()
+            .find(|file| file.raw.path() == path)?;
         if matches!(file.raw.status, Status::Renamed(_)) {
-            return Ok(None);
+            return None;
         }
-        Ok(match load_file(self.runner, self.git, self.repo, file)? {
-            FileView::Text { layout, .. } => Some(layout),
-            FileView::Binary => None,
-        })
+        match load_file(self.runner, self.git, self.repo, file) {
+            Ok(FileView::Text { layout, .. }) => Some(layout),
+            Ok(FileView::Binary) => None,
+            Err(error) => {
+                self.warn_historical_layout(&error);
+                None
+            }
+        }
+    }
+
+    fn warn_historical_layout(&self, error: &anyhow::Error) {
+        self.runner.warn(&redact(&format!(
+            "見た印を付けたときの hunk を作れない: {error:#}"
+        )));
     }
 }
 
