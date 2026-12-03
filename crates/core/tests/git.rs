@@ -880,7 +880,19 @@ fn setting_the_same_viewed_mark_reuses_the_loose_ref_without_git() {
     marks
         .set(&runner, &git, mark_target(), true, head, base)
         .unwrap();
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), after);
+    // Only git calls count here. Another test thread forking at the moment the first call
+    // released the cache lock can keep it held for an instant (the child still shares the file
+    // description until it execs), so the second call may log a warning instead.
+    let git_calls = |text: &str| {
+        text.lines()
+            .filter(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(_, rest)| rest.starts_with("git "))
+            })
+            .count()
+    };
+    let now = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(git_calls(&now), git_calls(&after));
     assert!(marks.is_viewed(&mark_target()));
 }
 
