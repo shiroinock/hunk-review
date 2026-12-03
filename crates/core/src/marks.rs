@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Dirs;
 use crate::hunk::HunkSpan;
-use crate::pr::PrRef;
+use crate::pr::{PrRef, is_oid};
+use crate::proc::Runner;
+use crate::repo::{Git, Repo, lock_file, lock_matches, mark_ref};
 
 const VERSION: u32 = 1;
 
@@ -50,6 +52,10 @@ struct Mark {
     count: u32,
     viewed_at: String,
     head: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    merge_base: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,27 +85,39 @@ pub fn progress(marks: &Marks, path: &str, hunks: &[HunkSpan]) -> Progress {
 /// A snapshot for one PR. Each update merges one edit into the current file under a lock.
 #[derive(Debug)]
 pub struct Marks {
+    dirs: Dirs,
     path: PathBuf,
     pr: PrRef,
     entries: BTreeMap<MarkId, Mark>,
 }
 
 impl Marks {
+    pub(crate) fn root(dirs: &Dirs) -> PathBuf {
+        dirs.state.join("marks")
+    }
+
+    pub(crate) fn path(dirs: &Dirs, pr: &PrRef) -> PathBuf {
+        Self::root(dirs)
+            .join(&pr.host)
+            .join(&pr.owner)
+            .join(&pr.repo)
+            .join(format!("pr-{}.json", pr.number))
+    }
+
     pub fn load(dirs: &Dirs, pr: &PrRef) -> Result<Self> {
         let pr = pr.canonical()?;
         let mut marks = Self {
-            path: dirs
-                .state
-                .join("marks")
-                .join(&pr.host)
-                .join(&pr.owner)
-                .join(&pr.repo)
-                .join(format!("pr-{}.json", pr.number)),
+            dirs: dirs.clone(),
+            path: Self::path(dirs, &pr),
             pr,
             entries: BTreeMap::new(),
         };
         marks.reload()?;
         Ok(marks)
+    }
+
+    pub(crate) fn heads(&self) -> impl Iterator<Item = &str> {
+        self.entries.values().map(|mark| mark.head.as_str())
     }
 
     pub fn is_viewed(&self, target: &MarkTarget) -> bool {
@@ -152,8 +170,57 @@ impl Marks {
         read().with_context(|| format!("{} を読めない", self.path.display()))
     }
 
-    pub fn set(&mut self, target: MarkTarget, viewed: bool, head: &str) -> Result<()> {
-        self.update(target, viewed, head)
+    pub fn set(
+        &mut self,
+        runner: &Runner,
+        git: &Git,
+        target: MarkTarget,
+        viewed: bool,
+        head: &str,
+        merge_base: &str,
+    ) -> Result<()> {
+        let _cache = if viewed {
+            let git_dir = Repo::path(&self.dirs, &self.pr);
+            // ref と印がそろうまで、キャッシュの掃除を止める。
+            let lock = Repo::cache_exists(&self.dirs, &git_dir).and_then(|exists| {
+                if exists {
+                    Repo::try_cache_lock(&git_dir)
+                } else {
+                    Ok(None)
+                }
+            });
+            match lock {
+                Ok(Some(lock)) => {
+                    let saved = Repo::cache_exists(&self.dirs, &git_dir).and_then(|exists| {
+                        ensure!(exists && is_oid(head), "印の head を保持できない");
+                        let reference = mark_ref(self.pr.number, head);
+                        if fs::read_to_string(git_dir.join(&reference))
+                            .is_ok_and(|contents| contents.trim_end() == head)
+                        {
+                            return Ok(());
+                        }
+                        runner.run(&git.local("git update-ref", Some(&git_dir)).args([
+                            "update-ref",
+                            "--no-deref",
+                            &reference,
+                            head,
+                        ]))?;
+                        Ok(())
+                    });
+                    if saved.is_err() {
+                        runner.warn("見た印の head をキャッシュに保持できない");
+                    }
+                    Some(lock)
+                }
+                Ok(None) | Err(_) => {
+                    runner.warn("見た印の head をキャッシュに保持できない");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.update(target, viewed, head, merge_base)
             .with_context(|| format!("{} を保存できない", self.path.display()))
     }
 
@@ -162,21 +229,37 @@ impl Marks {
         MarkTarget { id, count }: MarkTarget,
         viewed: bool,
         head: &str,
+        merge_base: &str,
     ) -> Result<()> {
         fs::create_dir_all(self.path.parent().unwrap())?;
-        let lock = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path.with_extension("lock"))?;
-        lock.lock()?;
+        let lock_path = self.path.with_extension("lock");
+        let _lock = loop {
+            let file = match lock_file(&lock_path, true) {
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    match lock_file(&lock_path, false) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                        result => result?,
+                    }
+                }
+                result => result?,
+            };
+            file.lock()?;
+            if lock_matches(&file, &lock_path)? {
+                break file;
+            }
+        };
         let mut entries = self.read()?;
         if viewed {
+            let extra = entries
+                .remove(&id)
+                .map_or_else(BTreeMap::new, |mark| mark.extra);
             let mark = Mark {
                 id: id.clone(),
                 count,
                 viewed_at: timestamp(SystemTime::now())?,
                 head: head.into(),
+                merge_base: Some(merge_base.into()),
+                extra,
             };
             entries.insert(id, mark);
         } else {
@@ -285,6 +368,8 @@ mod tests {
 
     const HEAD: &str = "1111111111111111111111111111111111111111";
 
+    const BASE: &str = "2222222222222222222222222222222222222222";
+
     #[test]
     fn reads_writes_and_removes_one_mark() {
         let (_tmp, dirs, mut pr) = setup();
@@ -295,8 +380,8 @@ mod tests {
             dirs.state.join("marks/example.com/o/r/pr-1.json")
         );
         assert!(!marks.is_viewed(&target(0)));
-        marks.set(target(0), true, HEAD).unwrap();
-        marks.set(target(1), true, HEAD).unwrap();
+        marks.update(target(0), true, HEAD, BASE).unwrap();
+        marks.update(target(1), true, HEAD, BASE).unwrap();
         let text = fs::read_to_string(&marks.path).unwrap();
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["version"], 1);
@@ -318,10 +403,41 @@ mod tests {
             }
         );
         assert_eq!(progress(&marks, "other.txt", &hunks).viewed, 0);
-        marks.set(target(0), false, HEAD).unwrap();
+        marks.update(target(0), false, HEAD, BASE).unwrap();
         let marks = Marks::load(&dirs, &pr).unwrap();
         assert!(!marks.is_viewed(&target(0)));
         assert!(marks.is_viewed(&target(1)));
+    }
+
+    #[test]
+    fn keeps_unknown_fields_and_updates_the_merge_base() {
+        let (_tmp, dirs, pr) = setup();
+        let mut marks = Marks::load(&dirs, &pr).unwrap();
+        marks.update(target(0), true, HEAD, BASE).unwrap();
+        let mut doc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marks.path).unwrap()).unwrap();
+        let mark = doc["marks"][0].as_object_mut().unwrap();
+        assert_eq!(mark.remove("mergeBase").unwrap(), BASE);
+        mark.insert("future".into(), serde_json::json!({"details": [1, 2]}));
+        fs::write(&marks.path, serde_json::to_vec(&doc).unwrap()).unwrap();
+
+        let mut marks = Marks::load(&dirs, &pr).unwrap();
+        assert_eq!(marks.entries[&target(0).id].merge_base, None);
+        marks.update(target(1), true, HEAD, BASE).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(&marks.path).unwrap()).unwrap();
+        assert!(saved["marks"][0].get("mergeBase").is_none());
+        assert_eq!(
+            saved["marks"][0]["future"],
+            serde_json::json!({"details": [1, 2]})
+        );
+
+        marks.update(target(0), true, HEAD, BASE).unwrap();
+        marks.update(target(0), true, HEAD, HEAD).unwrap();
+        marks.reload().unwrap();
+        let mark = &marks.entries[&target(0).id];
+        assert_eq!(mark.merge_base.as_deref(), Some(HEAD));
+        assert_eq!(mark.extra["future"], serde_json::json!({"details": [1, 2]}));
     }
 
     #[test]
@@ -330,9 +446,9 @@ mod tests {
         let mut marks = Marks::load(&dirs, &pr).unwrap();
         let old = MarkTarget::new("f.txt", &span(0, 1));
         let current = [span(0, 2), span(1, 2)];
-        marks.set(old.clone(), true, HEAD).unwrap();
+        marks.update(old.clone(), true, HEAD, BASE).unwrap();
         marks
-            .set(MarkTarget::new("other.txt", &span(0, 1)), true, HEAD)
+            .update(MarkTarget::new("other.txt", &span(0, 1)), true, HEAD, BASE)
             .unwrap();
 
         let mut marks = Marks::load(&dirs, &pr).unwrap();
@@ -340,12 +456,12 @@ mod tests {
         assert!(!marks.is_viewed(&target(0)));
         assert_eq!(progress(&marks, "f.txt", &current).viewed, 0);
 
-        marks.set(target(0), true, HEAD).unwrap();
+        marks.update(target(0), true, HEAD, BASE).unwrap();
         let mut marks = Marks::load(&dirs, &pr).unwrap();
         assert!(!marks.is_viewed(&old));
         assert!(marks.is_viewed(&target(0)));
         assert_eq!(progress(&marks, "f.txt", &current).viewed, 1);
-        marks.set(target(0), false, HEAD).unwrap();
+        marks.update(target(0), false, HEAD, BASE).unwrap();
         assert!(!Marks::load(&dirs, &pr).unwrap().is_viewed(&target(0)));
     }
 
@@ -362,13 +478,13 @@ mod tests {
         ] {
             fs::write(&marks.path, bad).unwrap();
             assert!(Marks::load(&dirs, &pr).is_err());
-            assert!(marks.set(target(0), true, HEAD).is_err());
+            assert!(marks.update(target(0), true, HEAD, BASE).is_err());
             assert_eq!(fs::read_to_string(&marks.path).unwrap(), bad);
         }
         fs::remove_file(&marks.path).unwrap();
         fs::create_dir(&marks.path).unwrap();
         assert!(Marks::load(&dirs, &pr).is_err());
-        assert!(marks.set(target(0), true, HEAD).is_err());
+        assert!(marks.update(target(0), true, HEAD, BASE).is_err());
         assert!(marks.path.is_dir());
     }
 
@@ -378,14 +494,14 @@ mod tests {
         let mut a = Marks::load(&dirs, &pr).unwrap();
         let mut b = Marks::load(&dirs, &pr).unwrap();
         std::thread::scope(|scope| {
-            scope.spawn(|| a.set(target(0), true, HEAD).unwrap());
-            scope.spawn(|| b.set(target(1), true, HEAD).unwrap());
+            scope.spawn(|| a.update(target(0), true, HEAD, BASE).unwrap());
+            scope.spawn(|| b.update(target(1), true, HEAD, BASE).unwrap());
         });
         let both = Marks::load(&dirs, &pr).unwrap();
         assert!(both.is_viewed(&target(0)));
         assert!(both.is_viewed(&target(1)));
         fs::write(a.path.with_extension("tmp"), "{").unwrap();
-        a.set(target(0), false, HEAD).unwrap();
+        a.update(target(0), false, HEAD, BASE).unwrap();
         assert!(a.is_viewed(&target(1)));
         assert!(!a.is_viewed(&target(0)));
     }

@@ -1,4 +1,5 @@
-//! 使用中の worktree を守り、使われなくなった worktree を掃除する。
+//! 使用中の worktree を守り、古い worktree・印・ref を掃除する。
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -11,11 +12,13 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::config::{Cleanup, Dirs};
-use crate::pr::{Gh, PrRef};
+use crate::marks::Marks;
+use crate::pr::{Gh, PrRef, is_oid};
 use crate::proc::Runner;
-use crate::repo::{Git, Repo, lock_file};
+use crate::repo::{Git, MARK_REFS, Repo, head_ref, lock_file, lock_matches};
 
 const DAY: Duration = Duration::from_secs(86_400);
+const MARK_RETENTION: Duration = DAY.saturating_mul(30);
 const HEARTBEAT: Duration = Duration::from_secs(600);
 const OPEN_WAIT: Duration = Duration::from_secs(10);
 const OPEN_INTERVAL: Duration = Duration::from_millis(200);
@@ -54,15 +57,20 @@ impl WorktreeLease {
     pub(crate) fn open(worktree: &Path) -> Result<Self> {
         let path = lock_path(worktree);
         fs::create_dir_all(path.parent().context("worktree の親が無い")?)?;
-        let (file, _) = open_lock(&path)?;
         let deadline = Instant::now() + OPEN_WAIT;
-        while !try_lock(&file)? {
+        let file = loop {
+            match open_lock(&path) {
+                Ok((file, _)) if try_lock(&file)? && lock_matches(&file, &path)? => break file,
+                Ok(_) => (),
+                Err(error) if missing(&error) => (),
+                Err(error) => return Err(error),
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 bail!("別の窓で開いている(または掃除中)");
             }
             thread::sleep(remaining.min(OPEN_INTERVAL));
-        }
+        };
         Ok(Self {
             file: Arc::new(file),
             heartbeat: OnceLock::new(),
@@ -152,28 +160,120 @@ fn checked_worktree(root: &Path, path: &Path) -> Result<Option<PathBuf>> {
     Ok((real == root.join(relative)).then_some(real))
 }
 
-fn pr_at(root: &Path, path: &Path) -> Option<PrRef> {
-    let components: Vec<_> = path
-        .strip_prefix(root)
-        .ok()?
-        .iter()
-        .map(|p| p.to_str())
-        .collect();
-    let &[Some(host), Some(owner), Some(repo), Some(name)] = components.as_slice() else {
-        return None;
-    };
-    let digits = name.strip_prefix("pr-")?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    let parsed = PrRef::checked(host, owner, repo, digits).ok()?;
-    (parsed.repo_arg() == format!("{host}/{owner}/{repo}")).then_some(parsed)
+fn missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
-fn closed_state(runner: &Runner, gh: &Gh, pr: &PrRef) -> Result<Option<&'static str>> {
+fn pr_in_repo(root: &Path, path: &Path, suffix: &str, digits: &str) -> Option<PrRef> {
+    let mut parts = path.strip_prefix(root).ok()?.iter();
+    let host = parts.next()?.to_str()?;
+    let owner = parts.next()?.to_str()?;
+    let repo = parts.next()?.to_str()?.strip_suffix(suffix)?;
+    let pr = PrRef::checked(host, owner, repo, digits).ok()?;
+    (parts.next().is_none()
+        && pr.number.to_string() == digits
+        && pr.host == host
+        && pr.owner == owner
+        && pr.repo == repo)
+        .then_some(pr)
+}
+
+fn pr_at(root: &Path, path: &Path, suffix: &str) -> Option<PrRef> {
+    let digits = path
+        .file_name()?
+        .to_str()?
+        .strip_suffix(suffix)?
+        .strip_prefix("pr-")?;
+    pr_in_repo(root, path.parent()?, "", digits)
+}
+
+fn repository_dirs(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut level = if real_directory(root)? {
+        vec![root.to_owned()]
+    } else {
+        Vec::new()
+    };
+    for _ in 0..3 {
+        let mut next = Vec::new();
+        for directory in level {
+            next.extend(directories(&directory)?);
+        }
+        level = next;
+    }
+    Ok(level)
+}
+
+enum DirectoryState {
+    Present,
+    Missing,
+    NotDirectory,
+}
+
+// root から下の、実在する途中のディレクトリも確かめる。
+fn directory_state(root: &Path, path: &Path) -> Result<DirectoryState> {
+    let mut directory = root.to_owned();
+    for part in std::iter::once(None).chain(path.strip_prefix(root)?.iter().map(Some)) {
+        if let Some(part) = part {
+            directory.push(part);
+        }
+        match directory.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Ok(_) => return Ok(DirectoryState::NotDirectory),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(DirectoryState::Missing);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(DirectoryState::Present)
+}
+
+fn mark_files(root: &Path, repo: &Path) -> Result<Vec<(PathBuf, PrRef)>> {
+    match directory_state(root, repo)? {
+        DirectoryState::Present => (),
+        DirectoryState::Missing => return Ok(Vec::new()),
+        DirectoryState::NotDirectory => bail!("掃除の対象がディレクトリでない"),
+    }
+    let mut files = Vec::new();
+    for entry in fs::read_dir(repo)? {
+        let path = entry?.path();
+        if let Some(pr) = pr_at(root, &path, ".json") {
+            files.push((path, pr));
+        }
+    }
+    Ok(files)
+}
+
+fn present(path: &Path) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn modified(path: &Path) -> Result<Option<SystemTime>> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(Some(meta.modified()?)),
+        Ok(_) => bail!("通常のファイルでない"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+struct Closed {
+    reason: &'static str,
+    at: Option<SystemTime>,
+}
+
+fn closed_state(runner: &Runner, gh: &Gh, pr: &PrRef) -> Result<Option<Closed>> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct State {
         state: String,
+        closed_at: Option<String>,
     }
     let output = runner.run(&gh.command("gh pr view").args([
         "pr",
@@ -182,14 +282,19 @@ fn closed_state(runner: &Runner, gh: &Gh, pr: &PrRef) -> Result<Option<&'static 
         "-R",
         &pr.repo_arg(),
         "--json",
-        "state",
+        "state,closedAt",
     ]))?;
     let state: State = serde_json::from_slice(&output)?;
-    Ok(match state.state.as_str() {
-        "CLOSED" => Some("終了"),
-        "MERGED" => Some("マージ済み"),
-        _ => None,
-    })
+    let reason = match state.state.as_str() {
+        "CLOSED" => "終了",
+        "MERGED" => "マージ済み",
+        _ => return Ok(None),
+    };
+    let at = state
+        .closed_at
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+        .map(SystemTime::from);
+    Ok(Some(Closed { reason, at }))
 }
 
 /// 候補の path と理由を通知する。dry-run では候補の確認だけ行う。
@@ -198,7 +303,79 @@ pub struct RunOptions {
     pub dry_run: bool,
 }
 
-/// 古い worktree を調べ、消した path と理由を通知する。
+struct Candidate {
+    pr: PrRef,
+    worktree: Option<PathBuf>,
+    mark: Option<PathBuf>,
+    modified: Option<SystemTime>,
+}
+
+fn candidates(
+    dirs: &Dirs,
+    root: &Path,
+    include_marks: bool,
+    now: SystemTime,
+) -> Result<Vec<Candidate>> {
+    let mut candidates = BTreeMap::new();
+    for repo in repository_dirs(root)? {
+        for path in directories(&repo)? {
+            if let Some(pr) = pr_at(root, &path, "") {
+                candidates.insert(
+                    (pr.repo_arg(), pr.number),
+                    Candidate {
+                        modified: modified(&lock_path(&path)).unwrap_or(None),
+                        pr,
+                        worktree: Some(path),
+                        mark: None,
+                    },
+                );
+            }
+        }
+    }
+    if include_marks {
+        let marks_root = Marks::root(dirs);
+        for repo in repository_dirs(&marks_root)? {
+            for (path, pr) in mark_files(&marks_root, &repo)? {
+                let stamp = modified(&path).unwrap_or(None);
+                if stamp.is_some() {
+                    candidates
+                        .entry((pr.repo_arg(), pr.number))
+                        .and_modify(|candidate| candidate.mark = Some(path.clone()))
+                        .or_insert(Candidate {
+                            pr,
+                            worktree: None,
+                            mark: Some(path),
+                            modified: stamp,
+                        });
+                }
+            }
+        }
+    }
+    let mut candidates: Vec<_> = candidates.into_values().collect();
+    candidates.retain(|candidate| {
+        candidate.worktree.is_some()
+            || candidate
+                .modified
+                .and_then(|stamp| now.duration_since(stamp).ok())
+                .is_some_and(|age| age >= DAY)
+    });
+    candidates.sort_by_key(|candidate| (candidate.worktree.is_none(), candidate.modified));
+    let first_mark_only = candidates.partition_point(|candidate| candidate.worktree.is_some());
+    let mark_only = &mut candidates[first_mark_only..];
+    if !mark_only.is_empty() {
+        let day = now
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            / DAY.as_secs();
+        // 古い OPEN の印が問い合わせ枠を占め続けないよう、日ごとに先頭をずらす。
+        let offset = (day % mark_only.len() as u64) as usize;
+        mark_only.rotate_left(offset);
+    }
+    Ok(candidates)
+}
+
+/// 古い worktree と印を調べ、消した path と理由を通知する。
 pub fn run(
     dirs: &Dirs,
     settings: &Cleanup,
@@ -209,20 +386,11 @@ pub fn run(
     mut report: impl FnMut(&Path, &str),
 ) -> Result<()> {
     let root = dirs.worktrees();
-    if !real_directory(&root)? || (settings.unused_days == 0 && !settings.closed) {
-        return Ok(());
-    }
-    let root = root.canonicalize()?;
-    let mut level = vec![root.clone()];
-    for _ in 0..4 {
-        let mut next = Vec::new();
-        for directory in level {
-            if real_directory(&directory)? {
-                next.extend(directories(&directory)?);
-            }
-        }
-        level = next;
-    }
+    let root = if real_directory(&root)? {
+        root.canonicalize()?
+    } else {
+        root
+    };
     let mut cleaner = Cleaner {
         dirs,
         settings,
@@ -232,21 +400,55 @@ pub fn run(
         now: options.now,
         dry_run: options.dry_run,
         queries: 0,
-        removed: 0,
+        removed_worktrees: 0,
+        removed_marks: 0,
+        removed_refs: 0,
     };
     let mut error = None;
-    for candidate in level {
-        if let Some(pr) = pr_at(&root, &candidate)
-            && let Err(failure) = cleaner.inspect(&root, &candidate, &pr, &mut report)
+    if settings.unused_days != 0 || settings.closed {
+        for candidate in candidates(dirs, &root, settings.closed && gh.is_some(), options.now)? {
+            if let Err(failure) = cleaner.inspect(&root, &candidate, &mut report)
+                && error.is_none()
+            {
+                error = Some(failure.context(candidate.pr.short()));
+            }
+        }
+    }
+    let repos = dirs.repos();
+    for repo in repository_dirs(&repos)? {
+        let Some(pr) = pr_in_repo(&repos, &repo, ".git", "1") else {
+            continue;
+        };
+        if let Err(failure) = cleaner.orphans(&pr, &mut report)
             && error.is_none()
         {
-            error = Some(failure.context(format!("{candidate:?}")));
+            error = Some(failure.context(pr.repo_arg()));
         }
     }
     if !options.dry_run {
-        runner.note(&format!("worktree の掃除 {} 件", cleaner.removed));
+        runner.note(&format!(
+            "掃除 worktree {} 件、印 {} 件、ref {} 件",
+            cleaner.removed_worktrees, cleaner.removed_marks, cleaner.removed_refs
+        ));
     }
     error.map_or(Ok(()), Err)
+}
+
+enum CleanupLock {
+    Held { _file: File },
+    Absent,
+    Busy,
+}
+
+fn existing_lock(path: &Path) -> Result<CleanupLock> {
+    match lock_file(path, false) {
+        Ok(file) if try_lock(&file)? && lock_matches(&file, path)? => {
+            Ok(CleanupLock::Held { _file: file })
+        }
+        Ok(_) => Ok(CleanupLock::Busy),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(CleanupLock::Absent),
+        Err(error) => Err(error.into()),
+    }
 }
 
 struct Cleaner<'a> {
@@ -258,95 +460,350 @@ struct Cleaner<'a> {
     now: SystemTime,
     dry_run: bool,
     queries: usize,
-    removed: usize,
+    removed_worktrees: usize,
+    removed_marks: usize,
+    removed_refs: usize,
 }
 
 impl Cleaner<'_> {
     fn inspect(
         &mut self,
         root: &Path,
-        path: &Path,
-        pr: &PrRef,
+        candidate: &Candidate,
         report: &mut impl FnMut(&Path, &str),
     ) -> Result<()> {
-        if checked_worktree(root, path)?.is_none() {
-            return Ok(());
-        }
-        let lock_name = lock_path(path);
-        let (lock, created) = if self.dry_run {
-            match lock_file(&lock_name, false) {
-                Ok(file) => (file, false),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e.into()),
+        let Candidate {
+            pr, worktree, mark, ..
+        } = candidate;
+        let path = match worktree {
+            Some(path) => {
+                if checked_worktree(root, path)?.is_none() {
+                    return Ok(());
+                }
+                path.clone()
             }
-        } else {
-            open_lock(&lock_name)?
+            None => {
+                let path = root
+                    .join(&pr.host)
+                    .join(&pr.owner)
+                    .join(&pr.repo)
+                    .join(format!("pr-{}", pr.number));
+                // 印だけの候補でも、worktree 側の親を symlink 経由で作らない。
+                if matches!(
+                    directory_state(root, path.parent().unwrap())?,
+                    DirectoryState::NotDirectory
+                ) || present(&path)?
+                {
+                    return Ok(());
+                }
+                path
+            }
         };
-        if !try_lock(&lock)? {
+        let lock_name = lock_path(&path);
+        let (lock, created) = match lock_file(&lock_name, false) {
+            Ok(file) => (Some(file), false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // 印だけの PR は問い合わせで対象と分かってから lock を作る。
+                if self.dry_run || worktree.is_none() {
+                    (None, false)
+                } else {
+                    let (file, created) = open_lock(&lock_name)?;
+                    (Some(file), created)
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if let Some(file) = &lock
+            && (!try_lock(file)? || !lock_matches(file, &lock_name)?)
+        {
             return Ok(());
         }
         if created {
-            lock.set_modified(self.now)?;
-            return Ok(());
+            lock.as_ref().unwrap().set_modified(self.now)?;
         }
-        let modified = lock.metadata()?.modified()?;
-        let age = self.now.duration_since(modified).unwrap_or_default();
-        if age < DAY {
-            return Ok(());
-        }
-        let reason = if self.settings.unused_days != 0
-            && age.as_secs() / DAY.as_secs() >= self.settings.unused_days
-        {
-            "長期間未使用"
-        } else if self.settings.closed
+        let lock_stamp = lock
+            .as_ref()
+            .map(|file| file.metadata()?.modified())
+            .transpose()?;
+        let age = lock_stamp
+            .and_then(|stamp| self.now.duration_since(stamp).ok())
+            .unwrap_or_default();
+        let unused = worktree.is_some()
+            && age >= DAY
+            && self.settings.unused_days != 0
+            && age.as_secs() / DAY.as_secs() >= self.settings.unused_days;
+        let closed = if self.settings.closed
+            && (worktree.is_none() || age >= DAY)
+            && ((!created && lock_stamp.is_some()) || mark.is_some())
             && self.queries < MAX_STATE_QUERIES
             && let Some(gh) = self.gh
         {
             self.queries += 1;
             // gh の応答を待つ間は、開く側を止めない。
-            lock.unlock()?;
-            let state = closed_state(self.runner, gh, pr);
-            if !try_lock(&lock)? || lock.metadata()?.modified()? != modified {
+            if let Some(file) = &lock {
+                file.unlock()?;
+            }
+            let state = closed_state(self.runner, gh, pr).ok().flatten();
+            if let Some(file) = &lock
+                && (!try_lock(file)?
+                    || !lock_matches(file, &lock_name)?
+                    || Some(file.metadata()?.modified()?) != lock_stamp)
+            {
                 return Ok(());
             }
-            match state {
-                Ok(Some(reason)) => reason,
-                _ => return Ok(()),
-            }
+            state
         } else {
-            return Ok(());
+            None
         };
-        let Some(real) = checked_worktree(root, path)? else {
-            return Ok(());
+        let reason = if unused {
+            Some("長期間未使用")
+        } else if worktree.is_some() && age >= DAY {
+            closed.as_ref().map(|state| state.reason)
+        } else {
+            None
         };
-        if self.dry_run {
-            report(&real, reason);
+        let expired = (lock_stamp.is_none() || age >= DAY)
+            && closed.and_then(|state| state.at).is_some_and(|at| {
+                self.now
+                    .duration_since(at)
+                    .is_ok_and(|age| age >= MARK_RETENTION)
+            });
+        if reason.is_none() && !expired {
+            return Ok(());
+        }
+        let new_lock = if lock.is_some() {
+            CleanupLock::Absent
+        } else if self.dry_run {
+            existing_lock(&lock_name)?
+        } else {
+            fs::create_dir_all(lock_name.parent().unwrap())?;
+            let (file, created) = open_lock(&lock_name)?;
+            if !created || !try_lock(&file)? || !lock_matches(&file, &lock_name)? {
+                return Ok(());
+            }
+            CleanupLock::Held { _file: file }
+        };
+        if matches!(new_lock, CleanupLock::Busy) || (worktree.is_none() && present(&path)?) {
             return Ok(());
         }
         let git_dir = Repo::path(self.dirs, pr);
-        // キャッシュの clone の代わりに symlink の先のリポジトリを操作しない。
         let has_clone = Repo::cache_exists(self.dirs, &git_dir)?;
-        let result = if has_clone {
-            let Some(_cache) = Repo::try_cache_lock(&git_dir)? else {
+        // 印の削除も、印付けと同じ順 (cache、印の lock) で握る。
+        let cache = if has_clone || expired {
+            self.cache_lock(&git_dir)?
+        } else {
+            CleanupLock::Absent
+        };
+        if matches!(cache, CleanupLock::Busy) {
+            if let Some(worktree) = worktree {
                 self.runner.note(&format!(
                     "キャッシュの clone は使用中。worktree の掃除は次回に回す {}",
-                    path.strip_prefix(root)?.display()
+                    worktree.strip_prefix(root)?.display()
                 ));
+            }
+            return Ok(());
+        }
+        let has_clone = !matches!(cache, CleanupLock::Absent) || self.dry_run;
+        let has_clone = has_clone && Repo::cache_exists(self.dirs, &git_dir)?;
+        if worktree.is_none()
+            && let Some(mark) = mark
+            && modified(mark)? != candidate.modified
+        {
+            return Ok(());
+        }
+        let real = if worktree.is_some() {
+            let Some(real) = checked_worktree(root, &path)? else {
                 return Ok(());
             };
-            Repo { git_dir }.remove_worktree(self.runner, self.git, &real)
+            Some(real)
         } else {
-            fs::remove_dir_all(&real).map_err(Into::into)
+            None
         };
-        if matches!(real.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-            self.removed += 1;
-            self.runner.note(&format!(
-                "worktree を削除 {}",
-                path.strip_prefix(root)?.display()
-            ));
+        if let (Some(reason), Some(real)) = (reason, real) {
+            if !self.dry_run {
+                if has_clone {
+                    Repo {
+                        git_dir: git_dir.clone(),
+                    }
+                    .remove_worktree(self.runner, self.git, &real)?;
+                } else {
+                    fs::remove_dir_all(&real)?;
+                }
+                self.removed_worktrees += 1;
+                self.runner.note(&format!(
+                    "worktree を削除 {}",
+                    path.strip_prefix(root)?.display()
+                ));
+            }
             report(&real, reason);
+            if has_clone {
+                self.remove_head_ref(pr, &git_dir, report)?;
+            }
         }
-        result
+        if expired {
+            self.expired(candidate, &lock_name, &git_dir, has_clone, report)?;
+        }
+        Ok(())
+    }
+
+    fn cache_lock(&self, git_dir: &Path) -> Result<CleanupLock> {
+        if self.dry_run {
+            return existing_lock(&Repo::cache_lock_path(git_dir)?);
+        }
+        Ok(match Repo::try_cache_lock(git_dir)? {
+            Some(file) => CleanupLock::Held { _file: file },
+            None => CleanupLock::Busy,
+        })
+    }
+
+    fn marked_heads(&self, pr: &PrRef) -> Result<HashSet<String>> {
+        let root = Marks::root(self.dirs);
+        let path = Marks::path(self.dirs, pr);
+        let mut heads = HashSet::new();
+        for (path, pr) in mark_files(&root, path.parent().unwrap())? {
+            if modified(&path)?.is_some() {
+                heads.extend(Marks::load(self.dirs, &pr)?.heads().map(str::to_owned));
+            }
+        }
+        Ok(heads)
+    }
+
+    fn refs(&self, git_dir: &Path, prefix: &str) -> Result<Vec<String>> {
+        let output = self
+            .runner
+            .run(&self.git.local("git for-each-ref", Some(git_dir)).args([
+                "for-each-ref",
+                "--format=%(refname)",
+                prefix,
+            ]))?;
+        Ok(String::from_utf8(output)?
+            .lines()
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn orphans(&mut self, pr: &PrRef, report: &mut impl FnMut(&Path, &str)) -> Result<()> {
+        let git_dir = Repo::path(self.dirs, pr);
+        if !Repo::cache_exists(self.dirs, &git_dir)? {
+            return Ok(());
+        }
+        let cache = self.cache_lock(&git_dir)?;
+        if matches!(cache, CleanupLock::Busy) || !Repo::cache_exists(self.dirs, &git_dir)? {
+            return Ok(());
+        }
+        let heads = match self.marked_heads(pr) {
+            Ok(heads) => heads,
+            Err(_) => {
+                self.runner
+                    .warn("見た印を読めないため ref の掃除を次回に回す");
+                return Ok(());
+            }
+        };
+        for reference in self.refs(&git_dir, MARK_REFS)? {
+            if let Some((number, head)) = reference
+                .strip_prefix(MARK_REFS)
+                .and_then(|name| name.strip_prefix("pr-"))
+                .and_then(|name| name.split_once('/'))
+                && number
+                    .parse::<u64>()
+                    .is_ok_and(|n| n > 0 && n.to_string() == number)
+                && is_oid(head)
+                && !heads.contains(head)
+            {
+                self.remove_ref(&git_dir, &reference, report)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn expired(
+        &mut self,
+        candidate: &Candidate,
+        worktree_lock: &Path,
+        git_dir: &Path,
+        has_clone: bool,
+        report: &mut impl FnMut(&Path, &str),
+    ) -> Result<()> {
+        const REASON: &str = "閉じて 30 日以上";
+        let pr = &candidate.pr;
+        let mark = Marks::path(self.dirs, pr);
+        if self.marked_heads(pr).is_err() {
+            self.runner
+                .warn("見た印を読めないため閉じた PR の印と ref の掃除を次回に回す");
+            return Ok(());
+        }
+        // worktree の lock とは置き場所が違う。
+        let mark_lock = lock_path(&mark);
+        let marks_lock = if !self.dry_run && modified(&mark)?.is_some() {
+            let (file, _) = open_lock(&mark_lock)?;
+            if !try_lock(&file)? || !lock_matches(&file, &mark_lock)? {
+                return Ok(());
+            }
+            CleanupLock::Held { _file: file }
+        } else {
+            existing_lock(&mark_lock)?
+        };
+        // cache の lock を取れなかった印付けも、印の lock を取ってから書く。
+        if matches!(marks_lock, CleanupLock::Busy)
+            || modified(&mark)?
+                .is_some_and(|stamp| self.now.duration_since(stamp).unwrap_or_default() < DAY)
+        {
+            return Ok(());
+        }
+        if has_clone && Repo::cache_exists(self.dirs, git_dir)? {
+            let prefix = format!("{MARK_REFS}pr-{}/", pr.number);
+            for reference in self.refs(git_dir, &prefix)? {
+                self.remove_ref(git_dir, &reference, report)?;
+            }
+            if candidate.worktree.is_none() {
+                self.remove_head_ref(pr, git_dir, report)?;
+            }
+        }
+        for path in [mark.as_path(), mark_lock.as_path(), worktree_lock] {
+            if modified(path)?.is_some() {
+                if !self.dry_run {
+                    fs::remove_file(path)?;
+                    if path == mark.as_path() {
+                        self.removed_marks += 1;
+                    }
+                }
+                report(path, REASON);
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_head_ref(
+        &mut self,
+        pr: &PrRef,
+        git_dir: &Path,
+        report: &mut impl FnMut(&Path, &str),
+    ) -> Result<()> {
+        let head = head_ref(pr.number);
+        if self.refs(git_dir, &head)?.contains(&head) {
+            self.remove_ref(git_dir, &head, report)?;
+        }
+        Ok(())
+    }
+
+    fn remove_ref(
+        &mut self,
+        git_dir: &Path,
+        reference: &str,
+        report: &mut impl FnMut(&Path, &str),
+    ) -> Result<()> {
+        if !self.dry_run {
+            self.runner
+                .run(&self.git.local("git update-ref", Some(git_dir)).args([
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    reference,
+                ]))?;
+            self.removed_refs += 1;
+        }
+        report(&git_dir.join(reference), "ref の掃除");
+        Ok(())
     }
 }
 
@@ -368,11 +825,10 @@ pub fn start(cx: std::sync::Arc<crate::session::Context>) {
                 },
                 |_, _| {},
             ) {
-                cx.runner
-                    .warn(&format!("worktree の掃除に失敗 ({error:#})"));
+                cx.runner.warn(&format!("掃除に失敗 ({error:#})"));
             }
         });
     if let Err(error) = thread {
-        runner.warn(&format!("worktree の掃除を開始できない ({error})"));
+        runner.warn(&format!("掃除を開始できない ({error})"));
     }
 }

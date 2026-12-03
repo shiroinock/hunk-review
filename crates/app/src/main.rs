@@ -2,7 +2,7 @@
 //!
 //!   hunk-review <PR> [--theme system|paper|ink]
 //!       <PR>: owner/repo#123, https://github.com/owner/repo/pull/123, or 123 inside a clone
-//!   hunk-review --clean [--dry-run]    古い worktree の掃除
+//!   hunk-review --clean [--dry-run]    古い worktree・印・ref の掃除
 //!   hunk-review <PR> --capture <dir>   PNGs of the window (feature capture), then quits
 //!       --capture-mark <file>:<hunk>   mark a hunk before capture (zero-based, repeatable)
 //!
