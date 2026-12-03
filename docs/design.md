@@ -437,6 +437,9 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 - **取れない場合の fetch の再試行**:PR を開くとき・読み込み直すときに、clone の中に無い head は、**1 つの窓(プロセス)の中で head ごとに 1 回だけ**取りに行く。失敗の記録は保存しない(次に窓を開いたとき 1 回また試す)。成功すれば ref ができるので、以降は clone の中で済む。
 - **`mergeBase` と読み手**:印の形は version 1 のまま、`mergeBase` は省ける項目。読み手が知らない項目を落とさないよう、`Mark` に `#[serde(flatten)] extra: BTreeMap<String, serde_json::Value>` を持たせ、書き戻しでも保つ。version は上げない。
 - **mergeBase から付けたときの head の hunk の作り直し**:「差分の取り方」と同じ呼び出し(`Repo::diff(mergeBase, 付けたときの head)`:範囲全体・`-M -U3`・利用者の設定を切る・attributes を読ませない)で hunk を作り、`Layout::build` と同じ key・occurrence の付け方にする(別の経路を作らない)。
+- **判定の読み口**: `interdiff::Review::detect(file, layout, marks, attempted)` は `Result<Detection>` を返す。`attempted` は窓の生存中に共有する `HashSet<String>`。
+  `Detection { changed, note, base_moved }` の `changed` は今の hunk 番号と新側の範囲、旧・新の全文と Layout、重なる interdiff の hunk 番号を持つ。
+  注の候補が複数あるときは `前回の版なし` を優先し、選んだ版のいずれかで merge-base が違えば `base_moved` を立てる。
 - **段 4 から回されたもの**:
   - worktree を掃除するときは取得用の `refs/hunk-review/pr/<番号>` も消し、次に開いたときの fetch で作り直す。印の head は `refs/hunk-review/marks/` で保つ。
   - `pr-<番号>.lock` は、閉じた PR の掃除(30 日)で、worktree・印のファイルと一緒に消す。
