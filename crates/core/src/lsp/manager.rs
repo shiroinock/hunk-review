@@ -6,13 +6,14 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use lsp_types::{FileEvent, Uri};
+use lsp_types::{FileEvent, Position, Uri};
 use serde_json::{Value, json};
 
-use super::client::Client;
+use super::client::{Client, utf8_to_utf16};
 use super::deps::{
     TYPESCRIPT_SDK_DIRS, ensure_node_modules, ensure_node_modules_with, environment,
 };
+use super::hover::{HoverInfo, HoverPosition};
 use super::target::{Target, classify, file_uri};
 use super::trust::{Reason, Transition, Trust, TrustInput, decide, transition};
 use crate::config::{Config, Dirs, Lsp};
@@ -240,6 +241,63 @@ impl LspManager {
         };
         let reply = server.client.definition(uri, line, utf16_character)?;
         classify(reply, &self.worktree, &self.changed_paths)
+    }
+
+    /// Queries hover at a worktree-relative position. Only explicit requests may start a server.
+    /// The timeout applies to the hover request itself, after any server startup.
+    pub fn hover(
+        &mut self,
+        path: impl AsRef<Path>,
+        position: HoverPosition,
+        start: bool,
+        timeout: Duration,
+        mut cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<HoverInfo>> {
+        let path = path.as_ref();
+        let Some((language, id)) = language_id(path) else {
+            return Ok(None);
+        };
+        if cancelled() || (language == Language::Ruby && self.trust != Trust::Trusted) {
+            return Ok(None);
+        }
+        if !start {
+            let Slot::Running(server) = self.slot_mut(language) else {
+                return Ok(None);
+            };
+            // An explicit open or jump must refresh dependencies after checkout.
+            if server.refresh_dependencies || !server.client.is_running() {
+                return Ok(None);
+            }
+        }
+        let document = read_document(&self.worktree, path)?;
+        // A final newline creates a last, empty line in a text document.
+        let Some(character) = document
+            .text
+            .split('\n')
+            .nth(position.line as usize)
+            .and_then(|line| utf8_to_utf16(line.strip_suffix('\r').unwrap_or(line), position.byte))
+        else {
+            return Ok(None);
+        };
+        if cancelled() {
+            return Ok(None);
+        }
+        let server = if start {
+            self.server(language)?
+        } else {
+            let Slot::Running(server) = self.slot_mut(language) else {
+                unreachable!("checked the ready server above");
+            };
+            server
+        };
+        let uri = document.uri.clone();
+        server.open(path, id, document)?;
+        server.client.hover(
+            uri,
+            Position::new(position.line, character),
+            timeout,
+            &mut cancelled,
+        )
     }
 
     /// Opens a worktree-relative document in its language server.

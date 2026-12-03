@@ -3,11 +3,12 @@
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use hunk_review_core::config::{Config, Dirs};
 use hunk_review_core::lsp::{
-    FileChangeType, FileEvent, Language, LspManager, Reason, Status, Target, Transition,
-    TrustInput, file_uri,
+    FileChangeType, FileEvent, HoverInfo, HoverPosition, Language, LspManager, Reason, Status,
+    Target, Transition, TrustInput, file_uri,
 };
 use hunk_review_core::proc::Runner;
 use serde_json::{Value, json};
@@ -97,6 +98,18 @@ impl Fixture {
     }
 
     fn server(&self, name: &str, target: Option<&str>, before: &str, on_first_definition: &str) {
+        self.server_with_hover(name, target, before, on_first_definition, ":", ":");
+    }
+
+    fn server_with_hover(
+        &self,
+        name: &str,
+        target: Option<&str>,
+        before: &str,
+        on_first_definition: &str,
+        on_hover: &str,
+        on_cancel: &str,
+    ) {
         let response = target.map_or(Value::Null, |target| {
             json!({
                 "uri": url::Url::from_file_path(self.worktree.join(target)).unwrap().as_str(),
@@ -115,6 +128,7 @@ send() {{
   printf 'Content-Length: %s\r\n\r\n%s' "${{#1}}" "$1"
 }}
 definitions=0
+hovers=0
 cr=$(printf '\r')
 while IFS= read -r header; do
   case "$header" in
@@ -142,6 +156,13 @@ while IFS= read -r header; do
       result={result}
       send "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}}"
       ;;
+    *'"method":"textDocument/hover"'*)
+      hovers=$((hovers + 1))
+      {on_hover}
+      ;;
+    *'"method":"$/cancelRequest"'*)
+      {on_cancel}
+      ;;
     *'"method":"shutdown"'*)
       send "{{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":null}}"
       ;;
@@ -158,6 +179,148 @@ done
 
 fn quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
+}
+
+#[test]
+fn hover_reads_lsp_contents_and_only_explicit_requests_start_servers() {
+    let f = Fixture::new();
+    f.write("a.rb", "あ😀abc\n");
+    f.server_with_hover(
+        "ruby-lsp",
+        None,
+        "",
+        ":",
+        r#"
+case "$hovers" in
+  1) result='{"contents":{"kind":"markdown","value":"  **hello**\n"}}';;
+  2) result='{"contents":{"kind":"plaintext","value":"  **literal**  "}}';;
+  3) result='{"contents":"  description\n"}';;
+  4) result='{"contents":{"language":"ruby","value":"def f\nend"}}';;
+  5) result='{"contents":["document",{"language":"ruby","value":"f"},"  "]}';;
+  6) result='{"contents":[{"language":"ruby","value":"  "},"\n"]}';;
+  *) result=null;;
+esac
+send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+"#,
+        ":",
+    );
+    let mut manager = f.manager(&f.input(true, false, &[]));
+    let position = HoverPosition {
+        line: 0,
+        byte: "あ😀".len(),
+    };
+    let timeout = Duration::from_secs(2);
+    assert_eq!(
+        manager
+            .hover("a.rb", position, false, timeout, || false)
+            .unwrap(),
+        None
+    );
+    assert!(!f.log_path("ruby-lsp").exists());
+    for (index, (text, plain)) in [
+        ("**hello**", false),
+        ("**literal**", true),
+        ("description", false),
+        ("```ruby\ndef f\nend\n```", false),
+        ("document\n\n```ruby\nf\n```", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            manager
+                .hover("a.rb", position, index == 0, timeout, || false)
+                .unwrap(),
+            Some(HoverInfo {
+                markdown: text.into(),
+                plain
+            }),
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            manager
+                .hover("a.rb", position, false, timeout, || false)
+                .unwrap(),
+            None
+        );
+    }
+    drop(manager);
+    let log = fs::read_to_string(f.log_path("ruby-lsp")).unwrap();
+    let mut requests = log
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|packet| packet["method"] == "textDocument/hover");
+    assert!(requests.all(|packet| packet["params"]["position"] == json!({"line":0,"character":3})));
+}
+
+#[test]
+fn hover_cancels_timeouts_and_external_cancellation_and_discards_late_replies() {
+    let f = Fixture::new();
+    f.write("a.rb", "ruby\n");
+    f.server_with_hover(
+        "ruby-lsp",
+        None,
+        "",
+        ":",
+        r#"
+if [ "$hovers" -gt 2 ]; then
+  send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"contents\":\"fresh\"}}"
+fi
+"#,
+        r#"send "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"contents\":\"stale\"}}""#,
+    );
+    let mut manager = f.manager(&f.input(true, false, &[]));
+    let position = HoverPosition { line: 0, byte: 0 };
+    manager.did_open("a.rb").unwrap();
+    let error = manager
+        .hover("a.rb", position, false, Duration::from_millis(50), || false)
+        .unwrap_err();
+    assert!(error.to_string().contains("時間切れ"));
+
+    let log_path = f.log_path("ruby-lsp");
+    let timeout = Duration::from_secs(2);
+    let is_on_wire = || {
+        fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .matches(r#""method":"textDocument/hover""#)
+            .count()
+            >= 2
+    };
+    assert_eq!(
+        manager
+            .hover("a.rb", position, false, timeout, is_on_wire)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        manager
+            .hover("a.rb", position, false, timeout, || false)
+            .unwrap(),
+        Some(HoverInfo {
+            markdown: "fresh".into(),
+            plain: false
+        }),
+    );
+    drop(manager);
+    let log = fs::read_to_string(log_path).unwrap();
+    let packets: Vec<Value> = log
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect();
+    let ids: Vec<_> = packets
+        .iter()
+        .filter(|packet| packet["method"] == "textDocument/hover")
+        .take(2)
+        .map(|packet| &packet["id"])
+        .collect();
+    let cancelled: Vec<_> = packets
+        .iter()
+        .filter(|packet| packet["method"] == "$/cancelRequest")
+        .map(|packet| &packet["params"]["id"])
+        .collect();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(cancelled, ids);
 }
 
 #[test]

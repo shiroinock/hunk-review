@@ -1,7 +1,9 @@
 //! The window: the PR's files on the left (lievre's FileList), the open files as tabs (Tabs),
 //! and the selected file's whole diff on the right, in one or two columns.
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -15,6 +17,7 @@ use hunk_review_core::marks::{MarkTarget, Marks, Progress};
 use hunk_review_core::pr::PrRef;
 use hunk_review_core::repo::MissingAlternate;
 use hunk_review_core::session::{self, Context as Session, FileView, Opened};
+use lievre_gpui::core::code::Position;
 use lievre_gpui::core::diff::{FileDiff, Hunk, Kind, Row, SplitRow};
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{space, text, weight};
@@ -38,7 +41,11 @@ use crate::review_progress::{
 use crate::scroll_anchor::ScrollAnchor;
 
 mod definition;
-use definition::{OutsideTab, PrScroll, Press, QueuedLsp, invalidate_on_tab_change};
+mod hover;
+mod keys;
+use definition::{OutsideTab, PrJump, PrScroll, QueuedLsp, invalidate_on_tab_change};
+use hover::{KeyHover, PointerHover, diff_hover_position};
+use keys::{Cursor, Key, Navigation};
 
 #[derive(Clone)]
 pub enum DiffView {
@@ -143,14 +150,14 @@ fn split_top_to_diff_row(rows: &[SplitRow], top: usize) -> usize {
 fn unified_viewed(event: &UnifiedDiffEvent) -> Option<(usize, bool)> {
     match *event {
         UnifiedDiffEvent::Viewed { hunk, viewed } => Some((hunk, viewed)),
-        UnifiedDiffEvent::Pressed { .. } => None,
+        _ => None,
     }
 }
 
 fn split_viewed(event: &SplitDiffEvent) -> Option<(usize, bool)> {
     match *event {
         SplitDiffEvent::Viewed { hunk, viewed } => Some((hunk, viewed)),
-        SplitDiffEvent::Pressed { .. } => None,
+        _ => None,
     }
 }
 
@@ -181,7 +188,8 @@ pub struct Ready {
     pub files: HashMap<usize, FileState>,
     outside: Vec<OutsideTab>,
     selected_outside: Option<PathBuf>,
-    jump_scroll: HashMap<usize, PrScroll>,
+    jump_scroll: HashMap<usize, PrJump>,
+    navigation: HashMap<usize, Navigation>,
     scroll_anchors: HashMap<Vec<u8>, Arc<ScrollAnchor>>,
     progress: Vec<FileProgress>,
     scanning: bool,
@@ -226,6 +234,19 @@ impl Ready {
         self.progress[index].refresh(&self.opened.files[index].path(), self.marks.as_ref());
     }
 
+    fn tab_order(&self) -> Vec<TabId> {
+        self.tabs
+            .iter()
+            .copied()
+            .map(TabId::Pr)
+            .chain(
+                self.outside
+                    .iter()
+                    .map(|tab| TabId::Outside(tab.path.clone())),
+            )
+            .collect()
+    }
+
     fn total(&self) -> Progress {
         self.progress.iter().filter_map(|file| file.count).fold(
             Progress::default(),
@@ -258,8 +279,15 @@ pub struct Review {
     lsp_enabled: bool,
     queued_lsp: Vec<QueuedLsp>,
     request_id: Arc<AtomicU64>,
+    pending_definition: Option<u64>,
+    hover: PointerHover,
+    key_hover: KeyHover,
+    focus: Option<(gpui::FocusHandle, Subscription)>,
+    body_height: Rc<Cell<gpui::Pixels>>,
     checkout_trust: Arc<CheckoutTrust>,
-    presses: HashMap<TabId, Press>,
+    cursors: HashMap<TabId, Cursor>,
+    pressed_caret: Option<TabId>,
+    deferred_navigation: Option<keys::Command>,
     history: JumpHistory,
     note: Option<BannerSpec>,
     confirm_trust: bool,
@@ -281,6 +309,7 @@ enum Loaded {
         /// Syntax colors of base and of head, by line.
         spans: Option<SyntaxSpans>,
         top: Option<usize>,
+        caret: Option<Position>,
     },
 }
 
@@ -361,7 +390,13 @@ impl Review {
         lsp_enabled: bool,
         cx: &mut Context<Self>,
     ) -> Self {
-        let this = Self {
+        let this = Self::unloaded(session, pr, lsp_enabled);
+        this.load(cx);
+        this
+    }
+
+    fn unloaded(session: Arc<Session>, pr: PrRef, lsp_enabled: bool) -> Self {
+        Self {
             mode: diff_mode::load(&session.dirs.state.join("diff-mode")),
             session,
             pr,
@@ -375,16 +410,21 @@ impl Review {
             lsp_enabled,
             queued_lsp: Vec::new(),
             request_id: Arc::new(AtomicU64::new(0)),
+            pending_definition: None,
+            hover: PointerHover::default(),
+            key_hover: KeyHover::default(),
+            focus: None,
+            body_height: Rc::default(),
             checkout_trust: Arc::new(CheckoutTrust::default()),
-            presses: HashMap::new(),
+            cursors: HashMap::new(),
+            pressed_caret: None,
+            deferred_navigation: None,
             history: JumpHistory::default(),
             note: None,
             confirm_trust: false,
             trust_save_failed: false,
             timings: Vec::new(),
-        };
-        this.load(cx);
-        this
+        }
     }
 
     fn load(&self, cx: &mut Context<Self>) {
@@ -448,7 +488,7 @@ impl Review {
                         }
                         this.checkout_trust.clear();
                         this.history.reload();
-                        this.presses.clear();
+                        this.pressed_caret = None;
                         this.confirm_trust = false;
                         this.note = None;
                         let (tabs, selected, scroll_anchors) = match &mut this.state {
@@ -475,6 +515,27 @@ impl Review {
                                     ready.selected,
                                 );
                                 let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
+                                this.cursors = std::mem::take(&mut this.cursors)
+                                    .into_iter()
+                                    .filter_map(|(tab, mut cursor)| {
+                                        let TabId::Pr(old) = tab else { return None };
+                                        let new = *by_path
+                                            .get(ready.opened.files.get(old)?.raw.path())?;
+                                        if let Some(FileState::Shown { view, .. }) =
+                                            ready.files.get(&old)
+                                        {
+                                            let rows = view.diff(cx);
+                                            cursor.anchor = u32::try_from(cursor.position.line)
+                                                .ok()
+                                                .and_then(|line| line.checked_add(1))
+                                                .and_then(|line| rows.row_of_new(line))
+                                                .map(|row| {
+                                                    Arc::new(ScrollAnchor::new(&rows.rows, row))
+                                                });
+                                        }
+                                        Some((TabId::Pr(new), cursor))
+                                    })
+                                    .collect();
                                 (tabs, selected, scroll_anchors)
                             }
                             _ => {
@@ -507,6 +568,7 @@ impl Review {
                             outside: Vec::new(),
                             selected_outside: None,
                             jump_scroll: HashMap::new(),
+                            navigation: HashMap::new(),
                             scroll_anchors,
                             progress,
                             scanning: !order.is_empty(),
@@ -597,6 +659,7 @@ impl Review {
                     && this.generation == generation
                 {
                     ready.scanning = false;
+                    this.resume_navigation(cx);
                     cx.notify();
                 }
             })
@@ -610,7 +673,9 @@ impl Review {
             self.reloading = true;
             self.reload_error = None;
             self.request_id.fetch_add(1, Ordering::AcqRel);
+            self.deferred_navigation = None;
             self.clear_note(cx);
+            self.clear_all_hover(cx);
             self.load(cx);
             cx.notify();
         }
@@ -620,10 +685,9 @@ impl Review {
         if self.mode == mode {
             return;
         }
+        self.clear_all_hover(cx);
         self.mode = mode;
         self.view_generation += 1;
-        self.presses
-            .retain(|tab, _| matches!(tab, TabId::Outside(_)));
         let path = self.session.dirs.state.join("diff-mode");
         if let Err(e) = diff_mode::save(&path, mode) {
             eprintln!("見せ方の保存失敗 ({}): {e}", path.display());
@@ -645,6 +709,8 @@ impl Review {
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
         self.clear_note(cx);
+        self.clear_all_hover(cx);
+        self.deferred_navigation = None;
         let State::Ready(ready) = &mut self.state else {
             return;
         };
@@ -659,6 +725,7 @@ impl Review {
         ready.selected_outside = None;
         cx.notify();
         if ready.files.contains_key(&index) {
+            self.prepare_pr_cursor(index, None, cx);
             self.did_open_pr(index);
             return;
         }
@@ -667,6 +734,10 @@ impl Review {
             .scroll_anchors
             .get(ready.opened.files[index].raw.path())
             .cloned();
+        let caret_anchor = self
+            .cursors
+            .get(&TabId::Pr(index))
+            .and_then(|cursor| Some((cursor.anchor.clone()?, cursor.position.column)));
         let opened = ready.opened.clone();
         let session = self.session.clone();
         let generation = self.generation;
@@ -686,6 +757,8 @@ impl Review {
                 } => {
                     let diff = file_diff(&layout, &old, &new);
                     let top = anchor.map(|anchor| anchor.restore(&diff.rows));
+                    let caret = caret_anchor
+                        .and_then(|(anchor, byte)| keys::restore_pr_caret(&diff, &anchor, byte));
                     let spans = (!long_lines)
                         .then(|| Language::from_path(&change.path()))
                         .flatten()
@@ -701,6 +774,7 @@ impl Review {
                         hunks: layout.hunks,
                         spans,
                         top,
+                        caret,
                     }
                 }
             })
@@ -726,13 +800,17 @@ impl Review {
                         hunks,
                         spans,
                         top,
+                        caret,
                     }) => {
                         ready.resolve_hunks(index, Hunks::Known(hunks));
                         ready
                             .scroll_anchors
                             .remove(ready.opened.files[index].raw.path());
+                        if let Some(caret) = caret {
+                            this.cursors.insert(TabId::Pr(index), Cursor::new(caret));
+                        }
                         let viewed = ready.viewed(index);
-                        let top = jump_scroll.and_then(|scroll| scroll.row(&diff)).or(top);
+                        let top = jump_scroll.and_then(|jump| jump.scroll.row(&diff)).or(top);
                         let save_viewed =
                             move |this: &mut Self,
                                   mark: Option<(usize, bool)>,
@@ -759,7 +837,7 @@ impl Review {
                                     view
                                 });
                                 let subscription =
-                                    cx.subscribe(&view, move |this, view, event, cx| {
+                                    cx.subscribe(&view, move |this, _, event, cx| {
                                         if this.generation != generation
                                             || this.view_generation != view_generation
                                         {
@@ -772,19 +850,13 @@ impl Review {
                                             ..
                                         } = event
                                         {
-                                            let press =
-                                                jump::head_line(false, *new).and_then(|line| {
-                                                    let text = &view
-                                                        .read(cx)
-                                                        .diff()
-                                                        .rows
-                                                        .get(position.line)?
-                                                        .text;
-                                                    Press::new(line, position.column, text)
-                                                });
-                                            this.record_press(
+                                            let caret = jump::head_line(false, *new).map(|line| {
+                                                Position::new(line as usize, position.column)
+                                            });
+                                            this.pr_caret_pressed(
                                                 TabId::Pr(index),
-                                                press,
+                                                *position,
+                                                caret,
                                                 jump::jumps_on_press(
                                                     modifiers.secondary(cx),
                                                     false,
@@ -792,6 +864,21 @@ impl Review {
                                                 ),
                                                 cx,
                                             );
+                                        } else if let UnifiedDiffEvent::Hovered {
+                                            position,
+                                            new,
+                                            point,
+                                            ..
+                                        } = event
+                                        {
+                                            this.hover_at(
+                                                &TabId::Pr(index),
+                                                diff_hover_position(false, *new, position.column),
+                                                *point,
+                                                cx,
+                                            );
+                                        } else if matches!(event, UnifiedDiffEvent::HoverEnded) {
+                                            this.hover_ended(&TabId::Pr(index), cx);
                                         } else {
                                             save_viewed(this, unified_viewed(event), cx);
                                         }
@@ -812,7 +899,7 @@ impl Review {
                                     view
                                 });
                                 let subscription =
-                                    cx.subscribe(&view, move |this, view, event, cx| {
+                                    cx.subscribe(&view, move |this, _, event, cx| {
                                         if this.generation != generation
                                             || this.view_generation != view_generation
                                         {
@@ -827,19 +914,13 @@ impl Review {
                                         } = event
                                         {
                                             let left = *side == Side::Left;
-                                            let press =
-                                                jump::head_line(left, *new).and_then(|line| {
-                                                    let text = &view
-                                                        .read(cx)
-                                                        .diff()
-                                                        .rows
-                                                        .get(position.line)?
-                                                        .text;
-                                                    Press::new(line, position.column, text)
-                                                });
-                                            this.record_press(
+                                            let caret = jump::head_line(left, *new).map(|line| {
+                                                Position::new(line as usize, position.column)
+                                            });
+                                            this.pr_caret_pressed(
                                                 TabId::Pr(index),
-                                                press,
+                                                *position,
+                                                caret,
                                                 jump::jumps_on_press(
                                                     modifiers.secondary(cx),
                                                     left,
@@ -847,6 +928,26 @@ impl Review {
                                                 ),
                                                 cx,
                                             );
+                                        } else if let SplitDiffEvent::Hovered {
+                                            side,
+                                            position,
+                                            new,
+                                            point,
+                                            ..
+                                        } = event
+                                        {
+                                            this.hover_at(
+                                                &TabId::Pr(index),
+                                                diff_hover_position(
+                                                    *side == Side::Left,
+                                                    *new,
+                                                    position.column,
+                                                ),
+                                                *point,
+                                                cx,
+                                            );
+                                        } else if matches!(event, SplitDiffEvent::HoverEnded) {
+                                            this.hover_ended(&TabId::Pr(index), cx);
                                         } else {
                                             save_viewed(this, split_viewed(event), cx);
                                         }
@@ -862,8 +963,11 @@ impl Review {
                 };
                 let path = ready.opened.files[index].path();
                 ready.files.insert(index, state);
-                if ready.active_tab() == Some(TabId::Pr(index)) {
+                let active = ready.active_tab() == Some(TabId::Pr(index));
+                this.prepare_pr_cursor(index, jump_scroll, cx);
+                if active {
                     this.did_open_pr(index);
+                    this.resume_navigation(cx);
                 }
                 this.timings.push((path, start.elapsed()));
                 cx.notify();
@@ -1155,18 +1259,7 @@ impl Review {
             let item = Tab::new(ready.outside_tab_name(&tab.path)).badge("PR 外");
             if i == 0 { item.group_start() } else { item }
         }));
-        let order: Vec<_> = ready
-            .tabs
-            .iter()
-            .copied()
-            .map(TabId::Pr)
-            .chain(
-                ready
-                    .outside
-                    .iter()
-                    .map(|tab| TabId::Outside(tab.path.clone())),
-            )
-            .collect();
+        let order = ready.tab_order();
         let selected = ready
             .active_tab()
             .and_then(|active| order.iter().position(|t| *t == active))
@@ -1225,26 +1318,59 @@ fn file_name(path: &str) -> String {
 }
 
 impl Render for Review {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focus, _) = self.focus.get_or_insert_with(|| {
+            let focus = cx.focus_handle();
+            window.focus(&focus, cx);
+            let fallback = focus.clone();
+            let subscription = cx.on_focus_lost(window, move |_, window, cx| {
+                window.focus(&fallback, cx);
+            });
+            (focus, subscription)
+        });
+        let focus = focus.clone();
         let p = *cx.palette();
         let root = div()
             .size_full()
+            .track_focus(&focus)
             .flex()
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.clear_note(cx)))
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
+                this.pressed_caret = None;
                 this.clear_note(cx);
-                let key = &event.keystroke;
-                if key.key == "f12" && !key.modifiers.modified() {
-                    this.definition_at_press(cx);
-                    cx.stop_propagation();
-                } else if key.key == "-"
-                    && key.modifiers
-                        == (gpui::Modifiers {
-                            control: true,
-                            ..Default::default()
-                        })
+                this.clear_all_hover(cx);
+            }))
+            .on_modifiers_changed(cx.listener(
+                |this, event: &gpui::ModifiersChangedEvent, _, cx| {
+                    this.hover_modifiers(event.modifiers.secondary(cx), cx);
+                },
+            ))
+            .capture_action(
+                cx.listener(|this, _: &lievre_gpui::ui::code_view::Copy, _, cx| {
+                    this.clear_note(cx);
+                    this.clear_all_hover(cx);
+                    if this.caret_is_selection(cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .capture_action(cx.listener(
+                |this, _: &lievre_gpui::ui::code_view::SelectAll, _, cx| {
+                    this.clear_note(cx);
+                    this.clear_all_hover(cx);
+                },
+            ))
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                let stroke = &event.keystroke;
+                let state = this.key_state();
+                if state.typing {
+                    return;
+                }
+                this.clear_note(cx);
+                this.clear_all_hover(cx);
+                if let Some(command) =
+                    keys::resolve(Key::from(stroke.key.as_str()), stroke.modifiers, state)
                 {
-                    this.go_back(cx);
+                    this.run_command(command, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -1281,21 +1407,37 @@ impl Render for Review {
                 let body = self.body(ready, cx);
                 let banner = self.note.clone().or_else(|| ready.outside_banner());
                 let status = self.lsp_status(ready, cx);
-                root.child(list).child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S3))
-                        .p(px(space::S4))
-                        .child(header)
-                        .child(tabs)
-                        .children(banner.map(|spec| self.banner_element(&spec, cx)))
-                        .child(div().flex_1().min_h_0().child(body))
-                        .child(status),
-                )
+                root.child(list)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(space::S3))
+                                    .p(px(space::S4))
+                                    .child(header)
+                                    .child(tabs)
+                                    .children(banner.map(|spec| self.banner_element(&spec, cx)))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .min_h_0()
+                                            .child(body)
+                                            .child(self.hover_input(cx)),
+                                    ),
+                            )
+                            .child(status),
+                    )
+                    .children(self.hover_element(cx))
             }
         }
     }

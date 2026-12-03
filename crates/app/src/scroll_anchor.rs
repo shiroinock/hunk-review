@@ -32,6 +32,10 @@ impl ScrollAnchor {
             return 0;
         }
 
+        self.restore_position(rows)
+    }
+
+    pub fn restore_position(&self, rows: &[Row]) -> usize {
         let mut positions: HashMap<&str, Vec<usize>> = self
             .lines
             .iter()

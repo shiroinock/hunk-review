@@ -180,7 +180,7 @@ hunk-review(バイナリ)
 │  lib/x.rb    │ ┃      21 +   new2                                    │ ← 溝(hunk の高さいっぱい)
 │              │    30  32     end                                     │
 │ 見た 3/11     ├──────────────────────────────────────────────────────┤
-│ ▓▓▓░░░░░░░   │ ruby-lsp ✓ · ts-ls off · 3f9c2e1 · ⌃- 戻る             │ ← 下の帯
+│ ▓▓▓░░░░░░░   │ ruby-lsp ✓ · ts-ls off · F12 定義 · ⌃- 戻る            │ ← 下の帯
 └──────────────┴──────────────────────────────────────────────────────┘
 ```
 
@@ -189,7 +189,7 @@ hunk-review(バイナリ)
 - **PR のファイルのタブ**:ファイルの全文を出し、変わった所を差分で見せる(hunk の外の行もたたまない)。見せ方は1列と左右を切り替えられる(下の「差分の見せ方」)。見た印は、hunk の上に行を差し込まず、hunk の左の溝に出す(下の「hunk の溝」)。`@@` の範囲の行は出さない。lievre の CodeView の上に DiffLine・DiffHunk(左右なら DiffSplit)を載せる。
 - **PR の外のタブ**:言語サーバーが返した worktree 内のファイルを開く。全文を lievre の CodeView で読む。上に短い帯 `PR 外 · verify! から [戻る]` を置く。見た印は付けない。
 - **定義へのジャンプ**:⌘(linux は Ctrl)を押しながらクリック、または F12。行き先が PR のファイルならそのタブを開いて行へ送り、PR の外なら PR の外のタブを開く。⌃- でジャンプ元へ戻る(戻る先は履歴で持つ)。
-- **下の帯**:言語サーバーの状態(`ruby-lsp ✓`・`ts-ls off`)、いま読んでいる head、キーの手引き。
+- **下の帯**:言語サーバーの状態(`ruby-lsp ✓`・`ts-ls off`)、キーの手引き(head は上のヘッダーに出す)。
 - **キー**:j/k で次・前の hunk、Space で見たの切り替え、`v` で1列と左右の切り替えなど(一覧は「段 4 で決めたこと」)。
 
 ### 差分の見せ方:1列と左右
@@ -226,7 +226,7 @@ hunk-review(バイナリ)
 - **sticky**:hunk を縦に流して上端が画面の外に出ても、チェックボックスと `+` は画面の上端に貼りつく。hunk の下端が来たら、hunk の中に収まるように一緒に押し上げる(次の hunk の操作と重ならない)。
 - **見た hunk**:チェックが入った hunk は、帯の地を選択の面(`selected`)にし、帯の左端に強調色(`accent`)の線を引く。見ていない hunk の帯は `surface-sunken` の地にする。チェックボックスの枠は、帯の地の上で 3:1(UI の部品の基準)を守る。色だけに頼らず、チェックの有無でも分かる。
 - **範囲**:`@@ -20,4 +20,6 @@` は画面に出さない。チェックボックスの読み上げの名前(例:`見た: 20〜23 行 → 20〜25 行`)と、帯に重ねたときのツールチップ(`@@ -20,4 +20,6 @@`)だけで出す。どちらも hunk の範囲(文脈の行を含む)から作る。
-- **キー**:Space(hunk の中にいるとき)でその hunk の見たを切り替える。Tab で溝のチェックボックスと `+` に移れる。
+- **キー**:Space で、いまの hunk(「段 4 で決めたこと」の「いまの hunk」。最初の hunk より上にいるときは最初の hunk)の見たを切り替える。溝のチェックボックスと `+` へ Tab で移るのは、コメントを入れる段 5 から(段 4 では Tab は何もしない。「段 4 で決めたこと」)。
 
 GPUI での sticky の作り方:
 
@@ -310,7 +310,8 @@ theme = "system"   # "system"(既定)・"paper"・"ink"
 | L3 | コードの色分けのトークン | tree-sitter の capture(`keyword`・`string`・`function` など)ごとの色。`paper`・`ink` の両方で AA を満たす。tree-sitter で capture を取って L0 の字の色に写すところまでを lievre に置く | `tree-sitter`・`tree-sitter-highlight`(gpui の外) |
 | L4 | 開いたファイルのタブ(FileTab) | ファイル名、進み(`1/3`・済)、PR の外の印、グループの区切り | `div` |
 | L5 | 左の帯のファイルの行(FileListItem) | ファイル名、ディレクトリ、進み、選んでいる状態。グループの見出しと、全体の進みの棒 | `div`、`uniform_list` |
-| L6 | 下の帯(StatusBar) | 名前と記号の状態(`ruby-lsp ✓`・`ts-ls off`)、head、キーの手引きを横に並べる。文は入れない | `div` |
+| L6 | 下の帯(StatusBar) | 名前と記号の状態(`ruby-lsp ✓`・`ts-ls off`)、キーの手引きを横に並べる。文は入れない | `div` |
+| L11 | 浮き出し(Popover)と最小の Markdown(MarkdownText)、位置の hover のイベント | 段 4 の hover 用。窓の座標の点のそばに出す面、段落・フェンスのコード・行の中のコード・箇条書き・見出し・水平線だけの Markdown、CodeView と差分の部品(1列は `UnifiedDiff`、左右は L8)が出す `Hovered`・`HoverEnded` | `deferred`・`anchored`、`div` |
 | L7 | 知らせの帯(Banner) | 短い印と語(`PR 外 · verify! から`)と、`戻る` の口 | `div`、Button |
 
 lievre の `tokens.json` に足すトークン(Paper と Ink の両方に):
@@ -346,8 +347,8 @@ lievre の GPUI 版が別のリポジトリ(または lievre の中の Rust の 
 - 取り方:`git fetch origin +refs/heads/<base の名前>:refs/hunk-review/base/<base の名前> +refs/pull/<番号>/head:refs/hunk-review/pr/<番号>`。行き先のある refspec で取り、head の commit を ref で残す(gc で消えない)。フォークからの PR でも `refs/pull/<番号>/head` で取れる。
 - merge-base と worktree には、gh から取った `baseRefOid`・`headRefOid` を使う(取った ref がその commit を含むことを確かめる)。
 - push があったら:読み込み直すで fetch し、`LspManager::retrust` を呼んで新しい head の信頼を判定し、信頼が外れたら先に言語サーバーを止める(「8. LSP」の信頼の条件)。そのあと worktree を新しい head に `git checkout --detach` し、成功したら同じ入力で `LspManager::commit_retrust` を呼ぶ。言語サーバーには、変わったファイルを `didChangeWatchedFiles` で知らせ、開いている文書のうち中身が変わったものは `didClose`・`didOpen` で送り直す(足りなければ起こし直す)。
-- ユーザーの手元の clone には触らない。手元の clone を使いたいとき(大きいリポジトリで取り直しを省きたいとき)は、設定でその clone を指し、そこから worktree を切る(後の段)。
-- 古い worktree は、PR が閉じたら(または 30 日使わなければ)消す。`git worktree prune` も流す。
+- ユーザーの手元の clone には書かない。手元の clone を使いたいとき(大きいリポジトリで取り直しを省きたいとき)は、設定でその clone を指し、object だけを借りる(キャッシュの clone の `objects/info/alternates`。worktree は手元の clone から切らない。「段 4 で決めたこと」の「手元の clone を使う設定」)。
+- 古い worktree は、使わなくなったら消す(条件は「段 4 で決めたこと」の「古い worktree の掃除」:`unused_days`(既定 30)日使わない、または閉じた・マージした PR を 1 日以上使っていない)。`git worktree prune` も流す。
 
 ### 差分の取り方
 
@@ -410,11 +411,11 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 - **rebase・merge で base から来た変更**:付けたときの head と今の head を素で比べると、base で変わった行が作者の変更に混ざる。2つの head で `merge-base` が違うとき(rebase・merge した)は、`前回から` を出す前に `merge-base` が変わったことを帯に注記する(`base が動いた`)。混ざる行は避けられないので、見分けは注記に任せる(後の段で、2つの PR の差分同士の差にする)。
 - **範囲の端**:`前回から` で出すのは、その hunk の範囲と重なる付けたときの版との差分の行で、消えた行(新側に位置が無い)は、上の幅 0 の位置と同じく次の新側の行の位置に置く。範囲の外の変更は出さない(切り替えの外として今までの見せ方)。2 進のファイルと、今の head で消えたファイルには `前回から` を出さない。
 - **付けたときの版**:印の `head`(付けたときの SHA)の、そのファイルの内容。印の `path` は付けたときの path のまま持つ。名前が変わったファイル(引き継ぎが `-M` を追わない決まり)の interdiff は、この段では扱わない(`変更` は出ず、`前回から` も出ない。名前の変更を追う後の段と一緒にする)。
-- **どのリポジトリで流すか**:アプリのキャッシュの clone で、`git diff <付けたときの head>:<path> <今の head>:<path>` を流す(「差分の取り方」と同じ呼び出し:利用者の設定を切る・`-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv`・attributes を読ませない)。手元の clone を使う形(後の段)でも、付けたときの head・`mergeBase`・今の head・base の4つをキャッシュの clone に fetch して使う(手元の clone には ref を作らない)。
+- **どのリポジトリで流すか**:アプリのキャッシュの clone で、`git diff <付けたときの head>:<path> <今の head>:<path>` を流す(「差分の取り方」と同じ呼び出し:利用者の設定を切る・`-c diff.algorithm=myers --no-ext-diff --no-color --no-textconv`・attributes を読ませない)。手元の clone を使う形(段 4 の `[clones]`。object だけ借りる)でも、付けたときの head・`mergeBase`・今の head・base の4つをキャッシュの clone に fetch して使う(手元の clone には ref を作らない)。
 - **付けたときの head が取れない場合**(`push -f` や rebase で PR の head から外れたとき):
   1. 印を付けるときに、キャッシュの clone に非公開の ref `refs/hunk-review/marks/pr-<番号>/<head>` を作って、その commit を gc から守る(これまでの印には付かない)。commit が clone の中に見つかったときも、取り直しのときも、見つけ次第この ref を必ず作る。
   2. 取るときは、まず clone の中を探す(ref か、まだ消えていない object)。無ければ `+<head の SHA>:refs/hunk-review/marks/pr-<番号>/<head の SHA>` を行き先のある refspec で1回だけ fetch する。やり方は「PR の head のチェックアウト」の普段の fetch と同じ(公開のリポジトリは包みを通さず、非公開は「7. gh の呼び出し」の認証の包みを通し、`-c credential.helper=` と利用者の proxy・CA の設定の決めも同じ)。GitHub は PR の古い head も SHA で取れることが多いが、保証はない。取れれば ref ができるので、次からは clone の中で済ませる。
-  3. 掃除:古い worktree の掃除(PR が閉じたら・30 日使わなければ)で消すのは worktree と、**どの印の `head` も指さない** `refs/hunk-review/marks/pr-<番号>/` の ref だけ。印が指す ref は、印が残る限り残す。印を付け直して `head` が新しくなると古い ref はどの印も指さなくなり、次の掃除で消える。掃除はアプリの起動時に全部の PR の印と ref を見て流す(PR を開いたとき・閉じたときにも流す)。閉じた PR の印のファイルと ref は、PR が閉じて 30 日たったら一緒に消す(開き直した PR は閉じた扱いから外れる)。
+  3. 掃除:段 4 の古い worktree の掃除の入口に足して消すのは worktree と、**どの印の `head` も指さない** `refs/hunk-review/marks/pr-<番号>/` の ref、閉じた PR の印のファイルと ref、`refs/hunk-review/pr/<番号>`(後の2つは閉じて 30 日たったもの。worktree は段 4 の条件で決まる。下の通り。`[cleanup] closed = false` のときは、この 30 日の削除もしない)だけ。印が指す ref は、印が残る限り残す。印を付け直して `head` が新しくなると古い ref はどの印も指さなくなり、次の掃除で消える。掃除は、段 4 の掃除の入口(アプリの起動後の背景で1回・`--clean`。段 4 の worktree の条件は、開いていない・使ってから `unused_days`(既定 30)日、または閉じた・マージした PR で 1 日以上使っていない)に足して、全部の PR の印と ref を見て流す(PR を開いたとき・閉じたときには流さない)。段 4 の worktree を消すときの `refs/hunk-review/pr/<番号>` も、ここで閉じて 30 日たったものを消す。閉じた PR の印のファイルと ref は、PR が閉じて 30 日たったら一緒に消す(開き直した PR は閉じた扱いから外れる)。閉じた日は `gh pr view --json state,closedAt` の `closedAt` で取り、段 4 の掃除の問い合わせに足す。worktree がもう無い PR は、印のファイルの一覧から PR を引いて問い合わせる。`closedAt` や状態が取れないとき(1回の上限 20 件を超えて問い合わせなかった分も)は、段 4 の worktree と同じく、印のファイルと ref を消さない。
   4. どちらでも取れなければ、`前回から` は出さず、`変更` は決められないので、その path に触れる今の見ていない hunk に短い注(`前回の版なし`)を出すだけにする(上の「`変更` の判定」)。印は消さず、`head` はそのまま残す(あとで取れるようになったら使える)。エラーの文は「7. gh の呼び出し」と同じ伏せ字(`gh[pousr]_…`・`github_pat_…`)を通して標準エラーに出す。
 - **印の側に残すもの**:`head`・`viewedAt`(既にある)と、`mergeBase`(付けたときの merge-base の SHA。足す。無い印では `変更` を出さない)。差分そのものは保存しない(古い版は git から取れるときだけ作る)。blob の oid は持たない(GitHub は oid で blob を出さず、commit から引けば足りる)。足した `mergeBase` は省いてよい項目なので、印の形は version 1 のままでよい。
 - **決めないこと**:2つ前より古い版との比べ(いまの印は最後に付けた1つ)、名前の変更を追う interdiff、コメントとの関係(段 5)。
@@ -423,7 +424,6 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
   - `git diff <付けたときの head>:<path> <今の head>:<path>` で path が片側に無いとき(印がファイル削除の hunk、2つの head の間でファイルが消えた・足された)の事前の確かめと、`変更` なし/`印の hunk が無くなった` のどちらにするか。
   - 印付けと掃除の競合(ref を先に作り印のファイルを後に書く間に掃除が走る):同じロック、書く順、作ったばかりの ref の猶予。
   - 取れない場合 2 の fetch の再試行の頻度(PR を開くたび・セッションごと・失敗の記録と間隔)。
-  - 「閉じて 30 日」の掃除に要る PR の状態と閉じた時刻の取り方(起動のたびに gh を呼ぶか、見たときに手元に記録するか。状態が取れないときは消さない)。
   - `mergeBase` を足して version 1 のままにするとき、段 4 の読み手が未知の項目を保つか(serde の flatten など)、version を上げるか。
   - `mergeBase` から付けたときの head までの hunk の作り直しを、「差分の取り方」と同じ呼び出し(範囲全体・`-M -U3`・利用者の設定を切る・attributes を読ませない)にすること(key と occurrence を合わせるため)。
 
@@ -448,7 +448,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
   - アプリはトークンを読まず、`gh auth token` も呼ばない。引数にもトークンを入れない。
   - 子プロセスの環境を画面やログに出さない。
   - gh・git のエラーの文を画面に出すときは、念のため `gh[pousr]_…`・`github_pat_…` の形を伏せ字にする。
-  - ログは `$XDG_STATE_HOME/hunk-review/log/` に置き、起こしたコマンドの名前と終わりのコードだけを残す。
+  - ログは `$XDG_STATE_HOME/hunk-review/log/` に置き、起こしたコマンドの名前と終わりのコードを残す(段 4 で、手元の clone を使わなかった理由と、掃除で消した worktree の名前・数が足される)。
 
 ## 8. LSP
 
@@ -456,7 +456,7 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 
 - gpui には LSP のクライアントが無いので、自前で作る(hunk-review の core)。`lsp-types` と、標準入出力の `Content-Length` の枠を読み書きする小さな層で足りる。要る要求は `initialize`・`initialized`・`textDocument/didOpen`・`textDocument/didClose`・`workspace/didChangeWatchedFiles`・`textDocument/definition`・`textDocument/hover`・`shutdown`・`exit` から始める。
 - 1つの PR の worktree につき、言語ごとに1つのサーバーを起こす。全言語で `rootUri` と `workspaceFolders` に worktree の URI を送り、フォルダー名には worktree のディレクトリ名を使う。プロセスの cwd は原則として worktree の外(空のディレクトリ)にする。asdf・mise などの shim が、PR の `.tool-versions` を読んで PR の `node` を起こさないように。信頼した Ruby だけは、ruby-lsp が bundle の組み立てに `Dir.pwd` を使うため、cwd を worktree にする。`.tool-versions`・`.ruby-version`・mise の設定を変える PR には信頼を当てず、信頼していない形では Ruby の言語サーバーを起こさない。
-- lievre の CodeView は、押した位置(行と字の位置)のイベントを出すだけにし、LSP を知らない。hunk-review が位置を UTF-16 の桁に直して `textDocument/definition` を投げ、行き先のタブを開く。hover も同じく、CodeView の「位置の上に止まった」イベントから hunk-review が投げ、結果を lievre の浮き出し(後の段で足す)に渡す。
+- lievre の CodeView は、押した位置(行と字の位置)のイベントを出すだけにし、LSP を知らない。hunk-review が位置を UTF-16 の桁に直して `textDocument/definition` を投げ、行き先のタブを開く。hover も同じく、CodeView の「位置の上に止まった」イベントから hunk-review が投げ、結果を lievre の浮き出し(Popover。段 4 の PR ①)に渡す。
 - 差分の表示では、head の側の行(1列では文脈の行と足した行、左右では右の欄)だけをジャンプの元にする(消した行と左の欄は base の版なので、ジャンプしない)。
 
 ### 言語サーバーの起こし方
@@ -525,7 +525,7 @@ repos = ["github.com/owner/repo"]
 - **行き先の振り分け**(`Target` の4分類。純粋な関数 `route` にして試験する):`InPr` はそのファイルのタブを開いて(開いていれば切り替えて)、head の行へ送る。PR の一覧にない `InPr` と、`InRepo`・`Dependency` は PR の外のタブ(同じ path なら使い回し、行へ送る)。`Outside` はファイルを開かず、元の画面の上に帯 `外` だけを出す。答えが空なら帯 `なし`、失敗なら帯 `失敗`(詳しい文は標準エラーに出す)。複数の行き先は最初の1つ。帯は次のクリック・キー・タブの切り替えで消える。
 - **PR の外のタブ**:worktree の中の path だけを、読むだけで開く(head の版)。core が worktree の中と確かめた path で、大きさは 2 MB まで、UTF-8 として読めなければ開かず帯 `読めない`。読むのは背景スレッド。見た印は付けない。全文を CodeView に出し、上に Banner `PR 外 · verify! から [戻る]`(元のタブのファイル名)。左の帯は「PR 外」のグループ、タブは `PR 外` の印と区切り。タブは閉じられる。
 - **戻る**:履歴は、ジャンプの直前の (タブ, 先頭に見えていた行) の積み(深さ 50、あふれたら古いものから捨てる)。ジャンプのたびに積み、戻るで1つ取り出して、そのタブへ切り替えて行へ送る。PR の外のタブを閉じたら、そのタブを指す項は捨てる(戻る先が無ければ何もしない)。戻っても、ジャンプ先のタブは閉じない。PR のタブは head 側の行番号を控え、戻るときに新しい差分の行へ直す。PR を読み込み直したら、PR に残るタブの項を残し、PR の外のタブの項を捨てる。
-- **LSP は背景スレッド**:`LspManager` は専用の1本のスレッドが持ち、画面からは要求(`definition`・`did_open`・`retrust`・`commit_retrust`・信頼の入れ替え・止める)を channel で渡し、答えを受けて画面を更新する。要求は1本で直列に処理するので、`npm ci`(最長 5 分)や 180 秒の初期化の間も画面は止まらず、起動中は `ruby-lsp …` または `ts-ls …` と表示する。定義の答えは、新しい要求が出ていたら捨てる(最後のクリックだけ効く)。状態(`ruby-lsp ✓`・`ts-ls off`)はスレッドが更新したものを画面が読む。`LspManager` を drop(最長 3 秒 × サーバー)するのも、このスレッド。
+- **LSP は背景スレッド**:`LspManager` は専用の1本のスレッドが持ち、画面からは要求(`definition`・`hover`・`did_open`・`retrust`・`commit_retrust`・信頼の入れ替え・止める。`K` は `hover` を起こして待つ形)を channel で渡し、答えを受けて画面を更新する。要求は1本のスレッドで処理し(定義・`K`・信頼・再読込が先、ポインタの hover は保留の枠に1つだけで、列が空のときに処理する。「段 4 で決めたこと」の「hover」)、`npm ci`(最長 5 分)や 180 秒の初期化の間も画面は止まらず、起動中は `ruby-lsp …` または `ts-ls …` と表示する。定義の答えは、新しい定義・`K` の要求が出ていたら捨てる(最後のクリックだけ効く。ポインタの hover は数えない)。状態(`ruby-lsp ✓`・`ts-ls off`)はスレッドが更新したものを画面が読む。`LspManager` を drop(最長 3 秒 × サーバー)するのも、このスレッド。
 - **終わるとき**:窓を閉じるか `Review` を落とすと、スレッドに停止を伝える。アプリの終了時は join も行う(上限 10 秒)。`SIGINT`・`SIGTERM` は専用スレッドで受け、停止を待ってから `exit(128 + 番号)`。待っている間に次のシグナルが来たら、すぐにその番号で終了する。
 - **PR の読み込み直し(push のあと)**:新しい head の変更で `TrustInput` を作り直し、checkout の前に `retrust`、成功したら `commit_retrust` と、変わったファイルの `did_change_watched_files`。checkout が失敗したら `commit_retrust` は呼ばない(3a の決めたとおり)。PR から外れたファイルには `did_close` を送る。LSP の作業スレッドが落ちたときは停止を確認してから checkout し、作業スレッドを作り直す。再読込中に受け付けたジャンプと信頼の操作は下の帯に待機を表示し、再読込の完了後に処理する。押した文書が変わったときは、位置の再指定を求める。
 - **信頼の設定の画面**:下の帯に、言語ごとの Badge(`ruby-lsp ✓`・`ruby-lsp off`・`ts-ls off`・`ts-ls ✓`・`!`・`ruby-lsp …`・`ts-ls …`)。Ruby が `off` で、信頼の理由が `NotConfigured` のときだけ、Badge の横に `信頼する` を出す。押すと `PR のコードを動かす` と `許す`・`やめる` の2択に替わり、`許す` で保存して `LspManager` を作り直す。フォークの PR は Badge の横に `フォーク`、依存の定義を変える PR は `依存を変更` と出し、ボタンは出さない。信頼しているリポジトリには `信頼を外す` を出す(設定の `[trust] repos` に書かれたものは外せない。`設定` と出す)。`ts-ls` の信頼も同じ印(`npm ci` と worktree の tsserver)。
@@ -534,24 +534,26 @@ repos = ["github.com/owner/repo"]
 
 ### 段 4 で決めたこと(ファーストパイロット)
 
-段 4 は3つの PR に分ける(① hover と下の帯、② キー操作、③ 手元の clone と掃除)。①は lievre の PR(StatusBar・Popover・Markdown の最小・CodeView の hover イベント)のマージと固定の更新を待つ。③は lievre に依らないので先に進める。
+段 4 は3つの PR に分ける(① hover と下の帯、② キー操作、③ 手元の clone と掃除)。①は lievre の PR(StatusBar・Popover・Markdown の最小・CodeView と差分の部品(UnifiedDiff・SplitDiff)の hover イベント)のマージと固定の更新を待つ。③は lievre に依らないので先に進める。
 
-#### hover(PR ①)
+#### hover(PR ①。`K` のキーは PR ②)
 
-- **元**:`textDocument/hover`(5 秒で時間切れ。要求は定義と同じ1本の直列の中)。`contents` は `MarkupContent`・`MarkedString`・その配列のどれでも受け、`MarkedString` の `{language, value}` はフェンスのコードに直す。本文を空白で切って空なら「なし」。長さは 8 KB で切り、`…` を付ける(`plaintext` は段落のまま出す)。
+- **元**:`textDocument/hover`(`K` は 5 秒、ポインタは 2 秒で時間切れ。要求は定義と同じ1本のスレッドで処理するが、ポインタの hover は後ろで述べる扱いにする)。`contents` は `MarkupContent`・`MarkedString`・その配列のどれでも受け、`MarkedString` の `{language, value}` はフェンスのコードに直す。本文を空白で切って空なら、答え無しとして扱う(出し方は後ろで述べる)。長さは 8 KB で、文字の境目で切り(途中の文字を割らない)、開いたままのフェンスは閉じて、`…` を付ける(`plaintext` は段落のまま出す)。
 - **出す場所**:定義へのジャンプの元と同じ(head 側の行。1列は文脈の行と足した行、左右は右の欄、PR の外のタブも)。base の側(消した行・左の欄)では出さない。
 - **出す時**:ポインタが同じ位置の上で 300 ms 止まったとき。⌘(linux は Ctrl)を押している間は出さない(ジャンプの構え)。選択のドラッグ中も出さない。キーでは、キャレットの位置で `K`(下の「キー操作」)。
-- **消す時**:ポインタが別の位置へ動いた・字の上から外れた・押した・スクロールした・キーを押した・タブを切り替えた・再読込のとき。浮き出しはポインタを拾わない(中へ移れない・字は選べない)。古い答えは捨てる(世代の番号。最後の要求だけ効く)。
+- **消す時**(ポインタの hover。`K` の浮き出しは、`Esc`・キー・押した・スクロール・タブの切り替え・再読込でだけ消え、ポインタの動きでは消えない。`K` とポインタの hover は世代を別に持ち、`K` が出ている間はポインタの hover を出さない):ポインタが別の位置へ動いた・字の上から外れた・押した・スクロールした・キーを押した・タブを切り替えた・再読込のとき。浮き出しはポインタを拾わない(中へ移れない・字は選べない)。古い答えは捨てる(世代の番号。最後の要求だけ効く)。
 - **サーバーを起こすか**:ポインタの hover は起こさない(`ruby-lsp ✓`・`ts-ls ✓` のときだけ問う。通りがかりで `npm ci` や bundle の組み立てを走らせない)。`K` は定義と同じく、起こして待つ。答えが空のとき、ポインタでは何も出さず、`K` では帯 `なし`。失敗は帯 `失敗`(定義と同じ)。
-- **描き方**:lievre の `Popover`(ポインタの右下、窓の端では反対側。最大 480×320 px、超えたら縦スクロール)の中に、lievre の `MarkdownText`(段落・フェンスのコード・行の中のコード・箇条書き・見出し・水平線だけ。リンクは字だけ、HTML は字のまま)。コードは色分けしない。外部の Markdown の crate は足さない。
+- **定義を待たせない**:ポインタの hover は、スレッドの要求の列に1つだけの「保留の hover」の枠で持つ(新しいものが来たら置き換え。処理中の古い hover も `$/cancelRequest` で捨てる)。定義・`K`・信頼・再読込の要求が先に処理され、hover は列が空のときだけ処理する。スレッドは応答を待つ間も要求の channel を見る(select)。処理中のポインタの hover は、新しい hover・定義・`K`・字の上から外れた・キーを押した・タブの切り替え・再読込・押した・スクロールが来たら `$/cancelRequest` を送って捨て、保留の枠も空にする。ポインタの hover の時間切れは 2 秒、`K` は定義と同じ 5 秒。
+- **描き方**:lievre の `Popover` の中に、lievre の `MarkdownText`(段落・フェンスのコード・行の中のコード・箇条書き・見出し・水平線だけ。リンクは字だけ、HTML は字のまま)。コードは色分けしない。外部の Markdown の crate は足さない。
+- **浮き出しの位置と大きさ**:ポインタの hover は、ポインタの右下に出す(窓の端では反対側)。`K` は、キャレットの行の下に出す。行の高さは固定(24px)なので、見えている先頭の行・スクロール量・view の枠から窓の座標を出す。そのために要る口(view の枠・先頭の行)を lievre の CodeView に足す必要が出たら、PR ② の前に lievre の PR を出す(② はそのマージを待つ)。`Popover` は最大 480×320 px で、超えた分は切る。浮き出しはポインタを拾わないのでスクロールできず、切った分は読めない(段 4 の限界。長い文は先頭だけ読める)。
 - **LSP の層**:`LspManager::hover(path, position, start: bool)`(`start` が false なら、起きていないサーバーには問わず `None`)。位置は UTF-16 の桁に直す(定義と同じ)。
 
 #### 下の帯(PR ①)
 
-- **部品**:lievre の `StatusBar`(L6)。左(`start`)に言語サーバーの Badge と信頼の操作(いまの `lsp_status` の中身をそのまま移す)、右(`end`)に head の短い SHA(`3f9c2e1`)とキーの手引き。文は入れない。
+- **部品**:lievre の `StatusBar`(L6)。左(`start`)に言語サーバーの Badge と信頼の操作(いまの `lsp_status` の中身をそのまま移す)、右(`end`)にキーの手引き。head の短い SHA は上のヘッダーにあるので、帯には出さない。文は入れない。
 - **PR と進み**は帯に出さない。PR は上のヘッダー、進みは左の帯の一番下に既にあり、重ねて出さない。
-- **キーの手引き**(`KeyHint`。Kbd と短い語):PR のタブは `j/k hunk`・`Space 見た`・`F12 定義`・`K hover`・`⌃- 戻る`、PR の外のタブは `F12 定義`・`K hover`・`⌃- 戻る`・`⌃W 閉じる`。`戻る` は戻る先がある間だけ。linux は `⌃` を `Ctrl` と書く(`key_label`。表示の組みは純粋な関数にして試験する)。
-- **待ち**:再読込中の待機・ジャンプや hover の要求中は、帯の左に `…`(いまの待機の表示を移す)。
+- **キーの手引き**(`KeyHint`。Kbd と短い語):手引きは、効くキーだけを出す(PR ① は `F12 定義`・`⌃- 戻る`、PR ② でキーを足したら、PR のタブは `j/k hunk`・`Space 見た`・`F12 定義`・`K hover`・`⌃- 戻る`、PR の外のタブは `F12 定義`・`K hover`・`⌃- 戻る`・`⌃W 閉じる`)。`戻る` は戻る先がある間だけ。linux は `⌃` を `Ctrl` と書く(`key_label`。表示の組みは純粋な関数にして試験する)。
+- **待ち**:再読込中の待機・ジャンプ・`K` の要求中は、帯の左に `…`(ポインタの hover の要求中には出さない。マウスを動かすたびにちらつくため)(いまの待機の表示を移す)。
 
 #### キー操作(PR ②)
 
@@ -565,16 +567,16 @@ repos = ["github.com/owner/repo"]
 | `Space` | いまの hunk の見たを切り替える(押しただけ。次へは進まない) |
 | `v` | 1列と左右を切り替える |
 | ← → ↑ ↓ / `w` `b` | キャレットを字・行・語で動かす。head 側の行だけを渡る(消した行・左の欄は飛ばす)。画面の外に出たらスクロールする |
-| `F12` | キャレットの位置の定義へ(いまのまま)。クリックの位置も、キャレットの位置になる |
+| `F12` | キャレットの位置の定義へ(段 3b の「最後に押した位置」は、段 4 でキャレットに替わる。クリックの位置もキャレットの位置になる) |
 | `⌃-` | 戻る(いまのまま) |
 | `K` | キャレットの位置の hover(上の「hover」) |
 | `Esc` | hover・帯を消す |
 | `⌃Tab` / `⌃⇧Tab` | 開いているタブを順に切り替える(左の帯の並び。PR のタブ、PR の外のタブ) |
 | `⌃W` | PR の外のタブを閉じる(PR のタブは閉じない) |
 
-- **いまの hunk**:キャレットのある hunk。`j`・`k`・`]`・`[`・`n` は hunk の最初の head 側の行の先頭の字(空白を除く)にキャレットを置き、hunk の頭が画面の上から 1/4 の高さに来るようにスクロールする。削除だけの hunk(head 側の行が無い)は、次の head 側の行に置く。キャレットがまだ無いタブは、最初の hunk の最初の行から始める。
-- **キャレットの出し方**:lievre の選択の描画を使い、キャレットの位置の1字(行末では行末の空き)を選択として出す。新しい部品は足さない。選択が無いときだけキャレットを出し、選択をしたらそちらを優先する。
-- **キー配置の決め方**:vim と同じ字(`j`・`k`・`w`・`b`・`K`)を hunk・語・hover に使う。修飾キーの付いた組(⌘・⌃)は、OS やブラウザの慣れ(`⌃Tab`・`⌃W`)に合わせた。`Tab` は溝のチェックボックスと `+` への移動のために空けておく(段 5 まで効かせない)。
+- **いまの hunk**:タブごとの hunk の番号で持つ(キャレットとは別)。キャレットが動くと、その位置を含む hunk(hunk の外なら直前の hunk、最初の hunk より上なら最初の hunk)に替わる。head 側の行が無いファイル(消したファイル)ではキャレットを出さず、番号だけで `j`・`k`・`n`・`Space` が効く。`j`・`k`・`]`・`[`・`n` は hunk の最初の head 側の行の先頭の字(空白を除く)にキャレットを置き、hunk の頭が画面の上から 1/4 の高さに来るようにスクロールする。削除だけの hunk(文脈の行は残るが、変えた行が head 側に無い)は、hunk の中の最初の head 側の行(文脈の行)に置く。(段 4b の「削除だけの hunk(新側の行が無い)」は、interdiff で行を写すための別の定義で、こことは使い分ける。)キャレットがまだ無いタブは、最初の hunk の最初の head 側の行から始める。
+- **キャレットの出し方**:lievre の選択の描画を使い、キャレットの位置の1字(行末では行末の空き)を選択として出す。新しい部品は足さない。選択が無いときだけキャレットを出し、選択をしたらそちらを優先する。lievre の選択は1つなので、キャレットの1字も選択として扱われる(⌘C でその1字がコピーされる、shift+クリックの起点がキャレットになる)。キャレット専用の状態を lievre に足すのは後の段(段 4 の限界)。
+- **キー配置の決め方**:vim と同じ字(`j`・`k`・`w`・`b`・`K`)を hunk・語・hover に使う。修飾キーの付いた組(⌘・⌃)は、ブラウザやターミナルの慣れ(`⌃Tab`・`⌃W`。macOS の `⌘W` は窓を閉じる慣れと分けるため使わない)に合わせた。`Tab` は溝のチェックボックスと `+` への移動のために空けておく(段 5 まで効かせない)。
 - **検索**:段 4 には入れない(後の段)。
 - **表示**:下の帯のキーの手引き(上)。ほかのキーの一覧は README に書く。
 
@@ -587,31 +589,48 @@ repos = ["github.com/owner/repo"]
 "github.com/owner/repo" = "~/git/repo"   # ~ と $HOME は展開する。相対 path は断る
 ```
 
-- **使い方は「物の置き場」としてだけ**:手元の clone から worktree は切らない。手元の clone を汚さないため(`git worktree add` は手元の `.git/worktrees` を書き、手元で `git worktree prune`・`gc` をすると壊れる。detached の HEAD や refs も増える)。代わりに、キャッシュの clone の `objects/info/alternates` に手元の clone の `objects` の絶対 path を1行書き、足りない object を手元から読ませる(`git clone --reference` と同じ仕組み)。fetch は足りない分だけネットから取る。worktree・ref・差分は今までどおりキャッシュの clone で作る。大きいリポジトリの最初の fetch が、手元にある分だけ短くなる。
-- **手元の clone を汚さない約束**:手元の clone に対して流す git は `rev-parse --git-common-dir`・`remote get-url origin` の読むものだけ。書く操作・fetch・checkout・`status`(index を書き換える)は流さない。試験で、使ったあとの手元の clone の `.git` の中身(ファイルの一覧と中身)が変わらないことを確かめる。
-- **確かめ**:path が git のリポジトリ(bare でもよい)で、`origin` の URL が設定の `host/owner/repo` と同じとき(大文字小文字を区別しない、`.git` の有無・ssh と https の違いは吸収する)だけ使う。合わなければ使わず、標準エラーとログに理由を出して、いつもの取り方に進む。
-- **alternates が壊れたとき**:手元で object が消えて(`gc --prune`)キャッシュの clone が読めなくなったら、キャッシュの clone を捨てて取り直す(キャッシュなので失っても困らない)。alternates の行は、fetch の前に毎回、設定と合わせて書き直す(設定を外したら行を消す)。
-- **名前**:設定の `[clones]` は `hunk-review` の `--clone <path>` の1回だけの指定でも上書きできる(試験・確かめ用。保存しない)。
+- **使い方は「物の置き場」としてだけ**:手元の clone から worktree は切らない。手元の clone を汚さないため(`git worktree add` は手元の `.git/worktrees` や refs を書くため。手元には書かない約束にする)。代わりに、キャッシュの clone の `objects/info/alternates` に手元の clone の `objects` の絶対 path を1行書き、足りない object を手元から読ませる(`git clone --reference` と同じ仕組み)。fetch は足りない分だけネットから取る。worktree・ref・差分は今までどおりキャッシュの clone で作る。大きいリポジトリの最初の fetch が、手元にある分だけ短くなる。
+- **手元の clone を汚さない約束**:手元の clone に対して流す git は、読むものだけ(`rev-parse --git-common-dir`・`rev-parse --is-shallow-repository`・`remote get-url origin`・`config --get`・`config --get-regexp`)。書く操作・fetch・checkout・`status`(index を書き換える)は流さない。試験で、使ったあとの手元の clone の `.git` の中身(ファイルの一覧と中身)が変わらないことを確かめる。
+- **確かめ**:path が git のリポジトリ(bare でもよい)で、`origin` の URL が設定の `host/owner/repo` と同じ(大文字小文字を区別しない、`.git` の有無・ssh と https の違いは吸収する)で、**部分 clone でも浅い clone でもない**ときだけ使う(`rev-parse --is-shallow-repository` が `false`、`config --get extensions.partialclone` が無く、`config --get-regexp '^remote\..*\.(promisor|partialclonefilter)$'` が空。どれも読むだけ。該当なしは終わりのコード 1 で返るので「無い」として扱う)。借りると fetch は手元にある object を取らないので、欠けた blob が残らないようにする。合わなければ使わず、標準エラーとログに理由を出して、いつもの取り方に進む。ただし、キャッシュの clone の `alternates` に行が既にある(前に借りたことがある)ときは、今の設定の path だけでなく、alternates の**どの行**の先も、同じ確かめ(部分でも浅くもない)を、開くたびに通す。落ちたら使わずに進むのでなく、失敗にして理由と直し方(下の「alternates は足すだけ」)を出す(部分 clone などになった手元の clone を借り続けて、共有のキャッシュを壊さないため)。
+- **alternates は足すだけ**:アプリは `objects/info/alternates` に行を足す(同じ行が既にあれば足さない。fetch の前に毎回確かめる)。消さず、書き換えない。設定を外す・path を替えると、借りた object を自分のものにしていないキャッシュの clone は壊れうるので、そのときは、使う側が窓を閉じてから `$XDG_CACHE_HOME/hunk-review/repos/<host>/<owner>/<repo>.git` と `$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/` の両方を消す(次に開くと取り直し、worktree も作り直す。README に書く)。設定と合わない古い行(前の設定の path)は、借り続けて構わない(object が残っている間は動く。消えたら下の扱い)。手元で object が消えて(`gc --prune`・auto gc で到達できなくなった object)キャッシュの clone が読めなくなったときも、自動では直さず、画面に `手元の clone の object が無い` と出し、同じ直し方を標準エラーに出す(ネットワークの失敗や手元の clone の path が無いときとは、文を分ける)。手元で消えうるのは、借りた object のうち、手元の ref から届かなくなったもの(fetch の時点で手元にあったが、あとで手元のブランチを消して `prune` された、手元で fetch 済みの PR の古い head など。手元に無かったものは fetch でキャッシュ側に入るので消えない)で、見た印の head に当たりうる。起きたら手で直す。借りるのをやめたいときのための `repack` や、自動の捨て直しは、競合の組み合わせが多いので段 4 では持たない。
+- **`--clone` は持たない**(共有のキャッシュに一時の借り先を書かないため)。
 
 #### 古い worktree の掃除(PR ③)
 
-- **対象**:`$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/pr-<番号>` だけ(名前が `pr-` と数字のものに限る)。clone・印・ログ・`refs/hunk-review/base/` は消さない。
-- **使用中の印**:開いている間、`pr-<番号>.lock`(worktrees と同じ階層)を作って `flock` で握る。握れないものは使用中として掃除しない(別のウィンドウ・別のプロセスの分も守る)。最後に使った時刻は、この lock ファイルの更新時刻(開いたとき・閉じるとき・10 分ごとに更新)。lock ファイルが無い worktree は、worktree の更新時刻を使う。
+- **対象**:`$XDG_CACHE_HOME/hunk-review/worktrees/<host>/<owner>/<repo>/pr-<番号>` だけ(名前が `pr-` と数字のものに限る)。clone・印・ログ・`refs/hunk-review/` の ref(`base/`・`pr/`・`marks/`)は消さない。
+- **使用中の印**:`pr-<番号>.lock`(worktrees と同じ階層)を、開いている間、**排他の** lock(`try_lock`)で握る。開く側は 200 ms おきに最長 10 秒まで試し、取れなければ `別の窓で開いている`(または掃除中)と出して開かない(同じ PR を2つの窓で開かない。同じ worktree への再読込・`npm ci`・`worktree add` が競合しないため)。掃除も `try_lock` で待たずに取り、取れなければ使用中として飛ばす。開く側の順は、lock ファイルを無ければ作る → lock を握る → **そのあとで** fetch・worktree の確かめと作成 → 更新時刻を「いま」にする。掃除は、lock の外で状態を問い合わせ、lock を取ったあとに最後に使った時刻を確かめ直し、握るのは remove の間だけ。**lock ファイルは消さない**。最後に使った時刻は、この lock ファイルの更新時刻(開いたとき・閉じるとき・10 分ごとに更新)。lock ファイルが無い古い worktree には、掃除が最初に lock を作って時刻を「いま」にする(中身の更新時刻は読んでも変わらないので、使わない)。`--dry-run` は lock を作らず、時刻も進めず、lock の無いものは「消さない(新しい)」と数える。
 - **消す条件**(どれも使用中でないこと):
   1. 最後に使ってから `unused_days`(既定 30)日たった。PR の状態は問わない。
   2. 最後に使ってから 1 日以上たち、PR が `CLOSED` か `MERGED`。状態は `gh pr view <番号> -R <host>/<owner>/<repo> --json state` で取る(1回の掃除で最大 20 件、背景の1本のスレッド。取れない・失敗は消さない)。使ってから 1 日以内のものは状態を問わず残す(マージ直後の見直しのため)。
-- **消し方**:path を実体にしてから、`$cache/worktrees` の下で、名前が `pr-<数字>`、symlink でないことを確かめる。キャッシュの clone で `git worktree remove --force <path>`(言語サーバーが作った `.ruby-lsp`・`node_modules` があるので force)、そのあと `git worktree prune`、`refs/hunk-review/pr/<番号>` を消す。`worktree remove` が失敗したときは、上の確かめを通した path だけを消してから prune する。lock ファイルも消す。
+- **消し方**:元の path を、`$cache/worktrees` の下の名前が `pr-<数字>` で、途中も含めて symlink でない(lstat)ことを確かめてから、実体にして元の path と同じことを確かめる(実体にしたあとでは symlink を見分けられない)。lock を握ったまま、キャッシュの clone で `git worktree remove --force <path>`(言語サーバーが作った `.ruby-lsp`・`node_modules` があるので force)、そのあと `git worktree prune`。`worktree remove` が失敗したときは、上の確かめを通した path だけを消してから prune する。`refs/hunk-review/pr/<番号>` は消さない(今の head を gc から守る。見た印の head の掃除と一緒に段 4b で扱う)。lock ファイルは消さない。
 - **いつ**:アプリの起動のあと、PR を読み込み終えてから背景で1回(画面を止めない。開いている PR は対象外)。`hunk-review --clean [--dry-run]` でも流せる(窓は開かない。消すものを標準出力に出す。`--dry-run` は消さない)。
 - **設定**:
 
 ```toml
 [cleanup]
 unused_days = 30   # 0 で、使わなかった日数では消さない
-closed = true      # false で、閉じた・マージした PR を理由には消さない
+closed = true      # false で、閉じた・マージした PR を理由には消さない(worktree も、段 4b の印のファイルと ref の 30 日の削除も)
 ```
 
-- **ログ**:消したものの名前と、消した数だけを `$XDG_STATE_HOME/hunk-review/log/` に残す。画面には出さない。
-- **段 4b との関係**:見た印のファイルと、非公開の ref `refs/hunk-review/marks/…` の掃除は段 4b で足す(同じ掃除の入口に足す)。段 4 は worktree と `refs/hunk-review/pr/` だけ。
+- **ログ**:消した worktree の名前と、消した数、手元の clone を使わなかった理由(path は出してよく、URL の認証部分は伏せる)を `$XDG_STATE_HOME/hunk-review/log/` に残す(「7. gh の呼び出し」のログの決めに足す。トークンは入れない)。画面には出さない。
+- **段 4b との関係**:見た印のファイルと、非公開の ref `refs/hunk-review/marks/…`、`refs/hunk-review/pr/<番号>`(閉じて 30 日たったもの)の掃除は段 4b で足す(同じ掃除の入口に足す)。段 4 は worktree だけ(clone が膨らむのは段 4b まで受ける)。
+
+#### 実装で決めること(段 4)
+
+設計を崩さない細部は、実装で決める。決めたことは PR の本文に書く。
+
+- キャレット・キー:PR の外のタブでの `j`/`k`/`n`/`Space`/`]`/`[`、キャレットの無いタブでの `F12`・`K` の手引き、新側の行が無い hunk と、消した行・左の欄を押したときのキャレット、再読込のときの「いまの hunk」の引き継ぎ、`]`/`[` の先に hunk の無いファイルが来たとき、`K` の浮き出しの横の位置。
+- 手元の clone:キャッシュの clone を作る順(`init` → alternates → `fetch`)、alternates の行から git dir を引く方法、object が消えたときの文の出し分け。
+- 掃除:`gh pr view` を「7. gh の呼び出し」の包みに通すこと、問い合わせの上限(20 件)を超えた分と 4b の `closedAt` の相乗り、「3. 全体の形」の起動に `--clean [--dry-run]` を足すか。
+- 手元の clone の細部:alternates の確かめと追記を、同じリポジトリの別の PR の窓と同時にやっても壊れないようにする(リポジトリごとの lock、または一時ファイルと rename)。直し方の「キャッシュの clone を消す」が全 PR の `refs/hunk-review/marks/` も消すので、`push -f` で外れた古い head が「前回の版なし」になりうることを README に書くか、marks の ref を退避するか。手元の clone の確かめが `origin` だけなので、フォークの流れ(origin が自分のフォーク・upstream が対象)や ssh の host の別名を、どの remote でどう合わせるか。alternates のある clone の fetch が手元で走らせる `for-each-ref`(`core.alternateRefsCommand`)を、「手元の clone に流す git」の一覧に足すか、設定で止めるか。
+- 掃除:`pr-<番号>.lock` は消さないので、worktree が消えた PR の lock が溜まる。4b の閉じた PR の掃除で一緒に消すか。
+- 手元の clone を使わなかった理由を標準エラーにも出すので、URL の認証部分を伏せる決め(ログと同じ)を標準エラーにも掛けるか。
+- 掃除:状態の問い合わせは 1 回 20 件までなので、どの PR から問うかを決める(古い順、前回の続きから、など。並びが変わらないと後ろの閉じた PR が消えない)。
+- ログ:段 4 でログに手元の clone を使わなかった理由と worktree の名前を足すとき、README の「名前と終わりのコードだけを残す」の「だけ」も直す。
+- 掃除:`$cache`・`~/.cache` 自体が symlink のとき、実体と元の path が合わず消せないので、根を一度実体にしてから比べるか。同じリポジトリの別の PR の窓が、共有のキャッシュの clone で同時に fetch し `refs/hunk-review/base/<base>` を同時に更新しうるので、リポジトリごとの lock を置くか。
+- 掃除は remove の間 lock を握り、開く側は最長 10 秒で諦める。大きい `node_modules` の削除が 10 秒を超えたら、rename して lock を放してから背景で消すか。
+- hover:`K` の浮き出しの行の高さ(24px の決め打ち)と、CodeView が渡す行の高さの整合(CodeView から読むか)。新しい F12 が、出ていた `K` の要求を捨てるか(逆は決め済み)。
+- 帯:段 4 では Tab が効かないので、信頼のボタンにキーで届く道が無い(ボタンがフォーカスを持たない案を採ると完全に無くなる)。F6 で帯へ移すか、信頼にキーを当てるか。段 4 のキー(「画面のどこにいても効く」)と、信頼の確認ボタン(許す・やめる)にフォーカスが残ったときの Space の行き先。ボタンがフォーカスを持たないようにするか。
 
 #### 確かめ(段 4 の終わり)
 
