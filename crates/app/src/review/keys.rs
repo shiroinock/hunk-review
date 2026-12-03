@@ -90,8 +90,8 @@ pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Op
         (Character("k"), _, _) if state.pr => Some(Hunk(Previous)),
         (Character("]"), _, _) if state.pr => Some(File(Next)),
         (Character("["), _, _) if state.pr => Some(File(Previous)),
-        (Character(","), _, _) if state.pr => Some(Version(Previous)),
-        (Character("."), _, _) if state.pr => Some(Version(Next)),
+        (Character(","), _, _) if !state.outside => Some(Version(Previous)),
+        (Character("."), _, _) if !state.outside => Some(Version(Next)),
         (Character("n"), _, _) => Some(Unviewed),
         (Named("space") | Character(" "), _, _) if state.pr => Some(Mark),
         (Character("v"), _, _) => Some(Mode),
@@ -1046,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn version_keys_only_apply_to_pr_tabs() {
+    fn version_keys_apply_without_an_outside_tab() {
         for (key, direction) in [(",", Previous), (".", Next)] {
             let key = Key::from(key);
             for (state, expected) in [
@@ -1064,7 +1064,7 @@ mod tests {
                     },
                     None,
                 ),
-                (KeyState::default(), None),
+                (KeyState::default(), Some(Version(direction))),
             ] {
                 assert_eq!(resolve(key, Modifiers::default(), state), expected);
             }

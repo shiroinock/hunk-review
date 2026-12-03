@@ -366,6 +366,7 @@ pub struct Review {
     viewing: Option<String>,
     head: Option<Arc<Opened>>,
     timeline: Option<Timeline>,
+    timeline_head: Option<String>,
     timeline_task: Option<Task<()>>,
     timeline_generation: u64,
     timeline_failed: bool,
@@ -509,6 +510,7 @@ impl Review {
             viewing: None,
             head: None,
             timeline: None,
+            timeline_head: None,
             timeline_task: None,
             timeline_generation: 0,
             timeline_failed: false,
@@ -677,6 +679,15 @@ impl Review {
                         let order = pending_order(&progress);
                         this.generation += 1;
                         this.viewing = (!opened.is_head()).then(|| opened.shown_head().to_owned());
+                        if this
+                            .head
+                            .as_ref()
+                            .is_some_and(|previous| previous.shown_head() != head.shown_head())
+                        {
+                            this.timeline = None;
+                            this.timeline_head = None;
+                            this.timeline_failed = true;
+                        }
                         this.head = Some(head);
                         this.version_error = unavailable;
                         this.state = State::Ready(Box::new(Ready {
@@ -725,6 +736,7 @@ impl Review {
                                 _ => {}
                             }
                         }
+                        this.start_catchup(cx);
                     }
                     Err(e) => this.state = State::Failed(format!("{e:#}").into()),
                 }
@@ -802,6 +814,7 @@ impl Review {
 
     fn reload(&mut self, cx: &mut Context<Self>) {
         if !self.reloading {
+            drop(self.catchup_task.take());
             self.reloading = true;
             self.cancel_version();
             self.version_error = None;

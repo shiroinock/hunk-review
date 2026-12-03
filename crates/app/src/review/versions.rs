@@ -62,6 +62,7 @@ impl Review {
             return;
         };
         let opened = ready.opened.clone();
+        let head = opened.info.head_ref_oid.clone();
         let marks = ready.marks.clone();
         let session = self.session.clone();
         self.timeline_generation += 1;
@@ -85,8 +86,15 @@ impl Review {
                 this.timeline_task = None;
                 this.timeline_failed = result.is_err();
                 match result {
-                    Ok(timeline) => this.timeline = Some(timeline),
-                    Err(error) => warn("review.timeline_error", &error),
+                    Ok(timeline) => {
+                        this.timeline = Some(timeline);
+                        this.timeline_head = Some(head);
+                    }
+                    Err(error) => {
+                        this.timeline = None;
+                        this.timeline_head = None;
+                        warn("review.timeline_error", &error);
+                    }
                 }
                 this.start_catchup(cx);
                 cx.notify();
@@ -122,16 +130,20 @@ impl Review {
         self.start_catchup(cx);
     }
 
-    fn start_catchup(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn start_catchup(&mut self, cx: &mut Context<Self>) {
         let (State::Ready(ready), Some(timeline)) = (&mut self.state, &self.timeline) else {
             return;
         };
+        if self.reloading
+            || self.timeline_task.is_some()
+            || self.timeline_head.as_ref() != Some(&ready.opened.info.head_ref_oid)
+            || ready.catchup_pending.is_empty()
+        {
+            return;
+        }
         let Some(marks) = ready.marks.clone() else {
             return;
         };
-        if self.timeline_task.is_some() || ready.catchup_pending.is_empty() {
-            return;
-        }
         let timeline = timeline.clone();
         let opened = ready.opened.clone();
         let pending = ready.catchup_pending.clone();
