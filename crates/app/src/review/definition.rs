@@ -853,26 +853,30 @@ mod tests {
             binary: false,
         };
         let progress = vec![FileProgress::new(&file, None)];
-        let opened = Arc::new(Opened {
-            pr: pr.clone(),
-            info: PrInfo {
-                number: 1,
-                title: "Test".into(),
-                url: String::new(),
-                state: "OPEN".into(),
-                base_ref_name: "main".into(),
-                base_ref_oid: "0".repeat(40),
-                head_ref_name: "topic".into(),
-                head_ref_oid: head,
-                is_cross_repository: false,
-            },
-            merge_base: "0".repeat(40),
-            files: vec![file],
-            repo: Repo {
-                git_dir: temp.into(),
-            },
-            worktree: temp.into(),
-        });
+        let opened = Arc::new(
+            Opened::detached(
+                pr.clone(),
+                PrInfo {
+                    number: 1,
+                    title: "Test".into(),
+                    url: String::new(),
+                    state: "OPEN".into(),
+                    base_ref_name: "main".into(),
+                    base_ref_oid: "0".repeat(40),
+                    head_ref_name: "topic".into(),
+                    head_ref_oid: head,
+                    is_cross_repository: false,
+                },
+                "0".repeat(40),
+                vec![file],
+                Repo {
+                    git_dir: temp.into(),
+                },
+                temp.into(),
+                &temp.join("lease"),
+            )
+            .unwrap(),
+        );
         let session = Arc::new(Session {
             dirs: Dirs {
                 cache: temp.join("cache"),

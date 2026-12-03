@@ -68,6 +68,29 @@ pub struct Opened {
 }
 
 impl Opened {
+    /// 窓の試験用:git に触れず、`lease_base` の隣の lock を握った `Opened` を作る。
+    #[doc(hidden)]
+    pub fn detached(
+        pr: PrRef,
+        info: PrInfo,
+        merge_base: String,
+        files: Vec<FileChange>,
+        repo: Repo,
+        worktree: PathBuf,
+        lease_base: &Path,
+    ) -> Result<Self> {
+        let lease = Arc::new(WorktreeLease::open(lease_base)?);
+        Ok(Self {
+            pr,
+            info,
+            merge_base,
+            files,
+            repo,
+            worktree,
+            lease,
+        })
+    }
+
     /// PR の lock を引き継いで、新しい head の差分を読み込む。
     pub fn reload_prepare(&self, cx: &Context) -> Result<Self> {
         prepare(cx, &self.pr, self.worktree.clone(), self.lease.clone())
