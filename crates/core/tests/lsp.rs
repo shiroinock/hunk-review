@@ -31,6 +31,7 @@ impl Fixture {
             state: root.join("state"),
             config: root.join("config"),
         };
+        hunk_review_core::i18n::init("ja", &dirs);
         let worktree = dirs.worktrees().join("pr-1");
         let bin = root.join("bin");
         for dir in [&worktree, &dirs.empty(), &bin] {

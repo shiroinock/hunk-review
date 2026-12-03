@@ -9,6 +9,7 @@ use std::sync::Arc;
 use anyhow::Result;
 
 use crate::hunk::{self, Block, FileChange, HunkSpan, Layout, Status, Text};
+use crate::i18n::{t, t_args};
 use crate::marks::{MarkTarget, Marks};
 use crate::pr::is_oid;
 use crate::proc::{Runner, redact};
@@ -44,6 +45,16 @@ enum PreviousVersion {
 pub enum Note {
     MarkedHunkGone,
     PreviousVersionUnavailable,
+}
+
+impl Note {
+    /// A key for the note shown alongside the current hunk.
+    pub fn message_key(self) -> &'static str {
+        match self {
+            Self::MarkedHunkGone => "interdiff.marked_hunk_gone",
+            Self::PreviousVersionUnavailable => "interdiff.previous_version_unavailable",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -257,13 +268,14 @@ impl<'a> Review<'a> {
             b"blob\n" => Ok(true),
             b"tree\n" | b"commit\n" | b"tag\n" => Ok(false),
             answer if answer.strip_suffix(b" missing\n") == Some(object) => Ok(false),
-            _ => anyhow::bail!("git cat-file の応答を読めない"),
+            _ => anyhow::bail!(t("interdiff.invalid_cat_file")),
         }
     }
 
     fn warn_object_probe(&self, error: &anyhow::Error) {
-        self.runner.warn(&redact(&format!(
-            "差分を調べるファイルの object を確認できない: {error:#}"
+        self.runner.warn(&redact(&t_args(
+            "interdiff.object_probe",
+            &[("error", &format_args!("{error:#}"))],
         )));
     }
 
@@ -303,8 +315,9 @@ impl<'a> Review<'a> {
             Ok(Some(previous)) => PreviousVersion::Available(previous),
             Ok(None) => PreviousVersion::NoBlob,
             Err(error) => {
-                self.runner.warn(&redact(&format!(
-                    "付けたときの版との差分を取れない: {error:#}"
+                self.runner.warn(&redact(&t_args(
+                    "interdiff.previous_diff",
+                    &[("error", &format_args!("{error:#}"))],
                 )));
                 PreviousVersion::Unavailable
             }
@@ -351,7 +364,7 @@ impl<'a> Review<'a> {
                 .arg("--"),
         )?;
         let mut files = hunk::parse_patch(&patch)?;
-        anyhow::ensure!(files.len() <= 1, "blob の差分に複数のファイルがある");
+        anyhow::ensure!(files.len() <= 1, t("interdiff.multiple_files"));
         let file = files.pop().unwrap_or_default();
         if file.binary {
             return Ok(None);
@@ -369,7 +382,7 @@ impl<'a> Review<'a> {
         let mut cache = self.historical_files.borrow_mut();
         let files = cache.entry((base.into(), head.into())).or_insert_with(|| {
             if !is_oid(base) {
-                self.runner.warn("見た印の merge-base が読めない");
+                self.runner.warn(t("interdiff.invalid_merge_base"));
                 return None;
             }
             match self.repo.diff(self.runner, self.git, base, head) {
@@ -398,8 +411,9 @@ impl<'a> Review<'a> {
     }
 
     fn warn_historical_layout(&self, error: &anyhow::Error) {
-        self.runner.warn(&redact(&format!(
-            "見た印を付けたときの hunk を作れない: {error:#}"
+        self.runner.warn(&redact(&t_args(
+            "interdiff.historical_layout",
+            &[("error", &format_args!("{error:#}"))],
         )));
     }
 }

@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::i18n::t_args;
+
 /// Where hunk-review keeps its files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dirs {
@@ -33,7 +35,7 @@ impl Dirs {
                 Some(p) => Ok(p.join("hunk-review")),
                 None => match &home {
                     Some(h) => Ok(h.join(fallback).join("hunk-review")),
-                    None => bail!("HOME も {name} も無い"),
+                    None => bail!(t_args("config.no_home_or_xdg", &[("name", &name)])),
                 },
             }
         };
@@ -97,10 +99,20 @@ pub enum FetchAuth {
     None,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Ui {
     pub theme: Theme,
+    pub locale: String,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            locale: "auto".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -182,10 +194,10 @@ impl Config {
         for (key, path) in std::mem::take(&mut config.clones) {
             let parts: Vec<_> = key.split('/').collect();
             let [host, owner, repo] = parts.as_slice() else {
-                bail!("[clones] {key}: host/owner/repo が要る");
+                bail!(t_args("config.clone_key", &[("key", &key)]));
             };
             let pr = crate::pr::PrRef::checked(host, owner, repo, "1")
-                .with_context(|| format!("[clones] {key}: host/owner/repo が要る"))?;
+                .with_context(|| t_args("config.clone_key", &[("key", &key)]))?;
             let text = path.to_string_lossy();
             let expanded = ["~", "$HOME"].iter().find_map(|prefix| {
                 let rest = text.strip_prefix(prefix)?;
@@ -197,16 +209,17 @@ impl Config {
             });
             let path = match expanded {
                 Some(rest) => {
-                    let home = home.with_context(|| format!("[clones] {key}: HOME が無い"))?;
+                    let home =
+                        home.with_context(|| t_args("config.clone_home", &[("key", &key)]))?;
                     home.join(rest.trim_start_matches('/'))
                 }
                 None => path,
             };
             if !path.is_absolute() {
-                bail!("[clones] {key}: 相対の path は使えない");
+                bail!(t_args("config.clone_relative", &[("key", &key)]));
             }
             if config.clones.insert(pr.repo_arg(), path).is_some() {
-                bail!("[clones] {key}: 同じリポジトリの設定がある");
+                bail!(t_args("config.clone_duplicate", &[("key", &key)]));
             }
         }
         Ok(config)
@@ -215,11 +228,10 @@ impl Config {
     /// Reads `path`; a missing file is the defaults.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => {
-                Self::parse(&text).with_context(|| format!("{} を読めない", path.display()))
-            }
+            Ok(text) => Self::parse(&text)
+                .with_context(|| t_args("config.read", &[("path", &path.display())])),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("{} を読めない", path.display())),
+            Err(e) => Err(e).with_context(|| t_args("config.read", &[("path", &path.display())])),
         }
     }
 }
@@ -252,6 +264,7 @@ mod tests {
             r#"
             [ui]
             theme = "ink"
+            locale = "ja"
             [gh]
             wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:app", "--"]
             [git]
@@ -262,10 +275,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.ui.theme, Theme::Ink);
+        assert_eq!(config.ui.locale, "ja");
         assert_eq!(config.gh.wrapper[0], "ghtkn");
         assert_eq!(config.git.fetch_auth, FetchAuth::Gh);
         assert_eq!(config.trust.repos, ["github.com/o/r"]);
         assert_eq!(Config::parse("").unwrap(), Config::default());
+        assert_eq!(
+            Config::parse("[ui]\ntheme = \"paper\"").unwrap().ui.locale,
+            "auto"
+        );
+        assert!(Config::parse("[ui]\nlocale = 1").is_err());
         assert!(Config::parse("[ui]\ntheme = \"dark\"").is_err());
     }
 

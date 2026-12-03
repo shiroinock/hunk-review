@@ -10,6 +10,8 @@ use std::{collections::HashMap, ops::Range};
 use anyhow::{Context, Result, bail, ensure};
 use sha2::{Digest, Sha256};
 
+use crate::i18n::{t, t_args};
+
 /// How a file changed (`git diff --raw`'s letter).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -76,18 +78,18 @@ pub fn parse_raw(out: &[u8]) -> Result<Vec<RawEntry>> {
         if meta.is_empty() {
             continue;
         }
-        let meta = std::str::from_utf8(meta).context("git diff --raw が読めない")?;
+        let meta = std::str::from_utf8(meta).with_context(|| t("hunk.invalid_raw"))?;
         let meta = meta
             .strip_prefix(':')
-            .context("git diff --raw が読めない")?;
+            .with_context(|| t("hunk.invalid_raw"))?;
         let parts: Vec<&str> = meta.split(' ').collect();
         let [old_mode, new_mode, old_oid, new_oid, status] = parts.as_slice() else {
-            bail!("git diff --raw が読めない: {meta}");
+            bail!(t_args("hunk.invalid_raw_meta", &[("meta", &meta)]));
         };
         let mode = |m: &str| {
             u32::from_str_radix(m, 8)
                 .map(Mode)
-                .context("mode が読めない")
+                .with_context(|| t("hunk.invalid_mode"))
         };
         let score = || status[1..].parse::<u8>().unwrap_or(0);
         let status = match status.as_bytes().first() {
@@ -97,17 +99,17 @@ pub fn parse_raw(out: &[u8]) -> Result<Vec<RawEntry>> {
             Some(b'T') => Status::TypeChanged,
             Some(b'R') => Status::Renamed(score()),
             Some(b'C') => Status::Copied(score()),
-            _ => bail!("知らない変更の種類: {status}"),
+            _ => bail!(t_args("hunk.invalid_status", &[("status", &status)])),
         };
         let path = fields
             .next()
-            .context("git diff --raw の path が無い")?
+            .with_context(|| t("hunk.missing_path"))?
             .to_vec();
         let (old_path, new_path) = match status {
             Status::Renamed(_) | Status::Copied(_) => {
                 let new = fields
                     .next()
-                    .context("git diff --raw の path が無い")?
+                    .with_context(|| t("hunk.missing_path"))?
                     .to_vec();
                 (path, new)
             }
@@ -200,21 +202,24 @@ pub fn parse_patch(out: &[u8]) -> Result<Vec<PatchFile>> {
                 Some(b'+') => LineKind::Add,
                 Some(b'\\') => continue,
                 // git writes an empty context line as " "; "" is a cut-off patch.
-                None => bail!("patch が途中で切れている"),
-                _ => bail!("hunk の行が読めない: {}", String::from_utf8_lossy(line)),
+                None => bail!(t("hunk.truncated_patch")),
+                _ => bail!(t_args(
+                    "hunk.invalid_line",
+                    &[("line", &String::from_utf8_lossy(line))]
+                )),
             };
             match kind {
                 LineKind::Context => {
-                    ensure!(old_left > 0 && new_left > 0, "hunk の行の数が合わない");
+                    ensure!(old_left > 0 && new_left > 0, t("hunk.line_count"));
                     old_left -= 1;
                     new_left -= 1;
                 }
                 LineKind::Del => {
-                    ensure!(old_left > 0, "hunk の行の数が合わない");
+                    ensure!(old_left > 0, t("hunk.line_count"));
                     old_left -= 1;
                 }
                 LineKind::Add => {
-                    ensure!(new_left > 0, "hunk の行の数が合わない");
+                    ensure!(new_left > 0, t("hunk.line_count"));
                     new_left -= 1;
                 }
             }
@@ -227,7 +232,9 @@ pub fn parse_patch(out: &[u8]) -> Result<Vec<PatchFile>> {
                 ..Default::default()
             });
         } else if line.starts_with(b"@@ ") {
-            let file = files.last_mut().context("diff --git の前に @@ がある")?;
+            let file = files
+                .last_mut()
+                .with_context(|| t("hunk.header_before_file"))?;
             let hunk = parse_hunk_header(line)?;
             old_left = hunk.old_len;
             new_left = hunk.new_len;
@@ -239,13 +246,18 @@ pub fn parse_patch(out: &[u8]) -> Result<Vec<PatchFile>> {
             file.binary = true;
         }
     }
-    ensure!(old_left == 0 && new_left == 0, "patch が途中で切れている");
+    ensure!(old_left == 0 && new_left == 0, t("hunk.truncated_patch"));
     Ok(files)
 }
 
 fn parse_hunk_header(line: &[u8]) -> Result<Hunk> {
     let text = std::str::from_utf8(line).unwrap_or("");
-    let bad = || format!("@@ の行が読めない: {}", String::from_utf8_lossy(line));
+    let bad = || {
+        t_args(
+            "hunk.invalid_header",
+            &[("line", &String::from_utf8_lossy(line))],
+        )
+    };
     let inner = text
         .strip_prefix("@@ -")
         .and_then(|t| t.split_once(" @@"))
@@ -378,7 +390,10 @@ pub fn attach(raw: Vec<RawEntry>, patch: Vec<PatchFile>) -> Result<Vec<FileChang
             mine.push(part);
         }
         if mine.is_empty() {
-            bail!("patch に {} が無い", String::from_utf8_lossy(entry.path()));
+            bail!(t_args(
+                "hunk.missing_file",
+                &[("path", &String::from_utf8_lossy(entry.path()))]
+            ));
         }
         let binary = mine.iter().any(|p| p.binary);
         let hunks = if mine.len() == 1 {
@@ -393,10 +408,10 @@ pub fn attach(raw: Vec<RawEntry>, patch: Vec<PatchFile>) -> Result<Vec<FileChang
         });
     }
     if let Some(left) = parts.next() {
-        bail!(
-            "patch に一覧に無いファイルがある: {}",
-            String::from_utf8_lossy(&left.header)
-        );
+        bail!(t_args(
+            "hunk.extra_file",
+            &[("header", &String::from_utf8_lossy(&left.header))]
+        ));
     }
     Ok(out)
 }
@@ -552,18 +567,19 @@ impl Layout {
         };
         for hunk in hunks {
             let (ob, nb) = (hunk.old_begin(), hunk.new_begin());
-            ensure!(ob >= o && nb >= n, "hunk の順が合わない: {}", hunk.header());
+            ensure!(
+                ob >= o && nb >= n,
+                t_args("hunk.order", &[("header", &hunk.header())])
+            );
             ensure!(
                 ob - o == nb - n,
-                "hunk の間の行の数が合わない: {}",
-                hunk.header()
+                t_args("hunk.gap_count", &[("header", &hunk.header())])
             );
             let gap = ob - o;
             context(&mut blocks, &mut o, &mut n, gap);
             ensure!(
                 ob + hunk.old_len <= old_len && nb + hunk.new_len <= new_len,
-                "hunk がファイルの外に出る: {}",
-                hunk.header()
+                t_args("hunk.outside_file", &[("header", &hunk.header())])
             );
             let first = blocks.len();
             let (mut dels, mut adds): (Vec<&[u8]>, Vec<&[u8]>) = (Vec::new(), Vec::new());
@@ -576,8 +592,7 @@ impl Layout {
                         for k in 0..run {
                             ensure!(
                                 old.raw((o + k) as usize) == new.raw((n + k) as usize),
-                                "文脈の行が base と head で違う: {}",
-                                hunk.header()
+                                t_args("hunk.context_mismatch", &[("header", &hunk.header())])
                             );
                         }
                         context(&mut blocks, &mut o, &mut n, run);
@@ -607,8 +622,7 @@ impl Layout {
             }
             ensure!(
                 o == ob + hunk.old_len && n == nb + hunk.new_len,
-                "hunk の行の数が合わない: {}",
-                hunk.header()
+                t_args("hunk.header_count", &[("header", &hunk.header())])
             );
             let key = hunk_key(path, &dels, &adds);
             let count = counts.entry(key.clone()).or_insert(0);
@@ -629,10 +643,7 @@ impl Layout {
         for span in &mut spans {
             span.count = counts[&span.key];
         }
-        ensure!(
-            old_len - o == new_len - n,
-            "最後の hunk のあとの行の数が合わない"
-        );
+        ensure!(old_len - o == new_len - n, t("hunk.trailing_count"));
         let rest = old_len - o;
         context(&mut blocks, &mut o, &mut n, rest);
         Ok(Layout {
@@ -735,14 +746,14 @@ mod tests {
     #[test]
     fn unquotes_paths() {
         let (path, rest) = unquote(br#""a/\346\227\245 \"x\"\t.txt" b/y"#).unwrap();
-        assert_eq!(path, "a/日 \"x\"\t.txt".as_bytes());
+        assert_eq!(path, "a/\u{65e5} \"x\"\t.txt".as_bytes());
         assert_eq!(rest, b" b/y");
         assert!(unquote(br#""a/\9""#).is_none());
         assert!(unquote(b"\"open").is_none());
         assert!(header_matches(
             br#"diff --git "a/\346\227\245.txt" "b/\346\227\245.txt""#,
-            "日.txt".as_bytes(),
-            "日.txt".as_bytes(),
+            "\u{65e5}.txt".as_bytes(),
+            "\u{65e5}.txt".as_bytes(),
         ));
         assert!(header_matches(
             b"diff --git a/a b c/d b/e f",
@@ -753,7 +764,7 @@ mod tests {
         assert!(header_matches(
             br#"diff --git a/plain "b/\346\227\245""#,
             b"plain",
-            "日".as_bytes()
+            "\u{65e5}".as_bytes()
         ));
     }
 

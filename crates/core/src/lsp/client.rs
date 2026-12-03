@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use super::hover::{self, HoverInfo};
 use super::target::file_uri;
+use crate::i18n::{t, t_args};
 use crate::proc::{Command, Runner, kill_group, redact};
 
 const DEFINITION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -79,7 +80,7 @@ impl Client {
         };
         let response = client.request("initialize", Some(params), initialize_timeout)?;
         serde_json::from_value::<InitializeResult>(response)
-            .context("initialize の答えが読めない")?;
+            .with_context(|| t("lsp_client.invalid_initialize"))?;
         client.notify("initialized", InitializedParams {})?;
         client.initialized = true;
         Ok(client)
@@ -105,8 +106,8 @@ impl Client {
                     result => {
                         read_connected.store(false, Ordering::Relaxed);
                         let error = match result {
-                            Err(err) => err.context("LSP の出力を読めない"),
-                            _ => anyhow::anyhow!("言語サーバーが終了した"),
+                            Err(err) => err.context(t("lsp_client.read")),
+                            _ => anyhow::anyhow!(t("lsp_client.exited")),
                         };
                         let _ = incoming.send(Err(error));
                         break;
@@ -130,7 +131,7 @@ impl Client {
             for packet in writes {
                 if let Err(error) = write_frame(&mut stdin, &packet) {
                     write_connected.store(false, Ordering::Relaxed);
-                    let _ = write_incoming.send(Err(error.context("LSP に書き込めない")));
+                    let _ = write_incoming.send(Err(error.context(t("lsp_client.write"))));
                     break;
                 }
             }
@@ -250,7 +251,7 @@ impl Client {
             return Ok(None);
         };
         let hover: Option<Hover> =
-            serde_json::from_value(reply).context("hover の答えが読めない")?;
+            serde_json::from_value(reply).with_context(|| t("lsp_client.invalid_hover"))?;
         Ok(hover.and_then(|hover| hover::format(hover.contents)))
     }
 
@@ -301,7 +302,7 @@ impl Client {
         if cancelled.as_mut().is_some_and(|check| check()) {
             return Ok(None);
         }
-        anyhow::ensure!(self.is_connected(), "言語サーバーが終了した");
+        anyhow::ensure!(self.is_connected(), t("lsp_client.exited"));
         self.next_id += 1;
         let id = self.next_id;
         let mut packet = json!({ "jsonrpc": "2.0", "id": id, "method": method });
@@ -320,12 +321,12 @@ impl Client {
             let stop = self.stop.as_ref().filter(|_| method != "shutdown");
             if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
                 let _ = self.notify("$/cancelRequest", json!({ "id": id }));
-                bail!("LSP は終了中");
+                bail!(t("proc.lsp_stopping"));
             }
             let left = deadline.saturating_duration_since(now);
             if left.is_zero() {
                 let _ = self.notify("$/cancelRequest", json!({ "id": id }));
-                bail!("LSP {method} が時間切れ");
+                bail!(t_args("lsp_client.timeout", &[("method", &method)]));
             }
             let wait = if cancelled.is_some() {
                 left.min(Duration::from_millis(10))
@@ -337,7 +338,7 @@ impl Client {
             let reply = match self.replies.recv_timeout(wait) {
                 Ok(reply) => reply?,
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("言語サーバーが終了した"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!(t("lsp_client.exited")),
             };
             if reply.get("id").and_then(Value::as_u64) != Some(id) {
                 continue;
@@ -348,13 +349,16 @@ impl Client {
             }
             if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
                 let message = error.get("message").and_then(Value::as_str).unwrap_or("");
-                bail!("LSP {method} が失敗した: {}", redact(message));
+                bail!(t_args(
+                    "lsp_client.failed",
+                    &[("method", &method), ("message", &redact(message))]
+                ));
             }
             return reply
                 .get("result")
                 .cloned()
                 .map(Some)
-                .context("LSP の答えに result が無い");
+                .with_context(|| t("lsp_client.missing_result"));
         }
     }
 
@@ -366,7 +370,7 @@ impl Client {
     fn send(&self, packet: Value) -> Result<()> {
         self.outgoing
             .send(packet)
-            .map_err(|_| anyhow::anyhow!("言語サーバーが終了した"))
+            .map_err(|_| anyhow::anyhow!(t("lsp_client.exited")))
     }
 }
 
@@ -399,25 +403,27 @@ fn read_frame(reader: &mut impl BufRead) -> Result<Option<Value>> {
             return Ok(None);
         }
         if read == 0 || !line.ends_with('\n') {
-            bail!("LSP ヘッダーが途中で終わった");
+            bail!(t("lsp_client.truncated_header"));
         }
         remaining -= read;
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             break;
         }
-        let (name, value) = line.split_once(':').context("LSP ヘッダーが不正")?;
+        let (name, value) = line
+            .split_once(':')
+            .with_context(|| t("lsp_client.invalid_header"))?;
         if name.eq_ignore_ascii_case("Content-Length") {
             let length: usize = value
                 .trim()
                 .parse()
-                .context("LSP の Content-Length が不正")?;
+                .with_context(|| t("lsp_client.invalid_length"))?;
             if length > MAX_CONTENT || content_length.replace(length).is_some() {
-                bail!("LSP の Content-Length が不正");
+                bail!(t("lsp_client.invalid_length"));
             }
         }
     }
-    let mut bytes = vec![0; content_length.context("LSP の Content-Length が無い")?];
+    let mut bytes = vec![0; content_length.with_context(|| t("lsp_client.missing_length"))?];
     reader.read_exact(&mut bytes)?;
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
@@ -454,6 +460,7 @@ mod tests {
 
     #[test]
     fn requests_fail_after_the_eof_error_has_been_consumed() {
+        crate::i18n::set_test_locale("ja");
         let dir = tempfile::tempdir().unwrap();
         let runner = Runner::with(None, &[], dir.path().into(), None);
         let command = Command::new("fake LSP", std::path::PathBuf::from("/bin/sh"))
@@ -462,12 +469,15 @@ mod tests {
 
         // The server sends EOF on stdout but still reads stdin, keeping the writer alive.
         let eof = client.replies.recv_timeout(Duration::from_secs(3)).unwrap();
-        assert_eq!(eof.unwrap_err().to_string(), "言語サーバーが終了した");
+        assert_eq!(
+            eof.unwrap_err().to_string(),
+            crate::i18n::test_messages::LSP_EXITED
+        );
         assert!(!client.is_connected());
         let error = client
             .request("test", None::<()>, Duration::from_millis(100))
             .unwrap_err();
-        assert_eq!(error.to_string(), "言語サーバーが終了した");
+        assert_eq!(error.to_string(), crate::i18n::test_messages::LSP_EXITED);
         assert_eq!(client.next_id, 0);
     }
 
@@ -502,7 +512,7 @@ mod tests {
     #[test]
     fn stdio_frames_count_bytes_and_keep_message_boundaries() {
         let mut buffer = Vec::new();
-        let text = json!({ "text": "あ😀" });
+        let text = json!({ "text": "\u{3042}😀" });
         write_frame(&mut buffer, &text).unwrap();
         write_frame(&mut buffer, &Value::Null).unwrap();
         let mut reader = Cursor::new(buffer);
@@ -514,7 +524,7 @@ mod tests {
 
     #[test]
     fn utf16_offsets_count_surrogate_pairs() {
-        let line = "あ😀z";
+        let line = "\u{3042}😀z";
         for (byte, character) in [(0, 0), (3, 1), (7, 3), (8, 4)] {
             assert_eq!(utf8_to_utf16(line, byte), Some(character));
             assert_eq!(utf16_to_utf8(line, character), Some(byte));

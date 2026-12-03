@@ -140,6 +140,7 @@ fn setup() -> Result<Option<Launch>, String> {
     let args = args()?;
     let dirs = Dirs::from_env().map_err(|e| format!("{e:#}"))?;
     let config = Config::load(&dirs.config_file()).map_err(|e| format!("{e:#}"))?;
+    hunk_review_core::i18n::init(&config.ui.locale, &dirs);
     if args.clean {
         clean(&dirs, &config, args.dry_run).map_err(|e| format!("{e:#}"))?;
         return Ok(None);

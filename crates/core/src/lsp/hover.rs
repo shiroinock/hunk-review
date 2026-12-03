@@ -107,7 +107,7 @@ mod tests {
     #[test]
     fn hover_trims_and_bounds_utf8_at_8_kib() {
         assert_eq!(markup(" \n ".into(), MarkupKind::Markdown), None);
-        let exact = format!("{}日", "a".repeat(LIMIT - 3));
+        let exact = format!("{}\u{65e5}", "a".repeat(LIMIT - 3));
         assert_eq!(
             markup(format!(" {exact}\n"), MarkupKind::Markdown)
                 .unwrap()
@@ -116,7 +116,7 @@ mod tests {
         );
         let prefix = "a".repeat(LIMIT - 2);
         assert_eq!(
-            markup(format!("{prefix}日本"), MarkupKind::Markdown)
+            markup(format!("{prefix}\u{65e5}\u{672c}"), MarkupKind::Markdown)
                 .unwrap()
                 .markdown,
             format!("{prefix}…")

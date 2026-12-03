@@ -127,6 +127,7 @@ fn fixture() -> Fixture {
         cache: tmp.path().join("cache"),
         state: tmp.path().join("state"),
     };
+    hunk_review_core::i18n::init("ja", &dirs);
     let info = PrInfo {
         number: 1,
         title: "t".into(),
@@ -1801,6 +1802,7 @@ impl InterdiffFixture {
             cache: tmp.path().join("cache"),
             state: tmp.path().join("state"),
         };
+        hunk_review_core::i18n::init("ja", &dirs);
         let runner = Runner::new(&dirs).unwrap();
         let git = Git::new(&runner).unwrap();
         let repo = Repo::ensure(&runner, &git, &Repo::path(&dirs, &review_pr(1))).unwrap();

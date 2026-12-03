@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, ensure};
 
 use crate::config::{Config, Dirs};
+use crate::i18n::{t, t_args};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -28,7 +29,13 @@ impl TrustStore {
             Ok(repos) => (repos, None),
             Err(error) => (
                 BTreeSet::new(),
-                Some(format!("{} の読込失敗: {error:#}", self.0.display())),
+                Some(t_args(
+                    "lsp_trust_store.load",
+                    &[
+                        ("path", &self.0.display()),
+                        ("error", &format_args!("{error:#}")),
+                    ],
+                )),
             ),
         }
     }
@@ -43,7 +50,10 @@ impl TrustStore {
             .enumerate()
             .map(|(i, line)| (i, line.trim()))
             .filter(|(_, line)| !line.is_empty())
-            .map(|(i, line)| normalize(line).with_context(|| format!("{} 行目", i + 1)))
+            .map(|(i, line)| {
+                normalize(line)
+                    .with_context(|| t_args("lsp_trust_store.line", &[("line", &(i + 1))]))
+            })
             .collect()
     }
 
@@ -68,7 +78,7 @@ impl TrustStore {
         lock.lock()?;
         let mut repos = self
             .read()
-            .with_context(|| format!("{} の読込失敗", self.0.display()))?;
+            .with_context(|| t_args("lsp_trust_store.read", &[("path", &self.0.display())]))?;
         if add {
             repos.insert(repo);
         } else {
@@ -98,7 +108,7 @@ fn normalize(repo: &str) -> Result<String> {
                     && part
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))),
-        "リポジトリ名が不正",
+        t("lsp_trust_store.invalid_repo"),
     );
     Ok(repo)
 }
@@ -170,12 +180,17 @@ mod tests {
 
     #[test]
     fn rejects_the_whole_store_on_read_error_or_invalid_line() {
+        crate::i18n::set_test_locale("ja");
         let dir = tempfile::tempdir().unwrap();
         let store = TrustStore(dir.path().join("trusted-repos"));
         fs::write(&store.0, "github.com/o/valid\nwrong\n").unwrap();
         let (repos, warning) = store.load();
         assert!(repos.is_empty());
-        assert!(warning.unwrap().contains("2 行目"));
+        assert!(
+            warning
+                .unwrap()
+                .contains(crate::i18n::test_messages::TRUST_LINE_TWO)
+        );
         fs::write(&store.0, [0xff]).unwrap();
         let (repos, warning) = store.load();
         assert!(repos.is_empty() && warning.is_some());

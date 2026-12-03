@@ -8,6 +8,7 @@ use std::ffi::OsString;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{t, t_args};
 use crate::proc::{Command, Env, Runner};
 
 /// A PR: `github.com/owner/repo#123`.
@@ -50,16 +51,19 @@ impl PrRef {
 
     pub(crate) fn checked(host: &str, owner: &str, repo: &str, number: &str) -> Result<Self> {
         if !is_host(host) {
-            bail!("host が読めない: {host}");
+            bail!(t_args("pr.invalid_host", &[("host", &host)]));
         }
         if !is_name(owner) || !is_name(repo) {
-            bail!("owner/repo が読めない: {owner}/{repo}");
+            bail!(t_args(
+                "pr.invalid_repo",
+                &[("owner", &owner), ("repo", &repo)]
+            ));
         }
         let number: u64 = number
             .parse()
             .ok()
             .filter(|n| *n > 0)
-            .with_context(|| format!("PR の番号が読めない: {number}"))?;
+            .with_context(|| t_args("pr.invalid_number", &[("number", &number)]))?;
         Ok(Self {
             host: host.to_ascii_lowercase(),
             // GitHub's names are not case-sensitive: one PR, one place in the cache.
@@ -106,7 +110,7 @@ pub fn parse(
         if parts.len() >= 5 && parts[3] == "pull" {
             return PrRef::new(parts[0], parts[1], parts[2], parts[4]);
         }
-        bail!("PR の URL が読めない: {target}");
+        bail!(t_args("pr.invalid_url", &[("target", &target)]));
     }
     if let Some((repo, number)) = target.rsplit_once('#') {
         if repo.is_empty() {
@@ -117,14 +121,14 @@ pub fn parse(
         return match parts.as_slice() {
             [owner, name] => PrRef::new("github.com", owner, name, number),
             [host, owner, name] => PrRef::new(host, owner, name, number),
-            _ => bail!("owner/repo#番号 が読めない: {target}"),
+            _ => bail!(t_args("pr.invalid_slug", &[("target", &target)])),
         };
     }
     if target.bytes().all(|b| b.is_ascii_digit()) && !target.is_empty() {
         let (host, owner, name) = local()?;
         return PrRef::new(&host, &owner, &name, target);
     }
-    bail!("PR が読めない: {target}(owner/repo#123・URL・番号)")
+    bail!(t_args("pr.invalid_target", &[("target", &target)]))
 }
 
 /// The host, owner and repository in a remote's URL (`https://host/o/r(.git)`,
@@ -142,7 +146,7 @@ pub fn parse_remote(url: &str) -> Result<(String, String, String)> {
         let host = user_host.split_once('@').map_or(user_host, |(_, h)| h);
         format!("{host}/{path}")
     } else {
-        bail!("remote の URL が読めない: {url}");
+        bail!(t_args("pr.invalid_remote", &[("url", &url)]));
     };
     let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
     match parts.as_slice() {
@@ -151,7 +155,7 @@ pub fn parse_remote(url: &str) -> Result<(String, String, String)> {
             let p = PrRef::new(host, owner, repo, "1")?;
             Ok((p.host, p.owner, p.repo))
         }
-        _ => bail!("remote の URL が読めない: {url}"),
+        _ => bail!(t_args("pr.invalid_remote", &[("url", &url)])),
     }
 }
 
@@ -175,17 +179,17 @@ pub const PR_FIELDS: &str =
 
 impl PrInfo {
     pub fn parse(json: &[u8], expect: &PrRef) -> Result<Self> {
-        let info: PrInfo = serde_json::from_slice(json).context("gh pr view の答えが読めない")?;
+        let info: PrInfo = serde_json::from_slice(json).with_context(|| t("pr.pr_reply"))?;
         if info.number != expect.number {
-            bail!("gh が別の PR を返した(#{})", info.number);
+            bail!(t_args("pr.wrong_pr", &[("number", &info.number)]));
         }
         for oid in [&info.base_ref_oid, &info.head_ref_oid] {
             if !is_oid(oid) {
-                bail!("commit が読めない: {oid}");
+                bail!(t_args("pr.invalid_commit", &[("sha", &oid)]));
             }
         }
         if !is_branch(&info.base_ref_name) {
-            bail!("base のブランチの名前が読めない: {}", info.base_ref_name);
+            bail!(t_args("pr.invalid_base", &[("base", &info.base_ref_name)]));
         }
         Ok(info)
     }
@@ -279,7 +283,7 @@ impl Gh {
                 .arg("--json")
                 .arg("isPrivate"),
         )?;
-        let repo: Repo = serde_json::from_slice(&out).context("gh repo view の答えが読めない")?;
+        let repo: Repo = serde_json::from_slice(&out).with_context(|| t("pr.repo_reply"))?;
         Ok(repo.is_private)
     }
 }
@@ -289,7 +293,7 @@ mod tests {
     use super::*;
 
     fn no_local() -> Result<(String, String, String)> {
-        bail!("手元の clone の外")
+        bail!(t("pr.outside_clone"))
     }
 
     #[test]
@@ -352,7 +356,7 @@ mod tests {
     fn branch_names() {
         assert!(is_branch("main"));
         assert!(is_branch("release/1.2"));
-        assert!(is_branch("日本語"));
+        assert!(is_branch("\u{65e5}\u{672c}\u{8a9e}"));
         for bad in ["-x", "a:b", "a..b", "a b", "+x/*", "x.lock", "a/.b", "@"] {
             assert!(!is_branch(bad), "{bad}");
         }

@@ -26,6 +26,7 @@ nix run github:shiroinock/hunk-review -- 123            # 手元の clone の中
 ```toml
 [ui]
 theme = "system"     # "system"・"paper"・"ink"
+locale = "auto"     # 環境・OS に従う。"ja"・"en" で固定
 
 [gh]
 # gh をこのコマンドで包む(wrapper + ["gh", 引数…])。省くと gh をそのまま起こす

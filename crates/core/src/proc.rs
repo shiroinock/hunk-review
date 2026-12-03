@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::config::Dirs;
+use crate::i18n::{t, t_args};
 
 /// What a child's environment starts from, and what is taken out or put in.
 #[derive(Clone, Debug, Default)]
@@ -115,7 +116,7 @@ impl Runner {
     /// directory. Makes the cache's empty directory.
     pub fn new(dirs: &Dirs) -> Result<Self> {
         std::fs::create_dir_all(dirs.empty())
-            .with_context(|| format!("{} を作れない", dirs.empty().display()))?;
+            .with_context(|| t_args("proc.create_dir", &[("path", &dirs.empty().display())]))?;
         let _ = std::fs::create_dir_all(dirs.log());
         Ok(Self::with(
             std::env::var_os("PATH").as_deref(),
@@ -182,7 +183,7 @@ impl Runner {
         let found = if program.contains('/') {
             let path = PathBuf::from(program);
             if !path.is_absolute() {
-                bail!("{program}: 相対の path は使えない");
+                bail!(t_args("proc.relative_program", &[("program", &program)]));
             }
             is_executable(&path).then_some(path)
         } else {
@@ -192,7 +193,7 @@ impl Runner {
                 .find(|p| is_executable(p))
         };
         let Some(found) = found else {
-            bail!("{program} が見つからない");
+            bail!(t_args("proc.program_missing", &[("program", &program)]));
         };
         let real = canonical(&found);
         let parent = found.parent().map(canonical);
@@ -201,7 +202,7 @@ impl Runner {
                 || real.starts_with(f)
                 || parent.as_ref().is_some_and(|p| p.starts_with(f))
         }) {
-            bail!("{program}: worktree やキャッシュの中のものは起こさない");
+            bail!(t_args("proc.program_forbidden", &[("program", &program)]));
         }
         Ok(found)
     }
@@ -231,7 +232,7 @@ impl Runner {
             .stderr(Stdio::piped());
         let mut child = child
             .spawn()
-            .with_context(|| format!("{} を起こせない", command.label))?;
+            .with_context(|| t_args("proc.spawn", &[("command", &command.label)]))?;
         let writer = command.stdin.clone().and_then(|input| {
             child.stdin.take().map(|mut stdin| {
                 std::thread::spawn(move || {
@@ -241,7 +242,7 @@ impl Runner {
         });
         let output = child
             .wait_with_output()
-            .with_context(|| format!("{} が終わらない", command.label))?;
+            .with_context(|| t_args("proc.wait", &[("command", &command.label)]))?;
         if let Some(writer) = writer {
             let _ = writer.join();
         }
@@ -257,7 +258,10 @@ impl Runner {
     }
 
     fn process(&self, command: &Command) -> Result<std::process::Command> {
-        let (program, args) = command.argv.split_first().context("空のコマンド")?;
+        let (program, args) = command
+            .argv
+            .split_first()
+            .with_context(|| t("proc.empty_command"))?;
         let mut process = std::process::Command::new(program);
         process
             .args(args)
@@ -269,22 +273,24 @@ impl Runner {
 
     /// A server has its own process group so a forced stop also stops its children.
     pub(crate) fn spawn_server(&self, command: &Command) -> Result<Child> {
-        anyhow::ensure!(!self.stopping(), "LSP は終了中");
+        anyhow::ensure!(!self.stopping(), t("proc.lsp_stopping"));
         self.process(command)?
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .with_context(|| format!("{} を起こせない", command.label))
+            .with_context(|| t_args("proc.spawn", &[("command", &command.label)]))
     }
 
     /// Runs a command that does not need to exchange data with its parent.
     pub(crate) fn run_quiet(&self, command: &Command, timeout: Duration) -> Result<()> {
-        anyhow::ensure!(!self.stopping(), "LSP は終了中");
+        anyhow::ensure!(!self.stopping(), t("proc.lsp_stopping"));
         // A file lets the child write while we poll without waiting for pipe EOF.
-        let mut stderr = tempfile::tempfile().context("標準エラーの一時ファイルを作れない")?;
-        let capture = stderr.try_clone().context("標準エラーを記録できない")?;
+        let mut stderr = tempfile::tempfile().with_context(|| t("proc.stderr_temp"))?;
+        let capture = stderr
+            .try_clone()
+            .with_context(|| t("proc.stderr_capture"))?;
         let mut child = self
             .process(command)?
             .process_group(0)
@@ -292,13 +298,13 @@ impl Runner {
             .stdout(Stdio::null())
             .stderr(capture)
             .spawn()
-            .with_context(|| format!("{} を起こせない", command.label))?;
+            .with_context(|| t_args("proc.spawn", &[("command", &command.label)]))?;
         let deadline = Instant::now() + timeout;
         loop {
             if self.stopping() {
                 kill_group(&mut child);
                 self.log(&command.label, None);
-                bail!("LSP は終了中");
+                bail!(t("proc.lsp_stopping"));
             }
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -322,11 +328,12 @@ impl Runner {
                 Ok(None) => {
                     kill_group(&mut child);
                     self.log(&command.label, None);
-                    bail!("{} が時間切れ", command.label);
+                    bail!(t_args("proc.timeout", &[("command", &command.label)]));
                 }
                 Err(error) => {
                     kill_group(&mut child);
-                    return Err(error).with_context(|| format!("{} が終わらない", command.label));
+                    return Err(error)
+                        .with_context(|| t_args("proc.wait", &[("command", &command.label)]));
                 }
             }
         }
@@ -400,14 +407,14 @@ fn command_failure(label: &str, status: ExitStatus, stderr: &[u8]) -> anyhow::Er
     let stderr = String::from_utf8_lossy(stderr);
     let mut tail: Vec<&str> = stderr.trim_end().lines().rev().take(6).collect();
     tail.reverse();
-    let message = format!(
-        "{label} が失敗した(終わりのコード {}){}{}",
-        status
-            .code()
-            .map_or_else(|| "なし".to_string(), |c| c.to_string()),
-        if tail.is_empty() { "" } else { ": " },
-        redact(&tail.join("\n"))
-    );
+    let code = status
+        .code()
+        .map_or_else(|| t("proc.no_exit_code").to_owned(), |c| c.to_string());
+    let mut message = t_args("proc.failed", &[("command", &label), ("code", &code)]);
+    if !tail.is_empty() {
+        message.push_str(": ");
+        message.push_str(&redact(&tail.join("\n")));
+    }
     CommandFailure {
         code: status.code(),
         message,
@@ -531,7 +538,10 @@ mod tests {
             "bad credentials ghp_… for github_pat_…"
         );
         assert_eq!(redact("ghs_"), "ghs_");
-        assert_eq!(redact("xghp_abc 日本 gho_Z9"), "xghp_abc 日本 gho_…");
+        assert_eq!(
+            redact("xghp_abc \u{65e5}\u{672c} gho_Z9"),
+            "xghp_abc \u{65e5}\u{672c} gho_…"
+        );
     }
 
     #[test]
@@ -576,10 +586,11 @@ mod tests {
             tmp.path().into(),
             None,
         );
+        crate::i18n::set_test_locale("ja");
         assert_eq!(runner.resolve("tool").unwrap(), good);
         assert_eq!(
             runner.resolve("node").unwrap_err().to_string(),
-            "node: worktree やキャッシュの中のものは起こさない",
+            crate::i18n::test_messages::NODE_FORBIDDEN,
         );
         assert!(runner.resolve(evil.to_str().unwrap()).is_err());
         assert!(runner.resolve("bin/tool").is_err());
@@ -613,6 +624,7 @@ mod tests {
 
     #[test]
     fn a_failure_names_the_command_and_masks_tokens() {
+        crate::i18n::set_test_locale("ja");
         let path = std::env::var_os("PATH");
         let runner = Runner::with(path.as_deref(), &[], std::env::temp_dir(), None);
         let sh = runner.resolve("sh").unwrap();
@@ -624,11 +636,14 @@ mod tests {
             .run(&Command::new("sh", sh).args(["-c", "echo token ghp_secret1 >&2; exit 3"]))
             .unwrap_err()
             .to_string();
-        assert_eq!(err, "sh が失敗した(終わりのコード 3): token ghp_…");
+        assert_eq!(err, crate::i18n::test_messages::SH_FAILURE);
     }
 
     #[test]
     fn quiet_npm_kills_grandchildren_on_success_failure_and_timeout() {
+        use crate::i18n::{set_test_locale, test_messages};
+
+        set_test_locale("ja");
         let tmp = tempfile::tempdir().unwrap();
         let runner = Runner::with(None, &[], tmp.path().into(), None);
         let npm = tmp.path().join("npm");
@@ -649,8 +664,8 @@ esac
 
         for (exit, expected_error) in [
             ("0", None),
-            ("1", Some("npm ci が失敗した(終わりのコード 1)")),
-            ("timeout", Some("npm ci が時間切れ")),
+            ("1", Some(test_messages::NPM_FAILURE)),
+            ("timeout", Some(test_messages::NPM_TIMEOUT)),
         ] {
             let marker = tmp.path().join(exit);
             let command = Command::new("npm ci", PathBuf::from("/bin/sh"))
