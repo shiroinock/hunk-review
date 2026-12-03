@@ -438,6 +438,7 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 - **`mergeBase` と読み手**:印の形は version 1 のまま、`mergeBase` は省ける項目。読み手が知らない項目を落とさないよう、`Mark` に `#[serde(flatten)] extra: BTreeMap<String, serde_json::Value>` を持たせ、書き戻しでも保つ。version は上げない。
 - **mergeBase から付けたときの head の hunk の作り直し**:「差分の取り方」と同じ呼び出し(`Repo::diff(mergeBase, 付けたときの head)`:範囲全体・`-M -U3`・利用者の設定を切る・attributes を読ませない)で hunk を作り、`Layout::build` と同じ key・occurrence の付け方にする(別の経路を作らない)。
 - **段 4 から回されたもの**:
+  - worktree を掃除するときは取得用の `refs/hunk-review/pr/<番号>` も消し、次に開いたときの fetch で作り直す。印の head は `refs/hunk-review/marks/` で保つ。
   - `pr-<番号>.lock` は、閉じた PR の掃除(30 日)で、worktree・印のファイルと一緒に消す。
   - 閉じて 30 日以上でも、印ファイルの更新か PR の lock の更新から 1 日未満なら、印と ref を残す。
   - 状態の問い合わせは 1 回 20 件まで。同じ `gh pr view --json state,closedAt` で閉じた日も取る。worktree がある候補を先に、最後に使った時刻が古い順で調べる。使ってから 1 日未満の worktree と、印のファイルを更新してから 1 日未満の印だけの候補は問わない。残った印だけの候補は更新時刻が古い順に並べ、Unix epoch からの経過日数をその件数で割った余りだけ先頭を末尾に回す。候補が同じなら同じ日の再実行では順序が揃い、翌日は開始位置が 1 件進む。前回の位置は保存しない。

@@ -193,15 +193,16 @@ impl Marks {
                 Ok(Some(lock)) => {
                     let saved = Repo::cache_exists(&self.dirs, &git_dir).and_then(|exists| {
                         ensure!(exists && is_oid(head), "印の head を保持できない");
-                        let kind = runner.run(
-                            &git.local("git cat-file", Some(&git_dir))
-                                .args(["cat-file", "-t", head]),
-                        )?;
-                        ensure!(kind == b"commit\n", "印の head が commit でない");
+                        let reference = mark_ref(self.pr.number, head);
+                        if fs::read_to_string(git_dir.join(&reference))
+                            .is_ok_and(|contents| contents.trim_end() == head)
+                        {
+                            return Ok(());
+                        }
                         runner.run(&git.local("git update-ref", Some(&git_dir)).args([
                             "update-ref",
                             "--no-deref",
-                            &mark_ref(self.pr.number, head),
+                            &reference,
                             head,
                         ]))?;
                         Ok(())

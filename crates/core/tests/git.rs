@@ -692,12 +692,22 @@ fn stage4_cleans_only_idle_worktrees() {
     repo.fetch(&runner, &git, url.as_str(), 1, "main", FetchVia::Anonymous)
         .unwrap();
     let mark_ref = viewed_ref(1, &f.info.head_ref_oid);
+    Marks::load(&f.dirs, &review_pr(1))
+        .unwrap()
+        .set(
+            &runner,
+            &git,
+            mark_target(),
+            true,
+            &f.info.head_ref_oid,
+            &f.info.base_ref_oid,
+        )
+        .unwrap();
     fixture_git(
         &repo.git_dir,
-        &["update-ref", &mark_ref, &f.info.head_ref_oid],
+        &["update-ref", &head_ref(3), &f.info.head_ref_oid],
     );
-    let marks = f.dirs.state.join("marks/example.com/o/r/pr-1.json");
-    write(&f.dirs.state, "marks/example.com/o/r/pr-1.json", b"marks");
+    let marks = mark_file(&f.dirs, 1);
     let now = SystemTime::now();
     let worktree = |n| Repo::worktree_path(&f.dirs, &review_pr(n));
     let one = worktree(1);
@@ -787,12 +797,15 @@ esac
         dry_run,
         [
             ("pr-1".into(), "長期間未使用".into()),
-            ("pr-3".into(), "終了".into())
+            ("1".into(), "ref の掃除".into()),
+            ("pr-3".into(), "終了".into()),
+            ("3".into(), "ref の掃除".into()),
         ]
     );
     assert!(one.exists() && worktree(3).exists() && legacy.exists());
     assert!(!worktree(7).with_extension("lock").exists());
     assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_some());
+    assert!(repo.rev_parse(&runner, &git, &head_ref(3)).is_some());
     assert_eq!(clean(false), dry_run);
     assert!(!one.exists() && !worktree(3).exists() && legacy.exists());
     assert!(worktree(2).exists() && worktree(4).exists() && worktree(6).exists());
@@ -804,7 +817,8 @@ esac
     assert!(now.duration_since(initialized).unwrap_or_default() < Duration::from_secs(1));
     assert!(worktree(5).is_symlink() && outside.exists() && invalid.exists());
     assert!(repo.git_dir.is_dir() && marks.is_file());
-    assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_some());
+    assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_none());
+    assert!(repo.rev_parse(&runner, &git, &head_ref(3)).is_none());
     assert!(repo.rev_parse(&runner, &git, &base_ref("main")).is_some());
     assert!(repo.rev_parse(&runner, &git, &mark_ref).is_some());
 }
@@ -836,6 +850,33 @@ fn mark_fixture() -> (Fixture, Runner, Git, Repo) {
     repo.fetch(&runner, &git, url.as_str(), 1, "main", FetchVia::Anonymous)
         .unwrap();
     (f, runner, git, repo)
+}
+
+#[test]
+fn setting_the_same_viewed_mark_reuses_the_loose_ref_without_git() {
+    let (f, runner, git, repo) = mark_fixture();
+    let head = &f.info.head_ref_oid;
+    let base = &f.info.base_ref_oid;
+    let mut marks = Marks::load(&f.dirs, &review_pr(1)).unwrap();
+    let log = f.dirs.log().join("hunk-review.log");
+    let before = std::fs::read_to_string(&log).unwrap();
+
+    marks
+        .set(&runner, &git, mark_target(), true, head, base)
+        .unwrap();
+    assert!(repo.git_dir.join(viewed_ref(1, head)).is_file());
+    let after = std::fs::read_to_string(&log).unwrap();
+    let commands: Vec<_> = after[before.len()..]
+        .lines()
+        .map(|line| line.split_once(' ').unwrap().1)
+        .collect();
+    assert_eq!(commands, ["git update-ref 0"]);
+
+    marks
+        .set(&runner, &git, mark_target(), true, head, base)
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), after);
+    assert!(marks.is_viewed(&mark_target()));
 }
 
 #[test]
@@ -995,6 +1036,72 @@ fn cleanup_gh(f: &Fixture, script: &str) -> Gh {
     Gh {
         program: path,
         wrapper: vec![],
+    }
+}
+
+#[test]
+fn cleanup_preserves_expired_marks_if_the_worktree_becomes_a_symlink() {
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let (f, runner, git, repo) = mark_fixture();
+    let pr = review_pr(1);
+    let head = &f.info.head_ref_oid;
+    let mark = mark_file(&f.dirs, 1);
+    let worktree = Repo::worktree_path(&f.dirs, &pr);
+    let worktree_lock = worktree.with_extension("lock");
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600); // 2026-01-01
+    let old = now - Duration::from_secs(2 * 86_400);
+    Marks::load(&f.dirs, &pr)
+        .unwrap()
+        .set(
+            &runner,
+            &git,
+            mark_target(),
+            true,
+            head,
+            &f.info.base_ref_oid,
+        )
+        .unwrap();
+    File::open(&mark).unwrap().set_modified(old).unwrap();
+    fs::create_dir_all(&worktree).unwrap();
+    File::create(&worktree_lock)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let outside = f._tmp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    // 候補の列挙後、状態を問い合わせている間に worktree を置き換える。
+    let gh = cleanup_gh(
+        &f,
+        &format!(
+            "rmdir '{}' && ln -s '{}' '{}' || exit 1\necho '{{\"state\":\"CLOSED\",\"closedAt\":\"2025-12-01T00:00:00Z\"}}'\n",
+            worktree.display(),
+            outside.display(),
+            worktree.display(),
+        ),
+    );
+    let mut reported = Vec::new();
+    run(
+        &f.dirs,
+        &Cleanup {
+            unused_days: 0,
+            closed: true,
+        },
+        &runner,
+        &git,
+        Some(&gh),
+        RunOptions {
+            now,
+            dry_run: false,
+        },
+        |path, _| reported.push(path.to_owned()),
+    )
+    .unwrap();
+    assert!(worktree.is_symlink() && outside.is_dir() && reported.is_empty());
+    assert!(mark.is_file() && mark.with_extension("lock").is_file() && worktree_lock.is_file());
+    for reference in [viewed_ref(1, head), head_ref(1)] {
+        assert!(repo.rev_parse(&runner, &git, &reference).is_some());
     }
 }
 

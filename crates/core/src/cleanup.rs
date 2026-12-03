@@ -466,7 +466,12 @@ impl Cleaner<'_> {
             pr, worktree, mark, ..
         } = candidate;
         let path = match worktree {
-            Some(path) => path.clone(),
+            Some(path) => {
+                if checked_worktree(root, path)?.is_none() {
+                    return Ok(());
+                }
+                path.clone()
+            }
             None => {
                 let path = root
                     .join(&pr.host)
@@ -593,9 +598,15 @@ impl Cleaner<'_> {
         {
             return Ok(());
         }
-        if let Some(reason) = reason
-            && let Some(real) = checked_worktree(root, &path)?
-        {
+        let real = if worktree.is_some() {
+            let Some(real) = checked_worktree(root, &path)? else {
+                return Ok(());
+            };
+            Some(real)
+        } else {
+            None
+        };
+        if let (Some(reason), Some(real)) = (reason, real) {
             if !self.dry_run {
                 if has_clone {
                     Repo {
@@ -612,9 +623,12 @@ impl Cleaner<'_> {
                 ));
             }
             report(&real, reason);
+            if has_clone {
+                self.remove_head_ref(pr, &git_dir, report)?;
+            }
         }
         if expired {
-            self.expired(pr, &lock_name, &git_dir, has_clone, report)?;
+            self.expired(candidate, &lock_name, &git_dir, has_clone, report)?;
         }
         Ok(())
     }
@@ -691,13 +705,14 @@ impl Cleaner<'_> {
 
     fn expired(
         &mut self,
-        pr: &PrRef,
+        candidate: &Candidate,
         worktree_lock: &Path,
         git_dir: &Path,
         has_clone: bool,
         report: &mut impl FnMut(&Path, &str),
     ) -> Result<()> {
         const REASON: &str = "閉じて 30 日以上";
+        let pr = &candidate.pr;
         let mark = Marks::path(self.dirs, pr);
         if self.marked_heads(pr).is_err() {
             self.runner
@@ -727,13 +742,8 @@ impl Cleaner<'_> {
             for reference in self.refs(git_dir, &prefix)? {
                 self.remove_ref(git_dir, &reference, report)?;
             }
-            let head = head_ref(pr.number);
-            if self
-                .refs(git_dir, &head)?
-                .iter()
-                .any(|reference| reference == &head)
-            {
-                self.remove_ref(git_dir, &head, report)?;
+            if candidate.worktree.is_none() {
+                self.remove_head_ref(pr, git_dir, report)?;
             }
         }
         for path in [mark.as_path(), mark_lock.as_path(), worktree_lock] {
@@ -746,6 +756,19 @@ impl Cleaner<'_> {
                 }
                 report(path, REASON);
             }
+        }
+        Ok(())
+    }
+
+    fn remove_head_ref(
+        &mut self,
+        pr: &PrRef,
+        git_dir: &Path,
+        report: &mut impl FnMut(&Path, &str),
+    ) -> Result<()> {
+        let head = head_ref(pr.number);
+        if self.refs(git_dir, &head)?.contains(&head) {
+            self.remove_ref(git_dir, &head, report)?;
         }
         Ok(())
     }
