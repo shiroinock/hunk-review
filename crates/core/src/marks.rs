@@ -47,17 +47,33 @@ impl MarkTarget {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Mark {
+pub struct Mark {
     #[serde(flatten)]
     id: MarkId,
-    count: u32,
-    viewed_at: String,
-    head: String,
+    pub count: u32,
+    pub viewed_at: String,
+    pub head: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    merge_base: Option<String>,
+    pub merge_base: Option<String>,
     #[serde(flatten)]
     extra: BTreeMap<String, serde_json::Value>,
 }
+
+impl Mark {
+    pub fn path(&self) -> &str {
+        &self.id.path
+    }
+
+    pub fn key(&self) -> &str {
+        &self.id.key
+    }
+
+    pub fn occurrence(&self) -> u32 {
+        self.id.occurrence
+    }
+}
+
+type Entries = BTreeMap<(MarkId, String), Mark>;
 
 /// A saved mark whose identity or count did not carry over to the current hunks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,7 +115,7 @@ pub struct Marks {
     dirs: Dirs,
     path: PathBuf,
     pr: PrRef,
-    entries: BTreeMap<MarkId, Mark>,
+    entries: Entries,
 }
 
 impl Marks {
@@ -128,13 +144,38 @@ impl Marks {
     }
 
     pub(crate) fn heads(&self) -> impl Iterator<Item = &str> {
-        self.entries.values().map(|mark| mark.head.as_str())
+        self.iter().map(|mark| mark.head.as_str())
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Mark> {
+        self.entries.values()
     }
 
     pub fn is_viewed(&self, target: &MarkTarget) -> bool {
+        self.matching(target).next().is_some()
+    }
+
+    /// All saved versions whose mark matches the hunk's identity and count.
+    pub fn viewed_heads(&self, target: &MarkTarget) -> Vec<(&str, &str)> {
+        self.matching(target)
+            .map(|mark| (mark.head.as_str(), mark.viewed_at.as_str()))
+            .collect()
+    }
+
+    fn matching(&self, target: &MarkTarget) -> impl Iterator<Item = &Mark> {
         self.entries
-            .get(&target.id)
-            .is_some_and(|mark| mark.count == target.count)
+            .range((target.id.clone(), String::new())..)
+            .map(|(_, mark)| mark)
+            .take_while(move |mark| mark.id == target.id)
+            .filter(move |mark| mark.count == target.count)
+    }
+
+    pub fn count_at(&self, head: &str) -> usize {
+        self.marks_at(head).count()
+    }
+
+    pub fn marks_at(&self, head: &str) -> impl Iterator<Item = &Mark> {
+        self.iter().filter(move |mark| mark.head == head)
     }
 
     pub fn uncarried(&self, path: &str, hunks: &[HunkSpan]) -> Vec<UncarriedMark<'_>> {
@@ -142,18 +183,11 @@ impl Marks {
             .iter()
             .map(|span| ((span.key.as_str(), span.occurrence), span.count))
             .collect();
-        let first = MarkId {
-            path: path.into(),
-            key: String::new(),
-            occurrence: 0,
-        };
-        self.entries
-            .range(first..)
-            .take_while(|(id, _)| id.path == path)
-            .filter(|(id, mark)| counts.get(&(id.key.as_str(), id.occurrence)) != Some(&mark.count))
-            .map(|(id, mark)| UncarriedMark {
-                key: &id.key,
-                occurrence: id.occurrence,
+        self.at_path(path)
+            .filter(|mark| counts.get(&(mark.key(), mark.occurrence())) != Some(&mark.count))
+            .map(|mark| UncarriedMark {
+                key: mark.key(),
+                occurrence: mark.occurrence(),
                 viewed_at: &mark.viewed_at,
                 head: &mark.head,
                 merge_base: mark.merge_base.as_deref(),
@@ -163,15 +197,19 @@ impl Marks {
 
     /// Whether the saved review has any mark at this path, including older hunks.
     pub fn has_path(&self, path: &str) -> bool {
+        self.at_path(path).next().is_some()
+    }
+
+    fn at_path(&self, path: &str) -> impl Iterator<Item = &Mark> {
         let first = MarkId {
             path: path.into(),
             key: String::new(),
             occurrence: 0,
         };
         self.entries
-            .range(first..)
-            .next()
-            .is_some_and(|(id, _)| id.path == path)
+            .range((first, String::new())..)
+            .map(|(_, mark)| mark)
+            .take_while(move |mark| mark.path() == path)
     }
 
     pub fn reload(&mut self) -> Result<()> {
@@ -179,7 +217,7 @@ impl Marks {
         Ok(())
     }
 
-    fn read(&self) -> Result<BTreeMap<MarkId, Mark>> {
+    fn read(&self) -> Result<Entries> {
         let read = || {
             let bytes = match fs::read(&self.path) {
                 Ok(bytes) => bytes,
@@ -195,7 +233,9 @@ impl Marks {
             let mut entries = BTreeMap::new();
             for mark in doc.marks {
                 ensure!(
-                    entries.insert(mark.id.clone(), mark).is_none(),
+                    entries
+                        .insert((mark.id.clone(), mark.head.clone()), mark)
+                        .is_none(),
                     t("marks.duplicate")
                 );
             }
@@ -283,21 +323,22 @@ impl Marks {
             }
         };
         let mut entries = self.read()?;
+        let entry = (id.clone(), head.to_owned());
         if viewed {
             let extra = entries
-                .remove(&id)
+                .remove(&entry)
                 .map_or_else(BTreeMap::new, |mark| mark.extra);
             let mark = Mark {
-                id: id.clone(),
+                id,
                 count,
                 viewed_at: timestamp(SystemTime::now())?,
                 head: head.into(),
                 merge_base: Some(merge_base.into()),
                 extra,
             };
-            entries.insert(id, mark);
+            entries.insert(entry, mark);
         } else {
-            entries.remove(&id);
+            entries.remove(&entry);
         }
         let doc = Document {
             version: VERSION,
@@ -456,7 +497,7 @@ mod tests {
         fs::write(&marks.path, serde_json::to_vec(&doc).unwrap()).unwrap();
 
         let mut marks = Marks::load(&dirs, &pr).unwrap();
-        assert_eq!(marks.entries[&target(0).id].merge_base, None);
+        assert_eq!(marks.entries[&(target(0).id, HEAD.into())].merge_base, None);
         marks.update(target(1), true, HEAD, BASE).unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&fs::read(&marks.path).unwrap()).unwrap();
@@ -469,7 +510,7 @@ mod tests {
         marks.update(target(0), true, HEAD, BASE).unwrap();
         marks.update(target(0), true, HEAD, HEAD).unwrap();
         marks.reload().unwrap();
-        let mark = &marks.entries[&target(0).id];
+        let mark = &marks.entries[&(target(0).id, HEAD.into())];
         assert_eq!(mark.merge_base.as_deref(), Some(HEAD));
         assert_eq!(mark.extra["future"], serde_json::json!({"details": [1, 2]}));
     }
