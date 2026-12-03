@@ -120,8 +120,8 @@ Linux では `⌃` は `Ctrl`。
 
 困ったとき
 
-- 印は `$XDG_STATE_HOME/hunk-review/marks/<host>/<owner>/<repo>/pr-<番号>.json`。消すと「見ていない」に戻る。ログは `$XDG_STATE_HOME/hunk-review/log/`。
-- キャッシュ(clone と worktree)は `$XDG_CACHE_HOME/hunk-review/` の `repos` と `worktrees`。壊れたら消すと、次に開くとき取り直す。
+- 印は `$XDG_STATE_HOME/hunk-review/marks/<host>/<owner>/<repo>/pr-<番号>.json`。窓を閉じてから消すと「見ていない」に戻る(開いたままだと、次に印を切り替えたときに書き戻される)。ログは `$XDG_STATE_HOME/hunk-review/log/`。
+- キャッシュ(clone と worktree)は `$XDG_CACHE_HOME/hunk-review/` の `repos` と `worktrees`。壊れたら、窓を閉じてから消すと、次に開くとき取り直す。
 - 「別の窓で開いている」は、同じ PR をもう1つの窓が開いている(または掃除中)。閉じて開き直す。
 - 手元の clone を借りたあと「手元の clone の object が無い」と出たら、窓を閉じて `repos/<host>/<owner>/<repo>.git` と `worktrees/<host>/<owner>/<repo>/` の両方を消す。
 
