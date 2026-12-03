@@ -15,6 +15,7 @@ use gpui::{
 use hunk_review_core::catchup::HunkState;
 use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
 use hunk_review_core::i18n::{t, t_args};
+use hunk_review_core::interdiff::CompareFrom;
 use hunk_review_core::marks::{MarkTarget, Marks, Progress};
 use hunk_review_core::pr::PrRef;
 use hunk_review_core::repo::MissingAlternate;
@@ -43,6 +44,7 @@ use crate::review_progress::{
 };
 use crate::scroll_anchor::ScrollAnchor;
 
+mod comparison;
 mod definition;
 mod hover;
 mod keys;
@@ -184,6 +186,7 @@ pub enum FileState {
     Binary,
     Shown {
         view: DiffView,
+        normal: Option<Arc<comparison::NormalDiff>>,
         _subscription: Subscription,
     },
 }
@@ -376,6 +379,9 @@ pub struct Review {
     /// Keep the failed position so the next version key can continue past it.
     version_error: Option<String>,
     catchup_task: Option<CatchupTask>,
+    compare_from: CompareFrom,
+    comparison: comparison::Comparison,
+    pinned: Option<String>,
     cleanup_started: bool,
     worker: Option<Worker>,
     lsp_enabled: bool,
@@ -407,7 +413,7 @@ enum Loaded {
     Binary,
     Diff {
         diff: FileDiff,
-        hunks: Vec<HunkSpan>,
+        layout: Layout,
         /// Syntax colors of base and of head, by line.
         spans: Option<SyntaxSpans>,
         top: Option<usize>,
@@ -519,6 +525,9 @@ impl Review {
             version_task: None,
             version_error: None,
             catchup_task: None,
+            compare_from: CompareFrom::Last,
+            comparison: comparison::Comparison::default(),
+            pinned: None,
             cleanup_started: false,
             worker: None,
             lsp_enabled,
@@ -852,6 +861,7 @@ impl Review {
 
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.clear_comparison_feedback(cx);
         self.clear_note(cx);
         self.clear_all_hover(cx);
         self.deferred_navigation = None;
@@ -915,7 +925,7 @@ impl Review {
                         });
                     Loaded::Diff {
                         diff,
-                        hunks: layout.hunks,
+                        layout,
                         spans,
                         top,
                         caret,
@@ -941,12 +951,17 @@ impl Review {
                     }
                     Ok(Loaded::Diff {
                         diff,
-                        hunks,
+                        layout,
                         spans,
                         top,
                         caret,
                     }) => {
-                        ready.resolve_hunks(index, Hunks::Known(hunks));
+                        ready.resolve_hunks(index, Hunks::Known(layout.hunks.clone()));
+                        let normal = Arc::new(comparison::NormalDiff {
+                            diff: diff.clone(),
+                            layout,
+                            spans: spans.clone(),
+                        });
                         ready
                             .scroll_anchors
                             .remove(ready.opened.files[index].raw.path());
@@ -1101,6 +1116,7 @@ impl Review {
                         };
                         FileState::Shown {
                             view,
+                            normal: Some(normal),
                             _subscription: subscription,
                         }
                     }
@@ -1128,26 +1144,36 @@ impl Review {
         viewed: bool,
         cx: &mut Context<Self>,
     ) {
+        self.save_marks(index, &[hunk], viewed, cx);
+    }
+
+    fn save_marks(&mut self, index: usize, hunks: &[usize], viewed: bool, cx: &mut Context<Self>) {
         let State::Ready(ready) = &mut self.state else {
             return;
         };
-        let Some(target) = ready.progress[index]
-            .hunks
-            .spans()
-            .and_then(|spans| mark_target(&ready.opened.files[index].path(), spans, hunk))
-        else {
+        let Some(spans) = ready.progress[index].hunks.spans() else {
             return;
         };
+        let path = ready.opened.files[index].path();
+        let targets: Vec<_> = hunks
+            .iter()
+            .filter_map(|&hunk| mark_target(&path, spans, hunk))
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
         if let Some(marks) = &mut ready.marks {
             // Persist in event order, before another click or window close can be handled.
-            ready.marks_error = match marks.set(
-                &self.session.runner,
-                &self.session.git,
-                target,
-                viewed,
-                ready.opened.shown_head(),
-                &ready.opened.merge_base,
-            ) {
+            ready.marks_error = match targets.into_iter().try_for_each(|target| {
+                marks.set(
+                    &self.session.runner,
+                    &self.session.git,
+                    target,
+                    viewed,
+                    ready.opened.shown_head(),
+                    &ready.opened.merge_base,
+                )
+            }) {
                 Ok(()) => None,
                 Err(e) => {
                     warn("review.marks_save_error", &e);
@@ -1257,6 +1283,7 @@ impl Review {
                             .flex()
                             .items_center()
                             .gap(px(space::S2))
+                            .child(self.compare_control(cx))
                             .child(
                                 SegmentedControl::new(
                                     "diff-mode",
@@ -1463,7 +1490,7 @@ impl Review {
             None | Some(FileState::Loading) => note("…".into()),
             Some(FileState::Binary) => note(t("review.binary").into()),
             Some(FileState::Failed(e)) => note(e.clone()),
-            Some(FileState::Shown { view, .. }) => view.element(),
+            Some(FileState::Shown { view, .. }) => self.comparison_body(view, cx),
         }
     }
 }
@@ -1474,6 +1501,7 @@ fn file_name(path: &str) -> String {
 
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_comparison(cx);
         let (focus, _) = self.focus.get_or_insert_with(|| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
@@ -1491,6 +1519,7 @@ impl Render for Review {
             .flex()
             .capture_any_mouse_down(cx.listener(|this, _, _, cx| {
                 this.pressed_caret = None;
+                this.clear_comparison_feedback(cx);
                 this.clear_note(cx);
                 this.clear_all_hover(cx);
             }))
@@ -1519,6 +1548,10 @@ impl Render for Review {
                 let state = this.key_state();
                 if state.typing {
                     return;
+                }
+                this.clear_comparison_notice(cx);
+                if !matches!(stroke.key.as_str(), "space" | " ") {
+                    this.clear_comparison_feedback(cx);
                 }
                 this.clear_note(cx);
                 this.clear_all_hover(cx);
