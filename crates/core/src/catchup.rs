@@ -78,10 +78,10 @@ pub fn classify(
             if changes.peek().is_some_and(|change| change.hunk == index) {
                 let change = changes.next().unwrap();
                 let from = change.previous.head.clone();
+                // Not a current commit of the timeline (force-pushed, or an ancestor that only
+                // reached the merge-base through main): the UI cannot place it as a version.
                 let gone = order(&from) != MarkOrder::Ancestor
-                    || ranks
-                        .get(from.as_str())
-                        .is_some_and(|(_, current)| !current);
+                    || ranks.get(from.as_str()).is_none_or(|(_, current)| !current);
                 return HunkState::Changed { from, gone, change };
             }
             detection.note.map_or(HunkState::Never, HunkState::Note)

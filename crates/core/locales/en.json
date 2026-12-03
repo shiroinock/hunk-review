@@ -238,5 +238,6 @@
   "session.read_base": "Cannot read base for {path}",
   "session.read_head": "Cannot read head for {path}",
   "timeline.invalid_entry": "Cannot read a commit from the PR history",
-  "timeline.ancestors": "Cannot list ancestors of a version: {error}"
+  "timeline.ancestors": "Cannot list ancestors of a version: {error}",
+  "interdiff.compare_failed": "Cannot compare versions: {error}"
 }
