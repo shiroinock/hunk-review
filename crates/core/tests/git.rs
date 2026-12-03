@@ -893,6 +893,11 @@ fn setting_the_same_viewed_mark_reuses_the_loose_ref_without_git() {
         1,
         "one git update-ref"
     );
+    let last = after.lines().rfind(|line| line.contains(" git "));
+    assert!(
+        last.is_some_and(|line| line.ends_with("git update-ref 0")),
+        "{last:?}"
+    );
 
     let mut reused = false;
     for _ in 0..50 {

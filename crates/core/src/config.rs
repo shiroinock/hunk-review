@@ -228,10 +228,36 @@ impl Config {
     /// The `[ui] locale` of `path`, read leniently so that diagnostics about an unreadable
     /// config can still be localized. Anything unreadable is `auto`.
     pub fn locale_hint(path: &Path) -> String {
-        std::fs::read_to_string(path)
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return "auto".into();
+        };
+        let parsed = text
+            .parse::<toml::Table>()
             .ok()
-            .and_then(|text| text.parse::<toml::Table>().ok())
-            .and_then(|table| table.get("ui")?.get("locale")?.as_str().map(str::to_owned))
+            .and_then(|table| table.get("ui")?.get("locale")?.as_str().map(str::to_owned));
+        // A syntax error is the commonest config mistake: fall back to scanning the `[ui]` lines.
+        parsed
+            .or_else(|| {
+                let mut in_ui = false;
+                text.lines().find_map(|line| {
+                    let line = line.trim();
+                    if line.starts_with('[') {
+                        in_ui = line == "[ui]";
+                        return None;
+                    }
+                    let value = line
+                        .strip_prefix("locale")?
+                        .trim_start()
+                        .strip_prefix('=')?;
+                    let value = value.split('#').next()?.trim();
+                    (in_ui && value.len() >= 2).then(|| {
+                        value
+                            .strip_prefix('"')?
+                            .strip_suffix('"')
+                            .map(str::to_owned)
+                    })?
+                })
+            })
             .unwrap_or_else(|| "auto".into())
     }
 
@@ -261,6 +287,15 @@ mod tests {
         std::fs::write(&path, "[ui]\nlocale = \"ja\"\ntheme = \"dark\"\n").unwrap();
         assert_eq!(Config::locale_hint(&path), "ja");
         std::fs::write(&path, "not toml [").unwrap();
+        assert_eq!(Config::locale_hint(&path), "auto");
+        // A syntax error elsewhere keeps the locale.
+        std::fs::write(
+            &path,
+            "[ui]\nlocale = \"ja\" # comment\n[gh]\nbroken = = 1\n",
+        )
+        .unwrap();
+        assert_eq!(Config::locale_hint(&path), "ja");
+        std::fs::write(&path, "[gh]\nlocale = \"ja\"\nbroken = = 1\n").unwrap();
         assert_eq!(Config::locale_hint(&path), "auto");
     }
 
