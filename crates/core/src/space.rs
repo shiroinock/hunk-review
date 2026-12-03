@@ -70,11 +70,13 @@ pub fn explain_not_marked(
         compare_from,
         &selected_range,
         Side::New,
-    ) == Some(true)
+    ) == Overlap::Yes
     {
+        // Only a readable commit that leaves the lines unchanged can be the one that
+        // introduced them: a rename, a binary file, or a failed read is skipped.
         first_commit(review, review.merge_base, compare_from, &[], |sha| {
             overlaps_change(review, path, sha, compare_from, &selected_range, Side::New)
-                .map(|overlap| !overlap)
+                == Overlap::No
         })
     } else {
         None
@@ -90,7 +92,10 @@ pub fn explain_not_marked(
                 review.merge_base,
                 review.head,
                 &[&format!("^{cutoff}")],
-                |sha| overlaps_change(review, path, compare_from, sha, &selected_range, Side::Old),
+                |sha| {
+                    overlaps_change(review, path, compare_from, sha, &selected_range, Side::Old)
+                        == Overlap::Yes
+                },
             )
         });
     Ok(NotMarkedReason {
@@ -104,7 +109,7 @@ fn first_commit(
     from: &str,
     to: &str,
     filters: &[&str],
-    test: impl Fn(&str) -> Option<bool>,
+    test: impl Fn(&str) -> bool,
 ) -> Option<Commit> {
     if !is_oid(from) || !is_oid(to) {
         return None;
@@ -133,7 +138,7 @@ fn first_commit(
         if !is_oid(sha) {
             return None;
         }
-        if test(sha)? {
+        if test(sha) {
             return Some(Commit {
                 sha: sha.into(),
                 subject: subject.into(),
@@ -148,6 +153,14 @@ enum Side {
     New,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Overlap {
+    Yes,
+    No,
+    /// A rename, a submodule, a binary file, or a failed read: no answer for this commit.
+    Skip,
+}
+
 fn overlaps_change(
     review: &Review<'_>,
     path: &[u8],
@@ -155,32 +168,38 @@ fn overlaps_change(
     to: &str,
     selected_range: &Range<u32>,
     side: Side,
-) -> Option<bool> {
+) -> Overlap {
     if from == to {
-        return Some(false);
+        return Overlap::No;
     }
-    let Some(file) = review
-        .repo
-        .diff(review.runner, review.git, from, to)
-        .ok()?
+    let files = match review.repo.diff(review.runner, review.git, from, to) {
+        Ok(files) => files,
+        Err(error) => {
+            review.warn_compare(&error);
+            return Overlap::Skip;
+        }
+    };
+    let Some(file) = files
         .into_iter()
         .find(|file| file.raw.path() == path || file.raw.old_path.as_slice() == path)
     else {
-        return Some(false);
+        return Overlap::No;
     };
-    // A rename, a submodule, or a binary file has no lines to overlap: skip the commit.
     if matches!(file.raw.status, Status::Renamed(_))
         || file.raw.old_mode.is_gitlink()
         || file.raw.new_mode.is_gitlink()
     {
-        return Some(false);
+        return Overlap::Skip;
     }
-    let FileView::Text { layout, .. } =
-        load_file(review.runner, review.git, review.repo, &file).ok()?
-    else {
-        return Some(false);
+    let layout = match load_file(review.runner, review.git, review.repo, &file) {
+        Ok(FileView::Text { layout, .. }) => layout,
+        Ok(_) => return Overlap::Skip,
+        Err(error) => {
+            review.warn_compare(&error);
+            return Overlap::Skip;
+        }
     };
-    Some(layout.blocks.iter().any(|block| match block {
+    let hit = layout.blocks.iter().any(|block| match block {
         Block::Change { old, new } => overlaps(
             selected_range,
             match side {
@@ -189,5 +208,6 @@ fn overlaps_change(
             },
         ),
         Block::Context { .. } => false,
-    }))
+    });
+    if hit { Overlap::Yes } else { Overlap::No }
 }
