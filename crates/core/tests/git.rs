@@ -645,6 +645,7 @@ fn stage4_rejects_partial_clone_on_a_different_alternates_row() {
 
 #[test]
 fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
+    use hunk_review_core::i18n::t;
     use hunk_review_core::repo::MissingAlternate;
     use hunk_review_core::session::open;
 
@@ -669,9 +670,10 @@ fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
     std::fs::remove_dir_all(local.join(".git/objects")).unwrap();
     let error = opened.load_file(&context, change).unwrap_err();
     assert!(error.is::<MissingAlternate>(), "{error:#}");
-    assert_eq!(error.to_string(), MissingAlternate::MESSAGE);
+    let message = t(MissingAlternate::MESSAGE_KEY);
+    assert_eq!(error.to_string(), message);
     let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
-    assert!(log.contains(MissingAlternate::MESSAGE));
+    assert!(log.contains(message));
     assert!(log.contains(opened.repo.git_dir.to_str().unwrap()));
     assert!(log.contains(opened.worktree.parent().unwrap().to_str().unwrap()));
     assert_eq!(std::fs::read(&alternates).unwrap(), rows);

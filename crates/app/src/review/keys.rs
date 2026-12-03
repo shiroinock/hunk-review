@@ -1,6 +1,7 @@
 use gpui::{
     App, Context, Modifiers, Pixels, Point, ScrollStrategy, UniformListScrollHandle, point, px,
 };
+use hunk_review_core::i18n::t;
 use lievre_gpui::core::code::{Position, Selection, TAB};
 use lievre_gpui::core::diff::{FileDiff, Hunk, Row};
 use lievre_gpui::ui::code_view::{CodeView, ROW};
@@ -633,12 +634,12 @@ impl Review {
                 ) {
                     self.reveal_hunk(file, hunk, cx);
                 } else {
-                    let label = if ready.progress.iter().any(|file| file.hunks.is_pending()) {
-                        "失敗"
+                    let note = if ready.progress.iter().any(|file| file.hunks.is_pending()) {
+                        BannerSpec::failed()
                     } else {
-                        "済"
+                        BannerSpec::note(t("review_progress.done"))
                     };
-                    self.note = Some(BannerSpec::note(label));
+                    self.note = Some(note);
                     cx.notify();
                 }
             }
@@ -1076,7 +1077,7 @@ mod tests {
             ((2, 1), Motion::Right, None),
             ((0, 0), Motion::Up, None),
         ] {
-            let lines = ["\tあ_x()", "", "z"];
+            let lines = ["\t\u{3042}_x()", "", "z"];
             assert_eq!(
                 move_caret(Position::new(at.0, at.1), motion, &mut None, |line| lines
                     .get(line)
@@ -1098,14 +1099,14 @@ mod tests {
         assert_eq!(clamp_hunk(3, deleted.hunks.len()), Some(0));
         assert_eq!(hunk_caret(&deleted, 0), None);
 
-        let unchanged = diff("\tあ\n", "\tあ\n", 1);
+        let unchanged = diff("\t\u{3042}\n", "\t\u{3042}\n", 1);
         assert_eq!(hunk_position(&unchanged, 0), HunkPosition::BeforeFirst);
         assert_eq!(hunk_caret(&unchanged, 0), Some(Position::new(0, 1)));
     }
 
     #[test]
     fn stage4_key_fixes_words_and_visual_column() {
-        let lines = ["\tあ_x  !", "", "   one   two", "\t字 more"];
+        let lines = ["\t\u{3042}_x  !", "", "   one   two", "\t\u{5b57} more"];
         let text = |line| lines.get(line).copied();
         let mut preferred = None;
         let at = Position::new(0, 4);
@@ -1141,7 +1142,7 @@ mod tests {
     fn stage4_key_fixes_line_mapping_and_empty_file_order() {
         use lievre_gpui::core::diff::diff;
 
-        let new = diff("a\nb\nc\nd\nz", "a\nb\nc\nd\n\tあ", 0);
+        let new = diff("a\nb\nc\nd\nz", "a\nb\nc\nd\n\t\u{3042}", 0);
         assert_eq!(hunk_position(&new, 2), HunkPosition::BeforeFirst);
         let at = clamp_pr_caret(&new, Position::new(99, 3)).unwrap();
         assert_eq!(at, Position::new(4, 1));
@@ -1185,11 +1186,11 @@ mod tests {
     fn stage4_key_followup_caret_follows_content_on_reload() {
         use lievre_gpui::core::diff::diff;
 
-        let before = diff("", "あtarget\ncontext\ncontext2", 0);
+        let before = diff("", "\u{3042}target\ncontext\ncontext2", 0);
         let anchor = ScrollAnchor::new(&before.rows, 0);
         let after = diff(
-            "あtarget\ncontext\ncontext2",
-            "inserted\nあtarget\ncontext\ncontext2",
+            "\u{3042}target\ncontext\ncontext2",
+            "inserted\n\u{3042}target\ncontext\ncontext2",
             1,
         );
         assert_eq!(anchor.restore(&after.rows), 0);

@@ -15,9 +15,6 @@ static EN: OnceLock<Messages> = OnceLock::new();
 static JA: OnceLock<Messages> = OnceLock::new();
 static ACTIVE: OnceLock<Catalog> = OnceLock::new();
 
-// Kept for the app's existing reload banner until it switches to the message key.
-pub(crate) const LEGACY_MISSING_ALTERNATE: &str = "手元の clone の object が無い";
-
 fn english() -> &'static Messages {
     EN.get_or_init(|| serde_json::from_str(include_str!("../locales/en.json")).expect("en.json"))
 }
@@ -295,7 +292,10 @@ mod tests {
                 assert_eq!(Some(names), placeholders(&ja[key]), "{key}");
             }
         }
-        assert_eq!(ja["repo.missing_alternate"], LEGACY_MISSING_ALTERNATE);
+        assert_eq!(
+            ja["repo.missing_alternate"],
+            "手元の clone の object が無い"
+        );
     }
 
     #[test]

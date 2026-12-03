@@ -50,14 +50,13 @@ fn configured_locale_and_overrides_apply_to_public_lookups() {
 }
 
 #[test]
-fn core_messages_live_in_catalogs() {
-    fn visit(dir: &Path) {
+fn messages_live_in_catalogs() {
+    fn visit(dir: &Path, excluded: &Path) {
         for entry in fs::read_dir(dir).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                visit(&path);
-            } else if path.extension().is_some_and(|ext| ext == "rs")
-                && path.file_name().is_some_and(|name| name != "i18n.rs")
+                visit(&path, excluded);
+            } else if path.as_path() != excluded && path.extension().is_some_and(|ext| ext == "rs")
             {
                 let source = fs::read_to_string(&path).unwrap();
                 let mut in_block_comment = false;
@@ -90,5 +89,8 @@ fn core_messages_live_in_catalogs() {
             }
         }
     }
-    visit(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    let core = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let excluded = core.join("src/i18n.rs");
+    visit(&core.join("src"), &excluded);
+    visit(&core.join("../app/src"), &excluded);
 }

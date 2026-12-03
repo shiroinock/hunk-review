@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::App;
+use hunk_review_core::i18n::t;
+#[cfg(any(feature = "capture", test))]
+use hunk_review_core::i18n::t_args;
 use hunk_review_core::pr::PrRef;
 use hunk_review_core::session::Context;
 
@@ -23,7 +26,7 @@ pub fn parse_mark(value: &str) -> Result<(usize, usize), String> {
         let (file, hunk) = value.split_once(':')?;
         Some((file.parse().ok()?, hunk.parse().ok()?))
     };
-    parse().ok_or_else(|| format!("--capture-mark が読めない: {value}"))
+    parse().ok_or_else(|| t_args("capture.invalid_mark", &[("value", &value)]))
 }
 
 #[cfg(any(feature = "capture", test))]
@@ -33,17 +36,31 @@ fn validate_marks(
     marks_error: Option<&str>,
 ) -> Result<(), String> {
     if let Some(&(file, hunk)) = marks.iter().find(|&&(file, _)| file >= hunk_counts.len()) {
-        return Err(format!("ファイルが無い: {file}:{hunk}"));
+        return Err(t_args(
+            "capture.missing_file",
+            &[("file", &file), ("hunk", &hunk)],
+        ));
     }
     for &(file, hunk) in marks {
         if hunk_counts[file].is_none_or(|count| hunk >= count) {
-            return Err(format!("hunk が無い: {file}:{hunk}"));
+            return Err(t_args(
+                "capture.missing_hunk",
+                &[("file", &file), ("hunk", &hunk)],
+            ));
         }
     }
     if let (Some(&(file, hunk)), Some(error)) = (marks.first(), marks_error) {
-        return Err(format!("{error}: {file}:{hunk}"));
+        return Err(mark_error(error, file, hunk));
     }
     Ok(())
+}
+
+#[cfg(any(feature = "capture", test))]
+fn mark_error(error: &str, file: usize, hunk: usize) -> String {
+    t_args(
+        "capture.mark_error",
+        &[("error", &error), ("file", &file), ("hunk", &hunk)],
+    )
 }
 
 #[cfg(feature = "capture")]
@@ -56,7 +73,7 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
 
     use crate::review::{Review, State};
 
-    std::fs::create_dir_all(&dir).expect("書き出し先を作れない");
+    std::fs::create_dir_all(&dir).expect(t("capture.create_dir"));
     let bounds = Bounds {
         origin: point(px(-10000.0), px(-10000.0)),
         size: size(px(1280.0), px(820.0)),
@@ -71,7 +88,7 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
         .open_window(options, move |_, cx| {
             cx.new(|cx| Review::new(session, pr, false, cx))
         })
-        .expect("窓を開けない");
+        .expect(t("main.open_window"));
     let any: gpui::AnyWindowHandle = handle.into();
     cx.spawn(async move |cx| {
         let wait = async |cx: &mut gpui::AsyncApp| loop {
@@ -91,9 +108,9 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
                 window.draw(cx).clear(cx);
                 window
                     .render_to_image()
-                    .expect("書き出せない")
+                    .expect(t("capture.render_failed"))
                     .save(&path)
-                    .expect("PNG を書けない");
+                    .expect(t("capture.write_png"));
             })
             .ok();
             println!("{}", path.display());
@@ -115,7 +132,7 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
             for (file, hunk) in marks {
                 review.update(cx, |review, cx| review.save_mark(file, hunk, true, cx));
                 if let Some(error) = review.read(cx).marks_error() {
-                    return Err(format!("{error}: {file}:{hunk}"));
+                    return Err(mark_error(error, file, hunk));
                 }
             }
             Ok(counts.len())
@@ -169,23 +186,29 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
 
 #[cfg(not(feature = "capture"))]
 pub fn run(_: Options, _: Arc<Context>, _: PrRef, cx: &mut App) {
-    eprintln!("--capture は feature capture で作ったときだけ使える(cargo run --features capture)");
+    eprintln!("{}", t("capture.feature_required"));
     cx.quit();
 }
 
 #[cfg(test)]
 mod tests {
     use super::validate_marks;
+    use hunk_review_core::i18n::{set_test_locale, t};
 
     #[test]
     fn preflight_checks_every_mark() {
+        set_test_locale("ja");
         let counts = [Some(2), Some(1), None, Some(0)];
         assert_eq!(validate_marks(&[(0, 1), (1, 0)], &counts, None), Ok(()));
         for (file, hunk, error) in [
-            (4, 0, "ファイルが無い: 4:0"),
-            (1, 1, "hunk が無い: 1:1"),
-            (2, 0, "hunk が無い: 2:0"),
-            (3, 0, "hunk が無い: 3:0"),
+            (
+                4,
+                0,
+                "\u{30d5}\u{30a1}\u{30a4}\u{30eb}\u{304c}\u{7121}\u{3044}: 4:0",
+            ),
+            (1, 1, "hunk \u{304c}\u{7121}\u{3044}: 1:1"),
+            (2, 0, "hunk \u{304c}\u{7121}\u{3044}: 2:0"),
+            (3, 0, "hunk \u{304c}\u{7121}\u{3044}: 3:0"),
         ] {
             assert_eq!(
                 validate_marks(&[(0, 1), (file, hunk)], &counts, None),
@@ -196,10 +219,12 @@ mod tests {
 
     #[test]
     fn preflight_checks_marks_load_before_writing() {
-        let error = Some("見た印の読込失敗");
+        set_test_locale("ja");
+        let label = t("review.marks_load_failed");
+        let error = Some(label);
         assert_eq!(
             validate_marks(&[(0, 0)], &[Some(1)], error),
-            Err("見た印の読込失敗: 0:0".into())
+            Err(format!("{label}: 0:0"))
         );
         assert_eq!(validate_marks(&[], &[Some(1)], error), Ok(()));
     }

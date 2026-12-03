@@ -21,7 +21,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::config::Dirs;
 use crate::hunk::{self, FileChange, Mode};
-use crate::i18n::{self, t, t_args};
+use crate::i18n::{t, t_args};
 use crate::pr::{Gh, PrInfo, PrRef};
 use crate::proc::{Command, CommandFailure, Env, Runner, redact};
 
@@ -344,7 +344,6 @@ pub(crate) fn missing_objects(error: &anyhow::Error) -> bool {
 pub struct MissingAlternate;
 
 impl MissingAlternate {
-    pub const MESSAGE: &str = i18n::LEGACY_MISSING_ALTERNATE;
     pub const MESSAGE_KEY: &str = "repo.missing_alternate";
 }
 
