@@ -12,6 +12,7 @@
 pub mod cleanup;
 pub mod config;
 pub mod hunk;
+pub mod interdiff;
 pub mod lsp;
 pub mod marks;
 pub mod pr;

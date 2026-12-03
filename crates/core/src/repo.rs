@@ -9,6 +9,7 @@
 //!   files are checked out), and with no hooks. The fetch keeps the user's settings (proxies,
 //!   CAs) but not their credential helpers.
 //! - The user's own clones are never touched.
+use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Write};
@@ -21,7 +22,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::config::Dirs;
 use crate::hunk::{self, FileChange, Mode};
 use crate::pr::{Gh, PrInfo, PrRef};
-use crate::proc::{Command, CommandFailure, Env, Runner};
+use crate::proc::{Command, CommandFailure, Env, Runner, redact};
 
 /// git's empty tree (SHA-1): the attributes are read from here, so there are none.
 pub const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -579,6 +580,26 @@ impl Repo {
             crate::pr::is_branch(base),
             "base のブランチの名前が読めない: {base}"
         );
+        self.fetch_refs(
+            runner,
+            git,
+            url,
+            via,
+            [
+                format!("+refs/heads/{base}:{}", base_ref(base)),
+                format!("+refs/pull/{number}/head:{}", head_ref(number)),
+            ],
+        )
+    }
+
+    fn fetch_refs(
+        &self,
+        runner: &Runner,
+        git: &Git,
+        url: &str,
+        via: FetchVia<'_>,
+        refspecs: impl IntoIterator<Item = String>,
+    ) -> Result<()> {
         let mut cmd = Command::new("git fetch", git.program.clone())
             .env(Git::fetch_env())
             .args(["-c", "credential.helper="]);
@@ -614,8 +635,7 @@ impl Repo {
                 "--",
             ])
             .arg(url)
-            .arg(format!("+refs/heads/{base}:{}", base_ref(base)))
-            .arg(format!("+refs/pull/{number}/head:{}", head_ref(number)));
+            .args(refspecs);
         // 回復の判定には Git の英語の診断を使う。
         let mut env = Git::fetch_env();
         env.set.push(("LC_ALL".into(), "C".into()));
@@ -623,7 +643,70 @@ impl Repo {
         runner.run(&cmd.wrapped(&wrapper)).map(|_| ())
     }
 
-    fn git(&self, git: &Git, label: &str) -> Command {
+    /// Finds or fetches a viewed head, keeping it under this PR's mark ref when possible.
+    /// Only actual fetch attempts are recorded in the caller's process-wide set.
+    /// Takes a blocking cache lock and may fetch over the network. Call off the UI thread
+    /// and without holding the cache lock.
+    #[allow(clippy::too_many_arguments)] // fetch と同じ引数(url・number・via)に head と記録を足したもの
+    pub fn ensure_commit(
+        &self,
+        runner: &Runner,
+        git: &Git,
+        url: &str,
+        number: u64,
+        head: &str,
+        via: FetchVia<'_>,
+        attempted: &mut HashSet<String>,
+    ) -> bool {
+        if !crate::pr::is_oid(head) {
+            runner.warn("見た印の head が読めない");
+            return false;
+        }
+        let probe =
+            self.git(git, "git cat-file")
+                .args(["cat-file", "-e", &format!("{head}^{{commit}}")]);
+        let _cache = match Self::cache_lock(&self.git_dir) {
+            Ok(lock) => lock,
+            Err(error) => {
+                runner.warn(&redact(&format!(
+                    "見た印の head をキャッシュに保持できない: {error:#}"
+                )));
+                return runner.run(&probe).is_ok();
+            }
+        };
+        let reference = mark_ref(number, head);
+        if runner.run(&probe).is_ok() {
+            if !fs::read_to_string(self.git_dir.join(&reference))
+                .is_ok_and(|contents| contents.trim_end() == head)
+                && let Err(error) = runner.run(&self.git(git, "git update-ref").args([
+                    "update-ref",
+                    "--no-deref",
+                    &reference,
+                    head,
+                ]))
+            {
+                runner.warn(&redact(&format!(
+                    "見た印の head をキャッシュに保持できない: {error:#}"
+                )));
+            }
+            return true;
+        }
+        if !attempted.insert(head.to_ascii_lowercase()) {
+            return false;
+        }
+        let fetched = self
+            .fetch_refs(runner, git, url, via, [format!("+{head}:{reference}")])
+            .and_then(|()| runner.run(&probe));
+        match fetched {
+            Ok(_) => true,
+            Err(error) => {
+                runner.warn(&redact(&format!("見た印の head を取れない: {error:#}")));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn git(&self, git: &Git, label: &str) -> Command {
         git.local(label, Some(&self.git_dir))
     }
 

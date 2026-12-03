@@ -58,6 +58,16 @@ struct Mark {
     extra: BTreeMap<String, serde_json::Value>,
 }
 
+/// A saved mark whose identity or count did not carry over to the current hunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UncarriedMark<'a> {
+    pub key: &'a str,
+    pub occurrence: u32,
+    pub viewed_at: &'a str,
+    pub head: &'a str,
+    pub merge_base: Option<&'a str>,
+}
+
 #[derive(Deserialize, Serialize)]
 struct Document<M> {
     version: u32,
@@ -124,6 +134,30 @@ impl Marks {
         self.entries
             .get(&target.id)
             .is_some_and(|mark| mark.count == target.count)
+    }
+
+    pub fn uncarried(&self, path: &str, hunks: &[HunkSpan]) -> Vec<UncarriedMark<'_>> {
+        let counts: BTreeMap<_, _> = hunks
+            .iter()
+            .map(|span| ((span.key.as_str(), span.occurrence), span.count))
+            .collect();
+        let first = MarkId {
+            path: path.into(),
+            key: String::new(),
+            occurrence: 0,
+        };
+        self.entries
+            .range(first..)
+            .take_while(|(id, _)| id.path == path)
+            .filter(|(id, mark)| counts.get(&(id.key.as_str(), id.occurrence)) != Some(&mark.count))
+            .map(|(id, mark)| UncarriedMark {
+                key: &id.key,
+                occurrence: id.occurrence,
+                viewed_at: &mark.viewed_at,
+                head: &mark.head,
+                merge_base: mark.merge_base.as_deref(),
+            })
+            .collect()
     }
 
     /// Whether the saved review has any mark at this path, including older hunks.
