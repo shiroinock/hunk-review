@@ -114,6 +114,7 @@ impl Review {
                     Ok(timeline) => {
                         this.timeline = Some(timeline);
                         this.timeline_target = Some(target);
+                        this.reconcile_pinned(cx);
                     }
                     Err(error) => {
                         if this.timeline_target.as_ref() != Some(&target) {
@@ -123,7 +124,6 @@ impl Review {
                         warn("review.timeline_error", &error);
                     }
                 }
-                this.reconcile_pinned(cx);
                 this.start_catchup(cx);
                 cx.notify();
             });
@@ -432,7 +432,7 @@ impl Review {
         ))
     }
 
-    fn timeline_entries(&self) -> Option<&[TimelineEntry]> {
+    pub(super) fn timeline_entries(&self) -> Option<&[TimelineEntry]> {
         let entries = self
             .timeline
             .as_ref()

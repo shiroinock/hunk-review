@@ -197,7 +197,11 @@ impl Review {
         let mut previous = None;
         let source = match &self.compare_from {
             CompareFrom::Main => return None,
-            CompareFrom::Pinned(sha) if self.timeline_contains(sha) => Source::Pinned(sha.clone()),
+            CompareFrom::Pinned(sha)
+                if self.timeline_entries().is_none() || self.timeline_contains(sha) =>
+            {
+                Source::Pinned(sha.clone())
+            }
             CompareFrom::Pinned(_) => return None,
             CompareFrom::Last => match ready.catchup.get(&at.file)?.hunk(at.hunk)? {
                 HunkState::Changed { change, .. } => {
