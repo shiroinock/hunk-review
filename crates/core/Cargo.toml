@@ -5,6 +5,10 @@ version.workspace = true
 edition.workspace = true
 publish.workspace = true
 
+[features]
+# 窓の試験(app の dev-dependencies)だけが使う口。
+test-support = []
+
 [dependencies]
 anyhow = "1"
 lsp-types = "0.97"
