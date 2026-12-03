@@ -69,7 +69,7 @@ pub struct Opened {
 
 impl Opened {
     /// 窓の試験用:git に触れず、`lease_base` の隣の lock を握った `Opened` を作る。
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
     pub fn detached(
         pr: PrRef,
         info: PrInfo,
