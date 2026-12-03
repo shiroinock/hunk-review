@@ -15,12 +15,7 @@ pub enum SpaceTarget {
     NotMarked,
 }
 
-pub fn targets(
-    compare: &PreviousDiff,
-    selected: usize,
-    current: &Layout,
-    _path: &[u8],
-) -> SpaceTarget {
+pub fn targets(compare: &PreviousDiff, selected: usize, current: &Layout) -> SpaceTarget {
     let Some(span) = compare.layout.hunks.get(selected) else {
         return SpaceTarget::NotMarked;
     };
@@ -68,14 +63,39 @@ pub fn explain_not_marked(
     if !review.ensure_version(compare_from, attempted) {
         return Ok(NotMarkedReason::default());
     }
-    Ok(NotMarkedReason {
-        introduced: first_commit(review, review.merge_base, compare_from, |sha| {
+    let introduced = if overlaps_change(
+        review,
+        path,
+        review.merge_base,
+        compare_from,
+        &selected_range,
+        Side::New,
+    ) == Some(true)
+    {
+        first_commit(review, review.merge_base, compare_from, &[], |sha| {
             overlaps_change(review, path, sha, compare_from, &selected_range, Side::New)
                 .map(|overlap| !overlap)
-        }),
-        removed: first_commit(review, compare_from, review.head, |sha| {
-            overlaps_change(review, path, compare_from, sha, &selected_range, Side::Old)
-        }),
+        })
+    } else {
+        None
+    };
+    // For an old branch, begin after the point it split from the displayed history.
+    let removed = review
+        .repo
+        .merge_base(review.runner, review.git, compare_from, review.head)
+        .ok()
+        .and_then(|cutoff| {
+            first_commit(
+                review,
+                review.merge_base,
+                review.head,
+                &[&format!("^{cutoff}")],
+                |sha| overlaps_change(review, path, compare_from, sha, &selected_range, Side::Old),
+            )
+        });
+    Ok(NotMarkedReason {
+        introduced,
+        removed,
     })
 }
 
@@ -83,6 +103,7 @@ fn first_commit(
     review: &Review<'_>,
     from: &str,
     to: &str,
+    filters: &[&str],
     test: impl Fn(&str) -> Option<bool>,
 ) -> Option<Commit> {
     if !is_oid(from) || !is_oid(to) {
@@ -91,15 +112,21 @@ fn first_commit(
     let range = format!("{from}..{to}");
     let out = review
         .runner
-        .run(&review.repo.git(review.git, "git rev-list").args([
-            "rev-list",
-            "--reverse",
-            "--no-commit-header",
-            "--encoding=UTF-8",
-            "--format=%H%x00%s",
-            &range,
-            "--",
-        ]))
+        .run(
+            &review
+                .repo
+                .git(review.git, "git rev-list")
+                .args([
+                    "rev-list",
+                    "--reverse",
+                    "--no-commit-header",
+                    "--encoding=UTF-8",
+                    "--format=%H%x00%s",
+                    &range,
+                ])
+                .args(filters.iter().copied())
+                .arg("--"),
+        )
         .ok()?;
     for line in String::from_utf8_lossy(&out).lines() {
         let (sha, subject) = line.split_once('\0')?;

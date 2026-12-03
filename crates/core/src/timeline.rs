@@ -1,4 +1,5 @@
 //! Locally available PR history and the versions kept by review marks.
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
@@ -34,7 +35,11 @@ pub enum TimelineEntry {
 #[derive(Debug)]
 pub struct Timeline {
     pub entries: Vec<TimelineEntry>,
-    gone_ancestors: BTreeMap<String, HashSet<String>>,
+    runner: Runner,
+    git: Git,
+    repo: Repo,
+    merge_base: String,
+    ancestors: RefCell<BTreeMap<String, HashSet<String>>>,
 }
 
 impl Timeline {
@@ -98,7 +103,6 @@ impl Timeline {
             (first.viewed_at.as_str(), *sha)
         });
 
-        let mut gone_ancestors = BTreeMap::new();
         for (sha, marks) in gone {
             let subject = if is_oid(sha) {
                 runner
@@ -126,22 +130,6 @@ impl Timeline {
                     .find_map(|mark| mark.merge_base.as_deref())
                     .map(str::to_owned)
             };
-            let mut ancestors: HashSet<String> = if available {
-                runner
-                    .run(&repo.git(git, "git rev-list").args(["rev-list", sha, "--"]))
-                    .ok()
-                    .map(|out| {
-                        String::from_utf8_lossy(&out)
-                            .lines()
-                            .map(str::to_owned)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            } else {
-                HashSet::new()
-            };
-            ancestors.insert(sha.into());
-            gone_ancestors.insert(sha.into(), ancestors);
             entries.push(TimelineEntry::Commit(Commit {
                 sha: sha.into(),
                 subject: subject.map_or_else(String::new, |out| {
@@ -155,25 +143,48 @@ impl Timeline {
         }
         Ok(Self {
             entries,
-            gone_ancestors,
+            runner: runner.clone(),
+            git: git.clone(),
+            repo: repo.clone(),
+            merge_base,
+            ancestors: RefCell::default(),
         })
     }
 
-    /// The current branch uses the prefix through `sha` in timeline order.
-    /// A gone version uses its local Git ancestry, or just itself if unavailable.
+    /// The timeline commits reachable from `sha` outside the current merge-base.
+    /// An unavailable version includes just itself.
     pub fn ancestors_of(&self, sha: &str) -> HashSet<&str> {
-        if let Some(ancestors) = self.gone_ancestors.get(sha) {
-            return ancestors.iter().map(String::as_str).collect();
+        let commits = self.entries.iter().filter_map(|entry| match entry {
+            TimelineEntry::Commit(commit) => Some(commit),
+            TimelineEntry::Base { .. } => None,
+        });
+        let Some(commit) = commits.clone().find(|commit| commit.sha == sha) else {
+            return HashSet::new();
+        };
+        if !commit.available {
+            return HashSet::from([commit.sha.as_str()]);
         }
-        let mut ancestors = HashSet::new();
-        for entry in &self.entries {
-            if let TimelineEntry::Commit(commit) = entry {
-                ancestors.insert(commit.sha.as_str());
-                if commit.sha == sha {
-                    return ancestors;
-                }
-            }
-        }
-        HashSet::new()
+        let mut cache = self.ancestors.borrow_mut();
+        let ancestors = cache.entry(sha.into()).or_insert_with(|| {
+            let exclude = format!("^{}", self.merge_base);
+            self.runner
+                .run(
+                    &self
+                        .repo
+                        .git(&self.git, "git rev-list")
+                        .args(["rev-list", sha, &exclude, "--"]),
+                )
+                .map(|out| {
+                    String::from_utf8_lossy(&out)
+                        .lines()
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_else(|_| HashSet::from([sha.into()]))
+        });
+        commits
+            .map(|commit| commit.sha.as_str())
+            .filter(|sha| ancestors.contains(*sha))
+            .collect()
     }
 }

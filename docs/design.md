@@ -472,6 +472,11 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
   - 閉じて 30 日以上でも、印ファイルの更新か PR の lock の更新から 1 日未満なら、印と ref を残す。
   - 状態の問い合わせは 1 回 20 件まで。同じ `gh pr view --json state,closedAt` で閉じた日も取る。worktree がある候補を先に、最後に使った時刻が古い順で調べる。使ってから 1 日未満の worktree と、印のファイルを更新してから 1 日未満の印だけの候補は問わない。残った印だけの候補は更新時刻が古い順に並べ、Unix epoch からの経過日数をその件数で割った余りだけ先頭を末尾に回す。候補が同じなら同じ日の再実行では順序が揃い、翌日は開始位置が 1 件進む。前回の位置は保存しない。
   - 直し方の「キャッシュの clone を消す」は `refs/hunk-review/marks/` も消すので、`push -f` で外れた古い head が `前回の版なし` になりうることを README に書く(ref の退避はしない)。
+- **印を T ごとに持つ(⑤)**:`Marks` は `(MarkId, head)` ごとに印を持つ。`set(viewed=true)` は `(id, T)` の印を置き換え、`viewed=false` は `count` が今の hunk と同じ印を、どの T のものも消す(`is_viewed` は内容が同じなら、どの T で見ても見たとするため)。1 つの印のファイルに同じ hunk の印が T の数だけ並ぶので、version を上げない代わりに、古い版のバイナリは `(path, key, occurrence)` の重複で印のファイルを読めない(後退として受け入れる。更新は両方同時に使わない前提)。
+- **年表のデータ(⑤)**:`timeline::Timeline::build` は PR のコミット(`merge-base..head`、古い順)と、印の `head` のうち先祖でないもの(`Gone`)を持つ。`Gone` の `rebased_onto_main` は、`merge-base(base, T)` が今の merge-base と違うか(object が無ければ印の `mergeBase` を比べる)。`ancestors_of(T)` は `git rev-list <T> ^<merge-base>` と年表の共通部分(merge コミットで main から入ったコミットは、T の先祖のときだけ先祖)。
+- **表示中の T での判定(⑤)**:`Review` の `head`・`merge_base` を表示中の T として使う。`catchup::classify` が hunk ごとに `Viewed { last }`・`Changed { from, gone, change }`・`Never`・注に分ける。印は T の先祖を `viewedAt` の新しい順に、先祖の印で決まらない hunk にだけ先祖でない印(外れた T)を新しい順に使い、子孫の T の印は使わない。
+- **任意の 2 版の比べ(⑤)**:`Review::diff_from(path, from)` が `Compare from` の `Pinned`・`main`(`from` = merge-base)・`Last viewed`(`Changed` の `from`)の共通の部品。取れない・blob が無いときは警告を出して `Unavailable` にする。
+- **Space の対象(⑤)**:`space::targets` は比べた hunk の T 側の行と重なる `base..T` の hunk をすべて返し、無ければ `NotMarked`。`explain_not_marked` は best effort で、`removed` = PR のコミットのうち比べる始点より後で、その範囲が最初に変わったコミット、`introduced` = その範囲が比べる始点と同じになった最初のコミット(merge-base に元からある範囲では `None`)。
 
 ### 段 4b の画面と印のかたち(ユーザー確定 2026-12-04)
 

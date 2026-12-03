@@ -354,6 +354,21 @@ impl<'a> Review<'a> {
         from: &str,
         attempted: &mut HashSet<String>,
     ) -> Result<PreviousVersion> {
+        match self.try_diff_from(path, from, attempted) {
+            Ok(previous) => Ok(previous),
+            Err(error) => {
+                self.warn_object_probe(&error);
+                Ok(PreviousVersion::Unavailable)
+            }
+        }
+    }
+
+    fn try_diff_from(
+        &self,
+        path: &[u8],
+        from: &str,
+        attempted: &mut HashSet<String>,
+    ) -> Result<PreviousVersion> {
         let current_object = file_object(self.head, path);
         let current_object = OsStr::from_bytes(&current_object);
         if !self.has_blob(current_object)? {
