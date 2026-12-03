@@ -864,25 +864,7 @@ fn setting_the_same_viewed_mark_reuses_the_loose_ref_without_git() {
     let base = &f.info.base_ref_oid;
     let mut marks = Marks::load(&f.dirs, &review_pr(1)).unwrap();
     let log = f.dirs.log().join("hunk-review.log");
-    let before = std::fs::read_to_string(&log).unwrap();
-
-    marks
-        .set(&runner, &git, mark_target(), true, head, base)
-        .unwrap();
-    assert!(repo.git_dir.join(viewed_ref(1, head)).is_file());
-    let after = std::fs::read_to_string(&log).unwrap();
-    let commands: Vec<_> = after[before.len()..]
-        .lines()
-        .map(|line| line.split_once(' ').unwrap().1)
-        .collect();
-    assert_eq!(commands, ["git update-ref 0"]);
-
-    marks
-        .set(&runner, &git, mark_target(), true, head, base)
-        .unwrap();
-    // Only git calls count here. Another test thread forking at the moment the first call
-    // released the cache lock can keep it held for an instant (the child still shares the file
-    // description until it execs), so the second call may log a warning instead.
+    let read = || std::fs::read_to_string(&log).unwrap();
     let git_calls = |text: &str| {
         text.lines()
             .filter(|line| {
@@ -891,8 +873,42 @@ fn setting_the_same_viewed_mark_reuses_the_loose_ref_without_git() {
             })
             .count()
     };
-    let now = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(git_calls(&now), git_calls(&after));
+    let before = read();
+
+    // Another test thread forking at the moment a call released the cache lock can keep it held
+    // for an instant (the child shares the file description until it execs). The call then only
+    // warns and skips the ref, so retry until the ref exists, then until a call logs nothing.
+    let mut attempts = 0;
+    while !repo.git_dir.join(viewed_ref(1, head)).is_file() {
+        attempts += 1;
+        assert!(attempts < 50, "the viewed ref was never written");
+        marks
+            .set(&runner, &git, mark_target(), true, head, base)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let after = read();
+    assert_eq!(
+        git_calls(&after) - git_calls(&before),
+        1,
+        "one git update-ref"
+    );
+
+    let mut reused = false;
+    for _ in 0..50 {
+        let seen = read();
+        marks
+            .set(&runner, &git, mark_target(), true, head, base)
+            .unwrap();
+        let now = read();
+        assert_eq!(git_calls(&now), git_calls(&after), "no further git call");
+        if now == seen {
+            reused = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(reused, "the loose ref was never reused without logging");
     assert!(marks.is_viewed(&mark_target()));
 }
 

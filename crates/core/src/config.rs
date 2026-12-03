@@ -225,6 +225,16 @@ impl Config {
         Ok(config)
     }
 
+    /// The `[ui] locale` of `path`, read leniently so that diagnostics about an unreadable
+    /// config can still be localized. Anything unreadable is `auto`.
+    pub fn locale_hint(path: &Path) -> String {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| text.parse::<toml::Table>().ok())
+            .and_then(|table| table.get("ui")?.get("locale")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| "auto".into())
+    }
+
     /// Reads `path`; a missing file is the defaults.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
@@ -239,6 +249,20 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_hint_reads_the_locale_even_when_the_rest_is_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(Config::locale_hint(&path), "auto");
+        std::fs::write(&path, "[ui]\nlocale = \"ja\"\n").unwrap();
+        assert_eq!(Config::locale_hint(&path), "ja");
+        // Valid TOML with a wrong value elsewhere still gives the locale.
+        std::fs::write(&path, "[ui]\nlocale = \"ja\"\ntheme = \"dark\"\n").unwrap();
+        assert_eq!(Config::locale_hint(&path), "ja");
+        std::fs::write(&path, "not toml [").unwrap();
+        assert_eq!(Config::locale_hint(&path), "auto");
+    }
 
     #[test]
     fn xdg_places_and_their_fallbacks() {

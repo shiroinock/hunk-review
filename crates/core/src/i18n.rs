@@ -75,6 +75,15 @@ pub fn init(locale: &str, dirs: &Dirs) {
     });
 }
 
+/// Select the OS language without an override directory (when the directories themselves
+/// cannot be found). Like [`init`], the first call wins.
+pub fn init_without_overrides() {
+    ACTIVE.get_or_init(|| Catalog {
+        language: select("auto", |name| std::env::var(name).ok(), platform_locale),
+        overrides: Messages::new(),
+    });
+}
+
 /// Fix the process-wide locale for tests, including messages from worker threads.
 /// Like startup initialization, the first call wins. Uses bundled messages only.
 #[cfg(any(test, feature = "test-support"))]
@@ -317,6 +326,14 @@ mod tests {
             )
         };
         assert_eq!(select_with("ja", [Some("en"), None, None], None), "ja");
+        for auto in ["", " AUTO ", "Auto"] {
+            assert_eq!(
+                select_with(auto, [Some("ja"), None, None], None),
+                "ja",
+                "{auto:?}"
+            );
+        }
+        assert_eq!(select_with(" ja ", [Some("en"), None, None], None), "ja");
         assert_eq!(
             select_with("auto", [Some("ja_JP.UTF-8"), Some("en"), Some("en")], None),
             "ja"
