@@ -966,6 +966,7 @@ mod tests {
                 marks: None,
                 marks_error: None,
                 catchup: Default::default(),
+                catchup_pending: Default::default(),
             })),
             worker: Some(worker),
             ..Review::unloaded(session, pr, true)
@@ -1071,6 +1072,7 @@ mod tests {
             review.open_file(0, cx);
             review.scan_progress(review.head.clone().unwrap(), vec![0, 1], cx);
             review.build_timeline(cx);
+            review.classify_hunks(None, cx);
             review
         });
         cx.run_until_parked();
@@ -1115,7 +1117,7 @@ mod tests {
                 unreachable!()
             };
             assert!(
-                matches!(&ready.catchup[&0][0], HunkState::Changed { from, .. } if from == &first)
+                matches!(ready.catchup[&0].hunk(0), Some(HunkState::Changed { from, .. }) if from == &first)
             );
         });
         cx.simulate_keystrokes("escape f12 K");
