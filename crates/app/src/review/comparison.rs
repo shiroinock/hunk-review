@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AvailableSpace, Context, InteractiveElement, IntoElement, ParentElement,
-    Styled, Task, canvas, div, point, px, size,
+    ScrollStrategy, Styled, Task, canvas, div, point, px, size,
 };
 use hunk_review_core::hunk::{Block, Layout};
 use hunk_review_core::i18n::{t, t_args};
@@ -54,13 +54,19 @@ struct Notice {
     _task: Option<Task<()>>,
 }
 
+#[derive(Clone)]
+struct HistoricalNumbers {
+    start: usize,
+    old: Vec<Option<u32>>,
+}
+
 #[derive(Default)]
 pub(super) struct Comparison {
     request: Option<Request>,
     pending: Option<Task<()>>,
     mark_when_ready: bool,
     previous: Option<Arc<PreviousDiff>>,
-    painted: Option<(Selection, Range<usize>)>,
+    painted: Option<(Selection, HistoricalNumbers)>,
     unavailable: bool,
     notice: Option<Notice>,
     // Last viewed can become Viewed as soon as marks are saved. Keep the group for
@@ -131,6 +137,9 @@ impl Review {
     }
 
     pub(super) fn pin_version(&mut self, sha: &str, cx: &mut Context<Self>) {
+        if !self.timeline_contains(sha) {
+            return;
+        }
         self.pinned = (self.pinned.as_deref() != Some(sha)).then(|| sha.to_owned());
         if matches!(self.compare_from, CompareFrom::Pinned(_)) {
             let mode = self
@@ -140,6 +149,19 @@ impl Review {
             self.set_compare_from(mode, cx);
         } else {
             cx.notify();
+        }
+    }
+
+    pub(super) fn reconcile_pinned(&mut self, cx: &mut Context<Self>) {
+        if self
+            .pinned
+            .as_deref()
+            .is_some_and(|sha| !self.timeline_contains(sha))
+        {
+            self.pinned = None;
+            if matches!(self.compare_from, CompareFrom::Pinned(_)) {
+                self.set_compare_from(CompareFrom::Last, cx);
+            }
         }
     }
 
@@ -175,7 +197,8 @@ impl Review {
         let mut previous = None;
         let source = match &self.compare_from {
             CompareFrom::Main => return None,
-            CompareFrom::Pinned(sha) => Source::Pinned(sha.clone()),
+            CompareFrom::Pinned(sha) if self.timeline_contains(sha) => Source::Pinned(sha.clone()),
+            CompareFrom::Pinned(_) => return None,
             CompareFrom::Last => match ready.catchup.get(&at.file)?.hunk(at.hunk)? {
                 HunkState::Changed { change, .. } => {
                     previous = Some(change.previous.clone());
@@ -330,7 +353,7 @@ impl Review {
         at: &Selection,
         previous: Option<&PreviousDiff>,
         cx: &mut Context<Self>,
-    ) -> Option<Range<usize>> {
+    ) -> Option<HistoricalNumbers> {
         if at.generation != self.generation || at.view_generation != self.view_generation {
             return None;
         }
@@ -346,33 +369,39 @@ impl Review {
             return None;
         };
         let view = view.clone();
-        let anchor = view.scroll_anchor(cx);
+        let top = view.top_diff_row(cx);
+        let deferred = view.scroll(cx).0.borrow().deferred_scroll_to_item;
+        // An asynchronous comparison can arrive before a queued reveal is drawn.
+        let pending_hunk_reveal = deferred.is_some_and(|item| {
+            item.scroll_strict
+                && item.strategy == ScrollStrategy::Top
+                && item.item_index == view.hunk_display_row(at.hunk, cx)
+        });
+        let normal_top = view.normal_top(&normal.diff, top, cx);
         let viewed = ready.viewed(at.file);
         let (diff, historical) = previous.map_or_else(
             || (normal.diff.clone(), None),
             |previous| splice_comparison(normal, at.hunk, previous),
         );
-        let spans = normal.spans.clone().map(|(mut old, new)| {
-            if let Some(rows) = &historical {
-                // The color table normally belongs to base. Historical deletions can reuse
-                // those line numbers for entirely different text.
-                for line in diff.rows[rows.clone()].iter().filter_map(|row| row.old) {
-                    if let Some(spans) = old.get_mut((line - 1) as usize) {
-                        spans.clear();
-                    }
-                }
-            }
-            (old, new)
-        });
-        let top = anchor.restore(&diff.rows);
-        match view {
+        let spans = normal.spans.clone();
+        let top = if top == 0 && deferred.is_none() {
+            0
+        } else {
+            normal.diff.rows.get(normal_top).map_or(0, |row| {
+                row.new
+                    .and_then(|line| diff.row_of_new(line))
+                    .or_else(|| row.old.and_then(|line| diff.row_of_old(line)))
+                    .or_else(|| row.hunk.map(|hunk| diff.hunks[hunk].rows.start))
+                    .unwrap_or(normal_top)
+            })
+        };
+        match &view {
             DiffView::Unified(view) => view.update(cx, |view, cx| {
                 view.set_diff(diff, cx);
                 view.set_viewed(viewed, cx);
                 if let Some((old, new)) = spans {
                     view.set_spans(old, new, cx);
                 }
-                view.scroll_to_line(top, cx);
             }),
             DiffView::Split(view) => view.update(cx, |view, cx| {
                 view.set_diff(diff, cx);
@@ -380,9 +409,19 @@ impl Review {
                 if let Some((old, new)) = spans {
                     view.set_spans(old, new, cx);
                 }
-                view.scroll_to_line(top, cx);
             }),
         }
+        let row = if pending_hunk_reveal {
+            view.hunk_display_row(at.hunk, cx)
+        } else {
+            let top = top.min(view.diff(cx).rows.len().saturating_sub(1));
+            view.drawn_row(top, cx).unwrap_or(0)
+        };
+        let (strategy, offset) = deferred.map_or((ScrollStrategy::Top, 0), |item| {
+            (item.strategy, item.offset)
+        });
+        view.scroll(cx)
+            .scroll_to_item_strict_with_offset(row, strategy, offset);
         self.draw_cursor(&TabId::Pr(at.file), cx);
         historical
     }
@@ -430,7 +469,7 @@ impl Review {
                 .map(|cursor| cursor.position.line);
             let Some(selected) = selected_change(&normal.layout, at.hunk, &compare.layout, caret)
             else {
-                return true;
+                return false;
             };
             match review_space::targets(&compare, selected, &normal.layout) {
                 SpaceTarget::Mark(targets) => targets,
@@ -478,8 +517,9 @@ impl Review {
                 Block::Change { old, .. } => Some(old),
                 Block::Context { .. } => None,
             });
-        let Some(first) = changes.next() else { return };
-        let old_range = first.start..changes.next_back().unwrap_or(first).end;
+        let old_range = changes
+            .next()
+            .map(|first| first.start..changes.next_back().unwrap_or(first).end);
         let file = at.file;
         #[cfg(test)]
         if let Some(reason) = self.comparison.fixture.explanation.clone() {
@@ -491,25 +531,23 @@ impl Review {
             cx.notify();
             return;
         }
-        let task = cx.background_executor().spawn(async move {
-            let url = opened.pr.https_url();
-            let review = opened.interdiff(&session, &url);
-            opened.with_attempted(|attempted| {
-                review_space::explain_not_marked(
-                    &review,
-                    opened.files[file].raw.path(),
-                    &from,
-                    old_range,
-                    attempted,
-                )
-                .unwrap_or_default()
-            })
-        });
         let selected_at = at.clone();
-        self.comparison.notice = Some(Notice {
-            at,
-            reason: NotMarkedReason::default(),
-            _task: Some(cx.spawn(async move |this, cx| {
+        let task = old_range.map(|old_range| {
+            let task = cx.background_executor().spawn(async move {
+                let url = opened.pr.https_url();
+                let review = opened.interdiff(&session, &url);
+                opened.with_attempted(|attempted| {
+                    review_space::explain_not_marked(
+                        &review,
+                        opened.files[file].raw.path(),
+                        &from,
+                        old_range,
+                        attempted,
+                    )
+                    .unwrap_or_default()
+                })
+            });
+            cx.spawn(async move |this, cx| {
                 let reason = task.await;
                 let _ = this.update(cx, |this, cx| {
                     if this.comparison_selection(cx).as_ref() == Some(&selected_at)
@@ -520,7 +558,12 @@ impl Review {
                         cx.notify();
                     }
                 });
-            })),
+            })
+        });
+        self.comparison.notice = Some(Notice {
+            at,
+            reason: NotMarkedReason::default(),
+            _task: task,
         });
         cx.notify();
     }
@@ -591,18 +634,25 @@ impl Review {
                 let diff = diff_view.diff(cx);
                 let y = |row| bounds.origin.y + offset + px(ROW * row as f32);
                 let mut numbers = Vec::new();
-                if let Some(historical) = &historical {
+                if let Some(numbers_by_row) = &historical {
                     let count = pairs.map_or(diff.rows.len(), <[_]>::len);
                     for i in top..(top + visible).min(count) {
                         let row = match pairs {
                             Some(pairs) => pairs[i].left,
                             None => Some(i),
                         };
-                        let Some(row) = row.filter(|row| historical.contains(row)) else {
+                        let Some(row) = row else {
+                            continue;
+                        };
+                        let Some(number) = row
+                            .checked_sub(numbers_by_row.start)
+                            .and_then(|index| numbers_by_row.old.get(index))
+                            .copied()
+                            .flatten()
+                        else {
                             continue;
                         };
                         let row = &diff.rows[row];
-                        let Some(number) = row.old else { continue };
                         let bg = match row.kind {
                             Kind::Del => p.danger_soft,
                             _ => p.surface_raised,
@@ -611,11 +661,8 @@ impl Review {
                     }
                 }
                 let notice = notice.as_ref().and_then(|(hunk, id, message)| {
-                    let band = diff.hunks.get(*hunk)?;
-                    let start = match &diff_view {
-                        DiffView::Split(view) => view.read(cx).band(*hunk).start,
-                        _ => band.rows.start,
-                    };
+                    diff.hunks.get(*hunk)?;
+                    let start = diff_view.hunk_display_row(*hunk, cx);
                     Some((start, *id, message))
                 });
                 let mut elements = Vec::new();
@@ -758,7 +805,7 @@ fn splice_comparison(
     normal: &NormalDiff,
     hunk: usize,
     previous: &PreviousDiff,
-) -> (FileDiff, Option<Range<usize>>) {
+) -> (FileDiff, Option<HistoricalNumbers>) {
     let Some(band) = change_band(&normal.layout, hunk) else {
         return (normal.diff.clone(), None);
     };
@@ -812,6 +859,12 @@ fn splice_comparison(
         }
     }
     let historical = replaced.start..replaced.start + rows.len();
+    // Lievre looks up left syntax colors by old line number. Keep historical
+    // numbers in the overlay so these rows never index the PR base's colors.
+    let numbers = HistoricalNumbers {
+        start: historical.start,
+        old: rows.iter_mut().map(|row| row.old.take()).collect(),
+    };
     let replaced_len = replaced.len();
     let relocate = |row| row - replaced_len + historical.len();
     diff.rows.splice(replaced, rows);
@@ -819,5 +872,5 @@ fn splice_comparison(
     for following in &mut diff.hunks[hunk + 1..] {
         following.rows = relocate(following.rows.start)..relocate(following.rows.end);
     }
-    (diff, Some(historical))
+    (diff, Some(numbers))
 }

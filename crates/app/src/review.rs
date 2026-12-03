@@ -79,8 +79,58 @@ impl DiffView {
         }
     }
 
-    fn scroll_anchor(&self, cx: &App) -> ScrollAnchor {
-        ScrollAnchor::new(&self.diff(cx).rows, self.top_diff_row(cx))
+    fn scroll<'a>(&self, cx: &'a App) -> &'a UniformListScrollHandle {
+        match self {
+            Self::Unified(view) => &view.read(cx).scroll,
+            Self::Split(view) => &view.read(cx).scroll,
+        }
+    }
+
+    fn drawn_row(&self, row: usize, cx: &App) -> Option<usize> {
+        match self {
+            Self::Unified(view) => (row < view.read(cx).row_count()).then_some(row),
+            Self::Split(view) => view
+                .read(cx)
+                .rows()
+                .iter()
+                .position(|pair| pair.left == Some(row) || pair.right == Some(row)),
+        }
+    }
+
+    fn hunk_display_row(&self, hunk: usize, cx: &App) -> usize {
+        let diff = self.diff(cx);
+        let Some(span) = diff.hunks.get(hunk) else {
+            return 0;
+        };
+        if let Self::Split(view) = self {
+            let band = view.read(cx).band(hunk);
+            if !band.is_empty() {
+                return band.start;
+            }
+        }
+        // A comparison can replace a PR change with context only.
+        let row = span.rows.start.min(diff.rows.len().saturating_sub(1));
+        self.drawn_row(row, cx).unwrap_or(0)
+    }
+
+    fn normal_top(&self, normal: &FileDiff, top: usize, cx: &App) -> usize {
+        let displayed = self.diff(cx);
+        let top = top.min(displayed.rows.len());
+        let has_pr_line = |row: &Row| row.new.is_some() || row.old.is_some();
+        let after = displayed.rows[top..].iter().position(has_pr_line);
+        let before = displayed.rows[..top].iter().rev().position(has_pr_line);
+        let row = match (after, before) {
+            (Some(after), Some(before)) if before < after => &displayed.rows[top - before - 1],
+            (Some(after), _) => &displayed.rows[top + after],
+            (_, Some(before)) => &displayed.rows[top - before - 1],
+            (None, None) => return 0,
+        };
+        // Historical left cells have no PR old line. A paired right cell still
+        // identifies a real head line, whose surrounding text comes from Main.
+        row.new
+            .and_then(|line| normal.row_of_new(line))
+            .or_else(|| row.old.and_then(|line| normal.row_of_old(line)))
+            .unwrap_or(0)
     }
 
     fn diff<'a>(&self, cx: &'a App) -> &'a FileDiff {
@@ -235,9 +285,14 @@ impl Ready {
         // Keep unapplied anchors if a tab was not rebuilt before the next reload.
         let mut anchors = std::mem::take(&mut self.scroll_anchors);
         for &index in &self.tabs {
-            if let Some(FileState::Shown { view, .. }) = self.files.get(&index) {
+            if let Some(FileState::Shown { view, normal, .. }) = self.files.get(&index) {
                 let path = self.opened.files[index].raw.path().to_vec();
-                anchors.insert(path, Arc::new(view.scroll_anchor(cx)));
+                let top = view.top_diff_row(cx);
+                let (diff, top) = normal.as_ref().map_or_else(
+                    || (view.diff(cx), top),
+                    |normal| (&normal.diff, view.normal_top(&normal.diff, top, cx)),
+                );
+                anchors.insert(path, Arc::new(ScrollAnchor::new(&diff.rows, top)));
             }
         }
         tabs.iter()
@@ -261,8 +316,10 @@ impl Ready {
             .filter_map(|(tab, mut cursor)| {
                 let TabId::Pr(old) = tab else { return None };
                 let new = *by_path.get(self.opened.files.get(old)?.raw.path())?;
-                if let Some(FileState::Shown { view, .. }) = self.files.get(&old) {
-                    let diff = view.diff(cx);
+                if let Some(FileState::Shown { view, normal, .. }) = self.files.get(&old) {
+                    let diff = normal
+                        .as_ref()
+                        .map_or_else(|| view.diff(cx), |normal| &normal.diff);
                     cursor.anchor = u32::try_from(cursor.position.line)
                         .ok()
                         .and_then(|line| line.checked_add(1))

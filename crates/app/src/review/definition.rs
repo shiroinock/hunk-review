@@ -996,8 +996,16 @@ mod tests {
 
         let last = "2".repeat(40);
         let pinned = "3".repeat(40);
-        let base = Text::new(b"base first\na\nb\nc\nd\ne\nf\ng\nh\nbase last\n".to_vec());
-        let head = Text::new(b"new first\na\nb\nc\nd\ne\nf\ng\nh\nnew last\n".to_vec());
+        let gap_lines = 96;
+        let gap = "between\n".repeat(gap_lines);
+        let tail = "after\n".repeat(128);
+        let last_line = 10 + gap_lines as u32;
+        let base = Text::new(
+            format!("base first\na\nb\nc\nd\ne\nf\ng\nh\n{gap}base last\n{tail}").into_bytes(),
+        );
+        let head = Text::new(
+            format!("new first\na\nb\nc\nd\ne\nf\ng\nh\n{gap}new last\n{tail}").into_bytes(),
+        );
         let layout = Layout::build(
             b"pr.ts",
             &base,
@@ -1011,30 +1019,32 @@ mod tests {
                     lines: vec![Del, Add],
                 },
                 Hunk {
-                    old_start: 10,
+                    old_start: last_line,
                     old_len: 1,
-                    new_start: 10,
+                    new_start: last_line,
                     new_len: 1,
                     lines: vec![Del, Add],
                 },
             ],
         )
         .unwrap();
-        let previous =
-            Text::new(b"extra\nlast first\na\nb\nc\nlast middle\ne\nf\ng\nh\nlast last\n".to_vec());
+        let previous = Text::new(
+            format!("extra\nlast first\na\nb\nc\nlast middle\ne\nf\ng\nh\n{gap}last last\n{tail}")
+                .into_bytes(),
+        );
+        let mut previous_lines = vec![Del, Del, Add, Context, Context, Context, Del, Add];
+        previous_lines.extend(std::iter::repeat_n(Context, 4 + gap_lines));
+        previous_lines.extend([Del, Add]);
         let previous_layout = Layout::build(
             b"pr.ts",
             &previous,
             &head,
             &[Hunk {
                 old_start: 1,
-                old_len: 11,
+                old_len: last_line + 1,
                 new_start: 1,
-                new_len: 10,
-                lines: vec![
-                    Del, Del, Add, Context, Context, Context, Del, Add, Context, Context, Context,
-                    Context, Del, Add,
-                ],
+                new_len: last_line,
+                lines: previous_lines,
             }],
         )
         .unwrap();
@@ -1044,8 +1054,10 @@ mod tests {
             new: head.clone(),
             layout: previous_layout,
         });
-        let pinned_text =
-            Text::new(b"pinned first\na\nb\nc\npinned middle\ne\nf\ng\nh\nnew last\n".to_vec());
+        let pinned_text = Text::new(
+            format!("pinned first\na\nb\nc\npinned middle\ne\nf\ng\nh\n{gap}new last\n{tail}")
+                .into_bytes(),
+        );
         let pinned_layout = Layout::build(
             b"pr.ts",
             &pinned_text,
@@ -1164,12 +1176,14 @@ mod tests {
                         _subscription: subscription,
                     },
                 );
+                // The file loader puts the initial caret in the first hunk.
+                review.prepare_pr_cursor(0, None, cx);
                 review
             });
             let draw = |cx: &mut VisualTestContext| {
                 cx.update(|window, cx| window.draw(cx).clear(cx));
             };
-            let old_row = |cx: &VisualTestContext, line: u32, text: &str| {
+            let old_row = |cx: &VisualTestContext, line: Option<u32>, text: &str| {
                 cx.read(|cx| {
                     let State::Ready(ready) = &review.read(cx).state else {
                         unreachable!()
@@ -1178,9 +1192,27 @@ mod tests {
                         unreachable!()
                     };
                     assert!(view.diff(cx).rows.iter().any(|row| {
-                        row.kind == Kind::Del && row.old == Some(line) && row.text == text
+                        row.kind == Kind::Del && row.old == line && row.text == text
                     }));
                     assert!(view.diff(cx).rows.iter().any(|row| row.text == "base last"));
+                });
+            };
+            let assert_revealed = |cx: &VisualTestContext, hunk: usize| {
+                cx.read(|cx| {
+                    let review = review.read(cx);
+                    let State::Ready(ready) = &review.state else {
+                        unreachable!()
+                    };
+                    let FileState::Shown { view, .. } = &ready.files[&0] else {
+                        unreachable!()
+                    };
+                    let row = view.hunk_display_row(hunk, cx);
+                    let scroll = view.scroll(cx).0.borrow();
+                    let row_height = super::super::ROW;
+                    let offset = (f32::from(review.body_height.get()) / (row_height * 4.0)).round();
+                    let y = f32::from(scroll.base_handle.offset().y) + row_height * row as f32;
+                    let expected = row_height * offset.min(row as f32);
+                    assert!((y - expected).abs() < 1.0, "hunk {hunk}: {y} vs {expected}");
                 });
             };
             let count_marks = |cx: &VisualTestContext, count| {
@@ -1195,11 +1227,19 @@ mod tests {
                 });
             };
             draw(cx);
-            old_row(cx, 2, "last first");
+            old_row(cx, None, "last first");
+            assert!(cx.debug_bounds("compare-old-number-2").is_some());
+            cx.simulate_keystrokes("j");
+            draw(cx);
+            assert_revealed(cx, 1);
+            assert!(cx.debug_bounds("compare-old-number-2").is_none());
+            cx.simulate_keystrokes("k");
+            draw(cx);
+            assert_revealed(cx, 0);
             assert!(cx.debug_bounds("compare-old-number-2").is_some());
             cx.simulate_keystrokes("c");
             draw(cx);
-            old_row(cx, 1, "base first");
+            old_row(cx, Some(1), "base first");
             assert!(cx.debug_bounds("compare-old-number-2").is_none());
             cx.simulate_keystrokes("c space");
             count_marks(cx, 2);
@@ -1242,7 +1282,7 @@ mod tests {
                     CompareFrom::Pinned(pinned.clone())
                 )
             });
-            old_row(cx, 1, "pinned first");
+            old_row(cx, None, "pinned first");
             cx.update(|_, cx| {
                 review.update(cx, |review, cx| {
                     review.set_cursor(TabId::Pr(0), Some(Position::new(4, 0)), cx);
@@ -1255,13 +1295,40 @@ mod tests {
             cx.simulate_keystrokes("escape");
             draw(cx);
             assert!(cx.debug_bounds("compare-not-marked").is_none());
-            let row = cx.debug_bounds("timeline-version-1").unwrap().center();
-            cx.simulate_click(row, shift);
+            // The pinned version already has T's last change. Split renders that
+            // hunk as context, but navigation and marking still use the PR hunk.
+            cx.simulate_keystrokes("n");
+            draw(cx);
+            assert_revealed(cx, 1);
+            cx.simulate_keystrokes("space");
+            count_marks(cx, 1);
+            draw(cx);
+            assert!(cx.debug_bounds("compare-not-marked").is_none());
+            cx.simulate_keystrokes("space k");
+            draw(cx);
+            count_marks(cx, 0);
+            assert_revealed(cx, 0);
+            old_row(cx, None, "pinned first");
+
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review
+                        .comparison
+                        .fixture
+                        .entries
+                        .as_mut()
+                        .unwrap()
+                        .truncate(1);
+                    review.build_timeline(cx);
+                    assert_eq!(review.pinned, None);
+                    assert_eq!(review.compare_from, CompareFrom::Last);
+                })
+            });
             draw(cx);
             assert!(cx.debug_bounds("timeline-pinned").is_none());
             cx.simulate_keystrokes("c");
             cx.read(|cx| assert_eq!(review.read(cx).compare_from, CompareFrom::Main));
-            old_row(cx, 1, "base first");
+            old_row(cx, Some(1), "base first");
 
             cx.update(|_, cx| {
                 review.update(cx, |review, cx| {
@@ -1272,7 +1339,17 @@ mod tests {
                         0,
                         FileCatchup::Hunks(vec![
                             HunkState::Note(Note::PreviousVersionUnavailable),
-                            HunkState::Never,
+                            HunkState::Changed {
+                                from: pinned.clone(),
+                                gone: false,
+                                change: ChangedHunk {
+                                    hunk: 1,
+                                    previous: pinned_diff.clone(),
+                                    interdiff_hunks: Vec::new(),
+                                    current_ranges: std::iter::once(last_line - 1..last_line)
+                                        .collect(),
+                                },
+                            },
                         ]),
                     );
                     cx.notify();
@@ -1281,7 +1358,12 @@ mod tests {
             cx.simulate_keystrokes("c");
             draw(cx);
             assert!(cx.debug_bounds("compare-unavailable").is_some());
-            old_row(cx, 1, "base first");
+            old_row(cx, Some(1), "base first");
+            cx.simulate_keystrokes("j space");
+            draw(cx);
+            assert_revealed(cx, 1);
+            count_marks(cx, 1);
+            assert!(cx.debug_bounds("compare-not-marked").is_none());
         }
     }
 

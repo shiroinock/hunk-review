@@ -352,8 +352,7 @@ impl Pane {
 
     fn scroll<'a>(&self, cx: &'a App) -> &'a UniformListScrollHandle {
         match self {
-            Self::Diff(DiffView::Unified(view)) => &view.read(cx).scroll,
-            Self::Diff(DiffView::Split(view)) => &view.read(cx).scroll,
+            Self::Diff(view) => view.scroll(cx),
             Self::Outside(view) => &view.read(cx).scroll,
         }
     }
@@ -735,7 +734,13 @@ impl Review {
             return;
         };
         let nav = ready.navigation.entry(file).or_default();
-        let diff = view.diff(cx);
+        let diff = match ready.files.get(&file) {
+            Some(FileState::Shown {
+                normal: Some(normal),
+                ..
+            }) if nav.reveal => &normal.diff,
+            _ => view.diff(cx),
+        };
         nav.hunk = nav.hunk.and_then(|hunk| clamp_hunk(hunk, diff.hunks.len()));
         let hunk = nav.hunk.unwrap_or(0);
         let reveal = std::mem::take(&mut nav.reveal);
@@ -751,17 +756,6 @@ impl Review {
         if jump.is_some() {
             nav.hunk = None;
         }
-        if reveal {
-            let offset = (f32::from(self.body_height.get()) / (ROW * 4.0)).round() as usize;
-            let pane = Pane::Diff(view.clone());
-            let row = match &view {
-                DiffView::Unified(_) => diff.hunks.get(hunk).map_or(0, |hunk| hunk.rows.start),
-                DiffView::Split(view) if !diff.hunks.is_empty() => view.read(cx).band(hunk).start,
-                DiffView::Split(_) => 0,
-            };
-            pane.scroll(cx)
-                .scroll_to_item_strict_with_offset(row, ScrollStrategy::Top, offset);
-        }
         if jump.is_some()
             && let Some(pane) = self.pane(&tab)
         {
@@ -771,6 +765,15 @@ impl Review {
             self.set_cursor(tab, caret, cx);
         } else {
             self.draw_cursor(&tab, cx);
+        }
+        if reveal {
+            self.sync_comparison(cx);
+            let offset = (f32::from(self.body_height.get()) / (ROW * 4.0)).round() as usize;
+            view.scroll(cx).scroll_to_item_strict_with_offset(
+                view.hunk_display_row(hunk, cx),
+                ScrollStrategy::Top,
+                offset,
+            );
         }
     }
 
