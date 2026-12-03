@@ -128,13 +128,19 @@ struct Launch {
 
 fn setup() -> Result<Option<Launch>, String> {
     // Localize argument diagnostics while keeping help available if settings cannot be read.
-    let settings = Dirs::from_env()
-        .and_then(|dirs| Config::load(&dirs.config_file()).map(|config| (dirs, config)));
-    if let Ok((dirs, config)) = &settings {
-        i18n::init(&config.ui.locale, dirs);
+    let dirs = Dirs::from_env();
+    let settings = dirs
+        .as_ref()
+        .map_err(|e| format!("{e:#}"))
+        .and_then(|dirs| Config::load(&dirs.config_file()).map_err(|e| format!("{e:#}")));
+    if let Ok(dirs) = &dirs {
+        // An unreadable config still gets the OS language for the diagnostics.
+        let locale = settings.as_ref().map_or("auto", |config| &config.ui.locale);
+        i18n::init(locale, dirs);
     }
     let args = args()?;
-    let (dirs, config) = settings.map_err(|e| format!("{e:#}"))?;
+    let config = settings?;
+    let dirs = dirs.map_err(|e| format!("{e:#}"))?;
     if args.clean {
         clean(&dirs, &config, args.dry_run).map_err(|e| format!("{e:#}"))?;
         return Ok(None);

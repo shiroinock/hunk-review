@@ -135,7 +135,8 @@ fn select(
             .find_map(|name| env(name).as_deref().and_then(language_code))
             .or_else(|| platform().as_deref().and_then(language_code))
     };
-    let language = if setting == "auto" {
+    let setting = setting.trim();
+    let language = if setting.is_empty() || setting.eq_ignore_ascii_case("auto") {
         os_language()
     } else {
         language_code(setting)
