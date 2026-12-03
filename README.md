@@ -14,7 +14,7 @@ nix run github:shiroinock/hunk-review -- 123            # 手元の clone の中
 
 - `--theme system|paper|ink`:外観。既定は OS に従う(開いたまま切り替わる)。
 - PR の情報は `gh pr view` で取る。gh にログインしておく(`gh auth login`)。
-- 中身は手元の git で読む。キャッシュの clone と PR ごとの worktree を `$XDG_CACHE_HOME/hunk-review/` に作る。手元の clone には触らない。
+- 中身は手元の git で読む。キャッシュの clone と PR ごとの worktree を `$XDG_CACHE_HOME/hunk-review/` に作る。手元の clone には書かない。
 - 差分の左の溝で hunk に見た印を付けると、ファイルの一覧とタブに進みが出る。印は `$XDG_STATE_HOME/hunk-review/marks/<host>/<owner>/<repo>/pr-<番号>.json` に保存する。`XDG_STATE_HOME` の既定は `~/.local/state`。
 - push のあとに `再読込` を押すと、新しい head の差分を読み込む。開いたタブはファイルの path で引き継ぎ、スクロール位置も保つ。中身が変わっていない hunk に見た印が残る。同じ中身の hunk の数が変わったら、その hunk は見ていないに戻る。
 
