@@ -59,6 +59,7 @@ impl Review {
     pub(super) fn build_timeline(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         if self.comparison.fixture.entries.is_some() {
+            self.reconcile_pinned(cx);
             return;
         }
         drop(self.timeline_task.take());
@@ -100,6 +101,7 @@ impl Review {
                         warn("review.timeline_error", &error);
                     }
                 }
+                this.reconcile_pinned(cx);
                 this.start_catchup(cx);
                 cx.notify();
             });
@@ -405,14 +407,27 @@ impl Review {
         ))
     }
 
-    pub(super) fn timeline_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    fn timeline_entries(&self) -> Option<&[TimelineEntry]> {
         let entries = self
             .timeline
             .as_ref()
             .map(|timeline| timeline.entries.as_slice());
         #[cfg(test)]
         let entries = self.comparison.fixture.entries.as_deref().or(entries);
-        let entries = entries?;
+        entries
+    }
+
+    pub(super) fn timeline_contains(&self, sha: &str) -> bool {
+        self.timeline_entries().is_some_and(|entries| {
+            entries.iter().any(|entry| match entry {
+                TimelineEntry::Base { merge_base } => merge_base == sha,
+                TimelineEntry::Commit(commit) => commit.sha == sha,
+            })
+        })
+    }
+
+    pub(super) fn timeline_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let entries = self.timeline_entries()?;
         let palette = *cx.palette();
         let generation = self.generation;
         let toggle = div()
