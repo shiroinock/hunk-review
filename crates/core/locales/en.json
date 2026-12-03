@@ -236,5 +236,6 @@
   "review_progress.total": "Viewed {viewed}/{total}",
   "session.layout": "Cannot lay out diff for {path}",
   "session.read_base": "Cannot read base for {path}",
-  "session.read_head": "Cannot read head for {path}"
+  "session.read_head": "Cannot read head for {path}",
+  "timeline.invalid_entry": "Cannot read a commit from the PR history"
 }
