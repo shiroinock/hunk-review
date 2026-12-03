@@ -1,0 +1,165 @@
+//! Mark targets and the history behind changes outside the PR diff.
+use std::collections::HashSet;
+use std::ops::Range;
+
+use anyhow::Result;
+
+use crate::hunk::{Block, Layout, Status};
+use crate::interdiff::{PreviousDiff, Review, hunk_ranges, overlaps};
+use crate::pr::is_oid;
+use crate::session::{FileView, load_file};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpaceTarget {
+    Mark(Vec<usize>),
+    NotMarked,
+}
+
+pub fn targets(
+    compare: &PreviousDiff,
+    selected: usize,
+    current: &Layout,
+    _path: &[u8],
+) -> SpaceTarget {
+    let Some(span) = compare.layout.hunks.get(selected) else {
+        return SpaceTarget::NotMarked;
+    };
+    let selected_ranges = hunk_ranges(&compare.layout, span);
+    let targets: Vec<_> = current
+        .hunks
+        .iter()
+        .enumerate()
+        .filter(|(_, span)| {
+            hunk_ranges(current, span).iter().any(|range| {
+                selected_ranges
+                    .iter()
+                    .any(|selected| overlaps(range, selected))
+            })
+        })
+        .map(|(index, _)| index)
+        .collect();
+    if targets.is_empty() {
+        SpaceTarget::NotMarked
+    } else {
+        SpaceTarget::Mark(targets)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Commit {
+    pub sha: String,
+    pub subject: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NotMarkedReason {
+    pub introduced: Option<Commit>,
+    pub removed: Option<Commit>,
+}
+
+/// `selected_range` uses zero-based lines on the comparison's old side.
+pub fn explain_not_marked(
+    review: &Review<'_>,
+    path: &[u8],
+    compare_from: &str,
+    selected_range: Range<u32>,
+    attempted: &mut HashSet<String>,
+) -> Result<NotMarkedReason> {
+    if !review.ensure_version(compare_from, attempted) {
+        return Ok(NotMarkedReason::default());
+    }
+    Ok(NotMarkedReason {
+        introduced: first_commit(review, review.merge_base, compare_from, |sha| {
+            overlaps_change(review, path, sha, compare_from, &selected_range, Side::New)
+                .map(|overlap| !overlap)
+        }),
+        removed: first_commit(review, compare_from, review.head, |sha| {
+            overlaps_change(review, path, compare_from, sha, &selected_range, Side::Old)
+        }),
+    })
+}
+
+fn first_commit(
+    review: &Review<'_>,
+    from: &str,
+    to: &str,
+    test: impl Fn(&str) -> Option<bool>,
+) -> Option<Commit> {
+    if !is_oid(from) || !is_oid(to) {
+        return None;
+    }
+    let range = format!("{from}..{to}");
+    let out = review
+        .runner
+        .run(&review.repo.git(review.git, "git rev-list").args([
+            "rev-list",
+            "--reverse",
+            "--no-commit-header",
+            "--encoding=UTF-8",
+            "--format=%H%x00%s",
+            &range,
+            "--",
+        ]))
+        .ok()?;
+    for line in String::from_utf8_lossy(&out).lines() {
+        let (sha, subject) = line.split_once('\0')?;
+        if !is_oid(sha) {
+            return None;
+        }
+        if test(sha)? {
+            return Some(Commit {
+                sha: sha.into(),
+                subject: subject.into(),
+            });
+        }
+    }
+    None
+}
+
+enum Side {
+    Old,
+    New,
+}
+
+fn overlaps_change(
+    review: &Review<'_>,
+    path: &[u8],
+    from: &str,
+    to: &str,
+    selected_range: &Range<u32>,
+    side: Side,
+) -> Option<bool> {
+    if from == to {
+        return Some(false);
+    }
+    let Some(file) = review
+        .repo
+        .diff(review.runner, review.git, from, to)
+        .ok()?
+        .into_iter()
+        .find(|file| file.raw.path() == path || file.raw.old_path.as_slice() == path)
+    else {
+        return Some(false);
+    };
+    if matches!(file.raw.status, Status::Renamed(_))
+        || file.raw.old_mode.is_gitlink()
+        || file.raw.new_mode.is_gitlink()
+    {
+        return None;
+    }
+    let FileView::Text { layout, .. } =
+        load_file(review.runner, review.git, review.repo, &file).ok()?
+    else {
+        return None;
+    };
+    Some(layout.blocks.iter().any(|block| match block {
+        Block::Change { old, new } => overlaps(
+            selected_range,
+            match side {
+                Side::Old => old,
+                Side::New => new,
+            },
+        ),
+        Block::Context { .. } => false,
+    }))
+}

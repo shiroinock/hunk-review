@@ -10,6 +10,7 @@
 //! - [`timeline`]: the PR commits and marked versions kept after a force-push.
 //! - [`session`]: opening a PR from end to end, and loading one file.
 //! - [`lsp`]: language servers for a PR worktree, trust, and definition targets.
+pub mod catchup;
 pub mod cleanup;
 pub mod config;
 pub mod hunk;
@@ -21,4 +22,5 @@ pub mod pr;
 pub mod proc;
 pub mod repo;
 pub mod session;
+pub mod space;
 pub mod timeline;
