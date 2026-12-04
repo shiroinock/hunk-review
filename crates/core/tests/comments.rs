@@ -309,6 +309,20 @@ fn line_threads_follow_renames_and_only_count_content_changes() {
     let untouched = check(&renamed);
     assert_eq!(untouched.status, SinceStatus::Untouched);
     assert!(untouched.commits.is_empty());
+    assert_eq!(untouched.target_path, b"moved.txt");
+    let file = Thread {
+        anchor: None,
+        ..right.clone()
+    };
+    let file = since(
+        &file,
+        &fixture.timeline(&renamed),
+        &fixture.review(&renamed),
+        &fixture.base,
+    )
+    .unwrap();
+    assert_eq!(file.target_path, b"moved.txt");
+    assert_eq!(file.status, SinceStatus::Untouched);
 
     git(&fixture.source, &["mv", "moved.txt", "final.txt"]);
     let renamed_and_changed = fixture.advance(
@@ -320,6 +334,7 @@ fn line_threads_follow_renames_and_only_count_content_changes() {
         fixture.advance("final.txt", "first\nagain\nthird\nfourth\n", "edited again");
     let changed = check(&changed_again);
     assert_eq!(changed.status, SinceStatus::LinesChanged);
+    assert_eq!(changed.target_path, b"final.txt");
     assert_eq!(
         changed
             .commits
@@ -686,6 +701,7 @@ fn line_threads_find_the_contiguous_anchor_after_a_rebase() {
     let untouched = check(&rebased);
     assert_eq!(untouched.status, SinceStatus::Untouched);
     assert!(untouched.commits.is_empty());
+    assert_eq!(untouched.target_path, b"file.txt");
 
     let changed = fixture.advance(
         "file.txt",

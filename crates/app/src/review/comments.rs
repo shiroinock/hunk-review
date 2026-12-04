@@ -101,6 +101,7 @@ enum ColumnSide {
 struct Reveal {
     thread: Thread,
     target: Option<Target>,
+    comparison_hunk: Option<usize>,
     pending: bool,
     placement_generation: Option<u64>,
 }
@@ -487,7 +488,7 @@ impl Review {
                                 .comments
                                 .reveal
                                 .as_ref()
-                                .is_some_and(|reveal| reveal.pending)
+                                .is_some_and(|reveal| reveal.pending && reveal.target.is_none())
                         {
                             this.comments.reveal = None;
                         }
@@ -753,6 +754,7 @@ impl Review {
             self.comments.reveal = Some(Reveal {
                 thread,
                 target: None,
+                comparison_hunk: None,
                 pending: true,
                 placement_generation: Some(self.comments.placement_generation),
             });
@@ -764,12 +766,16 @@ impl Review {
             return;
         }
         if let Some(target) = self.target(index, cx) {
+            let comparison_hunk = (target.side == ColumnSide::Historical)
+                .then(|| self.selected_comparison_hunk(cx))
+                .flatten();
             self.leave_comment_view(cx);
             self.deferred_navigation = None;
             self.open_file(target.file, cx);
             self.comments.reveal = Some(Reveal {
                 thread,
                 target: Some(target),
+                comparison_hunk,
                 pending: true,
                 placement_generation: None,
             });
@@ -792,7 +798,7 @@ impl Review {
     }
 
     pub(super) fn finish_comment_reveal(&mut self, cx: &mut Context<Self>) {
-        if self.in_comment_section() || self.comment_placement_is_loading() {
+        if self.in_comment_section() {
             return;
         }
         let Some(reveal) = self.comments.reveal.as_ref() else {
@@ -803,6 +809,17 @@ impl Review {
                 .target
                 .is_some_and(|target| target.side == ColumnSide::Historical)
         {
+            return;
+        }
+        if !reveal.pending
+            && let (Some(opened), Some(current)) =
+                (reveal.comparison_hunk, self.selected_comparison_hunk(cx))
+            && opened != current
+        {
+            self.comments.reveal = None;
+            return;
+        }
+        if self.comment_placement_is_loading() {
             return;
         }
         let State::Ready(ready) = &self.state else {
@@ -841,6 +858,12 @@ impl Review {
                     self.comments.reveal = None;
                 }
             }
+            return;
+        }
+        if target.side == ColumnSide::Historical
+            && self.comments.placed.is_some()
+            && (self.historical_reveal_is_loading(target.file) || self.comparison_is_loading())
+        {
             return;
         }
         let latest = destination.map_or(target, |destination| destination.target);
@@ -896,8 +919,12 @@ impl Review {
             _ => false,
         };
         if revealed {
+            let comparison_hunk = (latest.side == ColumnSide::Historical)
+                .then(|| self.selected_comparison_hunk(cx))
+                .flatten();
             if let Some(reveal) = &mut self.comments.reveal {
                 reveal.target = Some(latest);
+                reveal.comparison_hunk = comparison_hunk;
                 reveal.pending = false;
             }
         } else if self.timeline.is_some() {
@@ -923,8 +950,9 @@ impl Review {
             compared == file
                 && (self.comment_placement_is_loading()
                     || self.comments.historical_task.is_some()
-                    || (self.comments.historical_failed
-                        != Some(self.comments.historical_retry_epoch)
+                    || (self.comments.placed.is_some()
+                        && self.comments.historical_failed
+                            != Some(self.comments.historical_retry_epoch)
                         && !self
                             .comments
                             .historical_matches

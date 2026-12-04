@@ -90,6 +90,11 @@ impl Review {
         self.comparison.pending.is_some()
     }
 
+    pub(super) fn selected_comparison_hunk(&self, cx: &App) -> Option<usize> {
+        self.comparison_selection(cx)
+            .map(|selection| selection.hunk)
+    }
+
     pub(super) fn comment_comparison(&self) -> Option<(usize, &str)> {
         let (at, _) = self.comparison.painted.as_ref()?;
         let previous = self.comparison.previous.as_ref()?;

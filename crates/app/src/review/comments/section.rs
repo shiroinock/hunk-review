@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 
 use gpui::{
@@ -58,6 +60,7 @@ enum SectionView {
 #[derive(Clone)]
 pub(super) struct History {
     status: SinceStatus,
+    target_path: Vec<u8>,
     commits: Vec<Change>,
     fallback: Option<FallbackReason>,
 }
@@ -97,20 +100,15 @@ fn read_blob(
     session: &Session,
     opened: &Opened,
     version: &str,
-    path: &str,
+    path: &[u8],
 ) -> anyhow::Result<Blob> {
+    let pathspec = [b":(literal)", path].concat();
     let output = session.runner.run(
         &session
             .git
             .local("git ls-tree", Some(&opened.repo.git_dir))
-            .args([
-                "ls-tree",
-                "-z",
-                "--full-tree",
-                version,
-                "--",
-                &format!(":(literal){path}"),
-            ]),
+            .args(["ls-tree", "-z", "--full-tree", version, "--"])
+            .arg(OsStr::from_bytes(&pathspec)),
     )?;
     if output.is_empty() {
         return Ok(Blob::Missing);
@@ -146,22 +144,25 @@ fn fetch_section(
     let url = opened.pr.https_url();
     let review = opened.interdiff(session, &url);
     let since = comments::since(thread, timeline, &review, &opened.info.base_ref_oid)?;
+    let original_path = thread.path.as_bytes();
+    let target_path = &since.target_path;
     let mut history = History {
         status: since.status,
+        target_path: target_path.clone(),
         commits: Vec::new(),
         fallback: None,
     };
     if let Some(version) = since.anchor_version {
         let previous = opened.with_attempted(|attempted| {
-            review.diff_from(thread.path.as_bytes(), &version, attempted)
+            review.diff_from_paths(original_path, target_path, &version, attempted)
         })?;
         let diff = match previous {
             PreviousVersion::Available(previous) => {
                 Some(file_diff(&previous.layout, &previous.old, &previous.new))
             }
             PreviousVersion::NoBlob => {
-                let old = read_blob(session, opened, &version, &thread.path)?;
-                let new = read_blob(session, opened, opened.shown_head(), &thread.path)?;
+                let old = read_blob(session, opened, &version, original_path)?;
+                let new = read_blob(session, opened, opened.shown_head(), target_path)?;
                 let empty = Text::new(Vec::new());
                 let (old, new) = match (&old, &new) {
                     (Blob::Binary, _) | (_, Blob::Binary) => {
@@ -179,15 +180,12 @@ fn fetch_section(
                             session,
                             opened,
                             thread,
+                            target_path,
                             since.original_missing,
                         ));
                     }
                 };
-                Some(file_diff(
-                    &Layout::whole(thread.path.as_bytes(), old, new),
-                    old,
-                    new,
-                ))
+                Some(file_diff(&Layout::whole(target_path, old, new), old, new))
             }
             PreviousVersion::Unavailable => None,
         };
@@ -243,6 +241,7 @@ fn fetch_section(
         session,
         opened,
         thread,
+        target_path,
         since.original_missing,
     ))
 }
@@ -251,15 +250,17 @@ fn snippet_fallback(
     session: &Session,
     opened: &Opened,
     thread: &Thread,
+    target_path: &[u8],
     original_missing: bool,
 ) -> (LoadedView, History) {
     let right =
-        read_blob(session, opened, opened.shown_head(), &thread.path).unwrap_or_else(|error| {
+        read_blob(session, opened, opened.shown_head(), target_path).unwrap_or_else(|error| {
             warn_comments(session, "comments.snippet_context_failed", &error);
             Blob::Missing
         });
     let history = History {
         status: SinceStatus::CheckByComparing,
+        target_path: target_path.to_vec(),
         commits: Vec::new(),
         fallback: Some(if original_missing {
             FallbackReason::OriginalMissing
@@ -312,7 +313,7 @@ impl Review {
         let task = cx.background_executor().spawn(async move {
             fetch_section(&session, &opened, &timeline, &request).unwrap_or_else(|error| {
                 warn_comments(&session, "comments.section_failed", &error);
-                snippet_fallback(&session, &opened, &request, false)
+                snippet_fallback(&session, &opened, &request, request.path.as_bytes(), false)
             })
         });
         let id = thread.id.clone();
@@ -524,7 +525,7 @@ impl Section {
                             .on_click(cx.listener(|this, _, _, cx| this.back_from_comment(cx))),
                     ),
             );
-        let heading = |id: &'static str, sha: &str, label: &'static str, color| {
+        let heading = |id: &'static str, sha: &str, label: String, color| {
             div()
                 .id(id)
                 .debug_selector(move || id.into())
@@ -542,26 +543,38 @@ impl Section {
                         .text_color(hsla(color))
                         .child(sha.to_owned()),
                 )
-                .child(div().truncate().child(t(label)))
+                .child(div().truncate().child(label))
         };
+        let current_label = t(if fallback.is_some() {
+            "comments.full_file"
+        } else {
+            "comments.now"
+        });
+        let current_label = self
+            .content
+            .as_ref()
+            .map(|content| content.history.target_path.as_slice())
+            .filter(|path| *path != self.thread.path.as_bytes())
+            .map_or_else(
+                || current_label.to_owned(),
+                |path| format!("{current_label} · {}", String::from_utf8_lossy(path)),
+            );
         let root = div()
             .size_full()
             .flex()
             .flex_col()
             .gap(px(space::S2))
             .child(banner)
-            .children(
-                (fallback == Some(FallbackReason::OriginalMissing)).then(|| {
-                    div()
-                        .id("comment-fallback")
-                        .debug_selector(|| "comment-fallback".into())
-                        .px(px(space::S3))
-                        .py(px(space::S2))
-                        .bg(hsla(p.warning_soft))
-                        .text_color(hsla(p.warning))
-                        .child(t("comments.version_unavailable"))
-                }),
-            )
+            .children(fallback.is_some().then(|| {
+                div()
+                    .id("comment-fallback")
+                    .debug_selector(|| "comment-fallback".into())
+                    .px(px(space::S3))
+                    .py(px(space::S2))
+                    .bg(hsla(p.warning_soft))
+                    .text_color(hsla(p.warning))
+                    .child(t("comments.version_unavailable"))
+            }))
             .child(
                 div()
                     .flex()
@@ -571,21 +584,18 @@ impl Section {
                         version
                             .map(short_sha)
                             .unwrap_or_else(|| t("comments.unknown_sha")),
-                        if fallback.is_some() {
+                        t(if fallback.is_some() {
                             "comments.snippet"
                         } else {
                             "comments.commented_version"
-                        },
+                        })
+                        .to_owned(),
                         p.info,
                     ))
                     .child(heading(
                         "comment-now",
                         short_sha(&self.now),
-                        if fallback.is_some() {
-                            "comments.full_file"
-                        } else {
-                            "comments.now"
-                        },
+                        current_label,
                         p.text,
                     )),
             );
@@ -937,6 +947,8 @@ pub(super) fn thread_panel(
         {
             entries.push(
                 div()
+                    .id("comment-force-pushed")
+                    .debug_selector(|| "comment-force-pushed".into())
                     .flex_none()
                     .text_color(hsla(p.muted))
                     .child(t("comments.force_pushed"))

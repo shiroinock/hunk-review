@@ -813,6 +813,8 @@ impl SinceStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Since {
     pub anchor_version: Option<String>,
+    /// The path at T after following renames from the comment's commit.
+    pub target_path: Vec<u8>,
     pub commits: Vec<Commit>,
     pub status: SinceStatus,
     pub fallback: Option<Fallback>,
@@ -821,7 +823,7 @@ pub struct Since {
 }
 
 /// Determine which commits changed the anchored lines between the original version and T.
-/// Use `anchor_version` with `Review::diff_from` to load the full comparison.
+/// Use `anchor_version` and `target_path` with `Review::diff_from_paths` for the comparison.
 pub fn since(
     thread: &Thread,
     timeline: &Timeline,
@@ -863,6 +865,7 @@ pub fn since(
     };
     let mut result = Since {
         anchor_version: version.clone(),
+        target_path: path.to_vec(),
         commits: Vec::new(),
         status: SinceStatus::Untouched,
         fallback: None,
@@ -887,18 +890,40 @@ pub fn since(
     let original_blob = original_column.and_then(|column| blobs.get(&column));
     let history = history(review, timeline, original)?;
     let Some(anchor) = &thread.anchor else {
+        if let Some(history) = history {
+            let mut paths = HashMap::from([(original, path.to_vec())]);
+            for (commit, parent) in &history {
+                let Some(path) = paths.get(parent.as_str()) else {
+                    continue;
+                };
+                let diff = review
+                    .repo
+                    .diff(review.runner, review.git, parent, &commit.sha)?;
+                let current = if let Some(file) = change_at_path(&diff, path) {
+                    result.commits.push(commit.clone());
+                    file.raw.path().to_vec()
+                } else {
+                    path.clone()
+                };
+                paths.insert(commit.sha.as_str(), current);
+            }
+            if let Some(current) = paths.remove(review.head) {
+                result.target_path = current;
+            }
+        }
+        let renamed = (result.target_path != path)
+            .then(|| {
+                blob_ids(
+                    review,
+                    std::iter::once((review.head, result.target_path.as_slice())),
+                )
+            })
+            .transpose()?;
+        let new_blob = renamed.as_ref().map_or(new_blob, |blobs| {
+            blobs.get(&(review.head, result.target_path.as_slice()))
+        });
         if original_blob != new_blob {
             result.status = SinceStatus::LinesChanged;
-        }
-        for (commit, parent) in history.into_iter().flatten() {
-            if review
-                .repo
-                .diff(review.runner, review.git, &parent, &commit.sha)?
-                .iter()
-                .any(|file| file.raw.old_path == path || file.raw.path() == path)
-            {
-                result.commits.push(commit);
-            }
         }
         return Ok(result);
     };
@@ -941,7 +966,13 @@ pub fn since(
                 continue;
             };
             if !file.raw.has_new() {
-                result.commits.push(commit.clone());
+                if !ranges.is_empty() {
+                    result.commits.push(commit.clone());
+                }
+                continue;
+            }
+            if ranges.is_empty() {
+                by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), Vec::new()));
                 continue;
             }
             if file.raw.has_old()
@@ -958,6 +989,7 @@ pub fn since(
                 load_file(review.runner, review.git, review.repo, file)?
             else {
                 result.commits.push(commit.clone());
+                by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), Vec::new()));
                 continue;
             };
             let changed = layout.blocks.iter().any(|block| {
@@ -971,9 +1003,10 @@ pub fn since(
                 .iter()
                 .flat_map(|range| map_range(&layout, range))
                 .collect();
-            if !mapped.is_empty() {
-                by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), mapped));
-            }
+            by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), mapped));
+        }
+        if let Some((current, _)) = by_commit.remove(review.head) {
+            result.target_path = current;
         }
         if !result.commits.is_empty() {
             result.status = SinceStatus::LinesChanged;
