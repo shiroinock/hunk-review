@@ -292,11 +292,12 @@ impl Review {
         let opened = ready.opened.clone();
         self.cancel_version();
         self.version_error = None;
+        self.cancel_pending_comment_reveal(cx);
         if sha == opened.shown_head() {
+            self.leave_comment_view(cx);
             cx.notify();
             return;
         }
-        self.cancel_pending_comment_reveal(cx);
         if let Some(head) = &self.head
             && head.shown_head() == sha
         {

@@ -92,6 +92,7 @@ struct Reveal {
     thread: Thread,
     target: Option<Target>,
     pending: bool,
+    placement_generation: Option<u64>,
 }
 
 fn author(thread: &Thread) -> &str {
@@ -326,6 +327,14 @@ impl Review {
 
     pub(super) fn refresh_comment_placement(&mut self) {
         self.invalidate_comment_targets();
+        if self
+            .comments
+            .reveal
+            .as_ref()
+            .is_some_and(|reveal| reveal.placement_generation.is_some())
+        {
+            self.comments.reveal = None;
+        }
         self.comments.placement_generation += 1;
         self.comments.placement_task = None;
         self.comments.placement_failed = None;
@@ -388,6 +397,15 @@ impl Review {
                     }
                     Err(error) => {
                         this.comments.placement_failed = Some(attempt);
+                        if this.comments.reveal.as_ref().is_some_and(|reveal| {
+                            reveal.pending
+                                && reveal.target.is_none()
+                                && reveal
+                                    .placement_generation
+                                    .is_none_or(|requested| requested == generation)
+                        }) {
+                            this.comments.reveal = None;
+                        }
                         warn_comments(&this.session, "comments.place_failed", &error);
                     }
                 }
@@ -647,6 +665,7 @@ impl Review {
                 thread,
                 target: None,
                 pending: true,
+                placement_generation: Some(self.comments.placement_generation),
             });
             if self.comments.placement_failed == Some(self.comments.retry_epoch) {
                 self.retry_comment_placement();
@@ -662,6 +681,7 @@ impl Review {
                 thread,
                 target: Some(target),
                 pending: true,
+                placement_generation: None,
             });
             cx.notify();
         } else if self.timeline.is_some() {

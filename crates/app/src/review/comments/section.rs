@@ -34,7 +34,7 @@ pub(super) struct Section {
     thread: Thread,
     now: String,
     content: Option<SectionContent>,
-    task: Option<Task<()>>,
+    _task: Task<()>,
 }
 
 struct SectionContent {
@@ -310,7 +310,7 @@ impl Review {
             thread,
             now,
             content: None,
-            task: Some(cx.spawn(async move |this, cx| {
+            _task: cx.spawn(async move |this, cx| {
                 let (loaded, history) = task.await;
                 let _ =
                     this.update(cx, |this, cx| {
@@ -327,7 +327,7 @@ impl Review {
                             cx.notify();
                         }
                     });
-            })),
+            }),
         });
         cx.notify();
     }
@@ -346,9 +346,7 @@ impl Review {
                 } else if self.timeline.is_some() {
                     self.open_comment_section(thread.clone(), cx);
                 } else {
-                    // The same displayed version can outlive a live-head timeline rebuild.
-                    section.task = None;
-                    section.thread = thread.clone();
+                    // Keep the thread and its comparison together until the timeline is usable.
                     self.comments.section = Some(section);
                 }
             } else {
