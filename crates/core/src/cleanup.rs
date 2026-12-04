@@ -16,7 +16,7 @@ use crate::i18n::{t, t_args, t_plural};
 use crate::marks::Marks;
 use crate::pr::{Gh, PrRef, is_oid};
 use crate::proc::Runner;
-use crate::repo::{Git, MARK_REFS, Repo, head_ref, lock_file, lock_matches};
+use crate::repo::{COMMENT_REFS, Git, MARK_REFS, Repo, head_ref, lock_file, lock_matches};
 
 const DAY: Duration = Duration::from_secs(86_400);
 const MARK_RETENTION: Duration = DAY.saturating_mul(30);
@@ -114,6 +114,8 @@ impl Drop for WorktreeLease {
             let _ = stop.send(());
             let _ = thread.join();
         }
+        // A child may still hold an inherited descriptor between fork and exec.
+        let _ = self.file.unlock();
     }
 }
 
@@ -308,14 +310,16 @@ struct Candidate {
     pr: PrRef,
     worktree: Option<PathBuf>,
     mark: Option<PathBuf>,
+    comments: bool,
     modified: Option<SystemTime>,
 }
 
 fn candidates(
-    dirs: &Dirs,
+    cleaner: &Cleaner<'_>,
     root: &Path,
-    include_marks: bool,
+    include_closed: bool,
     now: SystemTime,
+    error: &mut Option<anyhow::Error>,
 ) -> Result<Vec<Candidate>> {
     let mut candidates = BTreeMap::new();
     for repo in repository_dirs(root)? {
@@ -328,13 +332,14 @@ fn candidates(
                         pr,
                         worktree: Some(path),
                         mark: None,
+                        comments: false,
                     },
                 );
             }
         }
     }
-    if include_marks {
-        let marks_root = Marks::root(dirs);
+    if include_closed {
+        let marks_root = Marks::root(cleaner.dirs);
         for repo in repository_dirs(&marks_root)? {
             for (path, pr) in mark_files(&marks_root, &repo)? {
                 let stamp = modified(&path).unwrap_or(None);
@@ -346,32 +351,89 @@ fn candidates(
                             pr,
                             worktree: None,
                             mark: Some(path),
+                            comments: false,
                             modified: stamp,
                         });
                 }
+            }
+        }
+        let repos = cleaner.dirs.repos();
+        for repo in repository_dirs(&repos)? {
+            let Some(pr) = pr_in_repo(&repos, &repo, ".git", "1") else {
+                continue;
+            };
+            let refs = match (|| {
+                let Some(_cache) = cleaner.checked_cache_lock(&repo)? else {
+                    return Ok(Vec::new());
+                };
+                cleaner.refs(&repo, COMMENT_REFS)
+            })() {
+                Ok(refs) => refs,
+                Err(failure) => {
+                    error.get_or_insert_with(|| failure.context(pr.repo_arg()));
+                    continue;
+                }
+            };
+            for reference in refs {
+                let Some((number, _)) = reference
+                    .strip_prefix(COMMENT_REFS)
+                    .and_then(|relative| relative.strip_prefix("pr-"))
+                    .and_then(|relative| relative.split_once('/'))
+                else {
+                    continue;
+                };
+                let Some(pr) = pr_in_repo(&repos, &repo, ".git", number) else {
+                    continue;
+                };
+                let key = (pr.repo_arg(), pr.number);
+                if let Some(candidate) = candidates.get_mut(&key) {
+                    candidate.comments = true;
+                    continue;
+                }
+                let lock = lock_path(&Repo::worktree_path(cleaner.dirs, &pr));
+                let stamp = modified(&lock).ok().flatten();
+                candidates.insert(
+                    key,
+                    Candidate {
+                        pr,
+                        worktree: None,
+                        mark: None,
+                        comments: true,
+                        modified: stamp,
+                    },
+                );
             }
         }
     }
     let mut candidates: Vec<_> = candidates.into_values().collect();
     candidates.retain(|candidate| {
         candidate.worktree.is_some()
-            || candidate
-                .modified
-                .and_then(|stamp| now.duration_since(stamp).ok())
-                .is_some_and(|age| age >= DAY)
+            || candidate.modified.map_or(candidate.comments, |stamp| {
+                now.duration_since(stamp).is_ok_and(|age| age >= DAY)
+            })
     });
-    candidates.sort_by_key(|candidate| (candidate.worktree.is_none(), candidate.modified));
-    let first_mark_only = candidates.partition_point(|candidate| candidate.worktree.is_some());
-    let mark_only = &mut candidates[first_mark_only..];
-    if !mark_only.is_empty() {
-        let day = now
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
-            / DAY.as_secs();
-        // 古い OPEN の印が問い合わせ枠を占め続けないよう、日ごとに先頭をずらす。
-        let offset = (day % mark_only.len() as u64) as usize;
-        mark_only.rotate_left(offset);
+    candidates.sort_by_key(|candidate| {
+        (
+            candidate.worktree.is_none(),
+            candidate.worktree.is_none() && candidate.mark.is_none(),
+            candidate.modified,
+        )
+    });
+    let first_without_worktree =
+        candidates.partition_point(|candidate| candidate.worktree.is_some());
+    let without_worktree = &mut candidates[first_without_worktree..];
+    let first_comment_only = without_worktree.partition_point(|candidate| candidate.mark.is_some());
+    let (mark_only, comment_only) = without_worktree.split_at_mut(first_comment_only);
+    let day = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+        / DAY.as_secs();
+    for group in [mark_only, comment_only] {
+        if !group.is_empty() {
+            let offset = (day % group.len() as u64) as usize;
+            group.rotate_left(offset);
+        }
     }
     Ok(candidates)
 }
@@ -407,7 +469,13 @@ pub fn run(
     };
     let mut error = None;
     if settings.unused_days != 0 || settings.closed {
-        for candidate in candidates(dirs, &root, settings.closed && gh.is_some(), options.now)? {
+        for candidate in candidates(
+            &cleaner,
+            &root,
+            settings.closed && gh.is_some(),
+            options.now,
+            &mut error,
+        )? {
             if let Err(failure) = cleaner.inspect(&root, &candidate, &mut report)
                 && error.is_none()
             {
@@ -439,17 +507,27 @@ pub fn run(
     error.map_or(Ok(()), Err)
 }
 
+struct HeldLock(File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // Closing this descriptor alone does not release a flock also inherited
+        // by another thread's child before exec.
+        let _ = self.0.unlock();
+    }
+}
+
 enum CleanupLock {
-    Held { _file: File },
+    Held { _file: HeldLock },
     Absent,
     Busy,
 }
 
 fn existing_lock(path: &Path) -> Result<CleanupLock> {
     match lock_file(path, false) {
-        Ok(file) if try_lock(&file)? && lock_matches(&file, path)? => {
-            Ok(CleanupLock::Held { _file: file })
-        }
+        Ok(file) if try_lock(&file)? && lock_matches(&file, path)? => Ok(CleanupLock::Held {
+            _file: HeldLock(file),
+        }),
         Ok(_) => Ok(CleanupLock::Busy),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(CleanupLock::Absent),
         Err(error) => Err(error.into()),
@@ -523,12 +601,13 @@ impl Cleaner<'_> {
         {
             return Ok(());
         }
+        let lock = lock.map(HeldLock);
         if created {
-            lock.as_ref().unwrap().set_modified(self.now)?;
+            lock.as_ref().unwrap().0.set_modified(self.now)?;
         }
         let lock_stamp = lock
             .as_ref()
-            .map(|file| file.metadata()?.modified())
+            .map(|HeldLock(file)| file.metadata()?.modified())
             .transpose()?;
         let age = lock_stamp
             .and_then(|stamp| self.now.duration_since(stamp).ok())
@@ -539,17 +618,17 @@ impl Cleaner<'_> {
             && age.as_secs() / DAY.as_secs() >= self.settings.unused_days;
         let closed = if self.settings.closed
             && (worktree.is_none() || age >= DAY)
-            && ((!created && lock_stamp.is_some()) || mark.is_some())
+            && ((!created && lock_stamp.is_some()) || mark.is_some() || candidate.comments)
             && self.queries < MAX_STATE_QUERIES
             && let Some(gh) = self.gh
         {
             self.queries += 1;
             // gh の応答を待つ間は、開く側を止めない。
-            if let Some(file) = &lock {
+            if let Some(HeldLock(file)) = &lock {
                 file.unlock()?;
             }
             let state = closed_state(self.runner, gh, pr).ok().flatten();
-            if let Some(file) = &lock
+            if let Some(HeldLock(file)) = &lock
                 && (!try_lock(file)?
                     || !lock_matches(file, &lock_name)?
                     || Some(file.metadata()?.modified()?) != lock_stamp)
@@ -586,7 +665,9 @@ impl Cleaner<'_> {
             if !created || !try_lock(&file)? || !lock_matches(&file, &lock_name)? {
                 return Ok(());
             }
-            CleanupLock::Held { _file: file }
+            CleanupLock::Held {
+                _file: HeldLock(file),
+            }
         };
         if matches!(new_lock, CleanupLock::Busy) || (worktree.is_none() && present(&path)?) {
             return Ok(());
@@ -646,7 +727,14 @@ impl Cleaner<'_> {
             }
         }
         if expired {
-            self.expired(candidate, &lock_name, &git_dir, has_clone, report)?;
+            self.expired(
+                candidate,
+                &lock_name,
+                lock.is_some(),
+                &git_dir,
+                has_clone,
+                report,
+            )?;
         }
         Ok(())
     }
@@ -656,7 +744,9 @@ impl Cleaner<'_> {
             return existing_lock(&Repo::cache_lock_path(git_dir)?);
         }
         Ok(match Repo::try_cache_lock(git_dir)? {
-            Some(file) => CleanupLock::Held { _file: file },
+            Some(file) => CleanupLock::Held {
+                _file: HeldLock(file),
+            },
             None => CleanupLock::Busy,
         })
     }
@@ -687,15 +777,25 @@ impl Cleaner<'_> {
             .collect())
     }
 
+    fn checked_cache_lock(&self, git_dir: &Path) -> Result<Option<CleanupLock>> {
+        if !Repo::cache_exists(self.dirs, git_dir)? {
+            return Ok(None);
+        }
+        let cache = self.cache_lock(git_dir)?;
+        if matches!(cache, CleanupLock::Busy)
+            || !Repo::cache_exists(self.dirs, git_dir)?
+            || !git_dir.join("HEAD").is_file()
+        {
+            return Ok(None);
+        }
+        Ok(Some(cache))
+    }
+
     fn orphans(&mut self, pr: &PrRef, report: &mut impl FnMut(&Path, &str)) -> Result<()> {
         let git_dir = Repo::path(self.dirs, pr);
-        if !Repo::cache_exists(self.dirs, &git_dir)? {
+        let Some(_cache) = self.checked_cache_lock(&git_dir)? else {
             return Ok(());
-        }
-        let cache = self.cache_lock(&git_dir)?;
-        if matches!(cache, CleanupLock::Busy) || !Repo::cache_exists(self.dirs, &git_dir)? {
-            return Ok(());
-        }
+        };
         let heads = match self.marked_heads(pr) {
             Ok(heads) => heads,
             Err(_) => {
@@ -724,6 +824,7 @@ impl Cleaner<'_> {
         &mut self,
         candidate: &Candidate,
         worktree_lock: &Path,
+        had_worktree_lock: bool,
         git_dir: &Path,
         has_clone: bool,
         report: &mut impl FnMut(&Path, &str),
@@ -741,7 +842,9 @@ impl Cleaner<'_> {
             if !try_lock(&file)? || !lock_matches(&file, &mark_lock)? {
                 return Ok(());
             }
-            CleanupLock::Held { _file: file }
+            CleanupLock::Held {
+                _file: HeldLock(file),
+            }
         } else {
             existing_lock(&mark_lock)?
         };
@@ -753,9 +856,11 @@ impl Cleaner<'_> {
             return Ok(());
         }
         if has_clone && Repo::cache_exists(self.dirs, git_dir)? {
-            let prefix = format!("{MARK_REFS}pr-{}/", pr.number);
-            for reference in self.refs(git_dir, &prefix)? {
-                self.remove_ref(git_dir, &reference, report)?;
+            for namespace in [MARK_REFS, COMMENT_REFS] {
+                let prefix = format!("{namespace}pr-{}/", pr.number);
+                for reference in self.refs(git_dir, &prefix)? {
+                    self.remove_ref(git_dir, &reference, report)?;
+                }
             }
             if candidate.worktree.is_none() {
                 self.remove_head_ref(pr, git_dir, report)?;
@@ -769,7 +874,10 @@ impl Cleaner<'_> {
                         self.removed_marks += 1;
                     }
                 }
-                report(path, t("cleanup.expired"));
+                // A lock created just for this cleanup was not present in the dry run.
+                if path != worktree_lock || had_worktree_lock {
+                    report(path, t("cleanup.expired"));
+                }
             }
         }
         Ok(())
@@ -835,5 +943,48 @@ pub fn start(cx: std::sync::Arc<crate::session::Context>) {
         });
     if let Err(error) = thread {
         runner.warn(&t_args("cleanup.start_failed", &[("error", &error)]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_cleanup_lock_releases_even_if_a_child_inherited_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo.git.lock");
+        drop(lock_file(&path, true).unwrap());
+        let held = existing_lock(&path).unwrap();
+        let CleanupLock::Held {
+            _file: HeldLock(file),
+        } = &held
+        else {
+            panic!("expected an acquired lock");
+        };
+        let inherited = file.try_clone().unwrap();
+        assert!(matches!(existing_lock(&path).unwrap(), CleanupLock::Busy));
+        drop(held);
+        assert!(matches!(
+            existing_lock(&path).unwrap(),
+            CleanupLock::Held { .. }
+        ));
+        drop(inherited);
+    }
+
+    #[test]
+    fn dropping_worktree_lease_releases_even_if_a_child_inherited_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("pr-1");
+        let lease = WorktreeLease::open(&worktree).unwrap();
+        let inherited = lease.file.try_clone().unwrap();
+        let path = lock_path(&worktree);
+        assert!(matches!(existing_lock(&path).unwrap(), CleanupLock::Busy));
+        drop(lease);
+        assert!(matches!(
+            existing_lock(&path).unwrap(),
+            CleanupLock::Held { .. }
+        ));
+        drop(inherited);
     }
 }

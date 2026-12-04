@@ -12,6 +12,7 @@
 //! - [`lsp`]: language servers for a PR worktree, trust, and definition targets.
 pub mod catchup;
 pub mod cleanup;
+pub mod comments;
 pub mod config;
 pub mod hunk;
 pub mod i18n;

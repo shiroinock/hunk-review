@@ -16,6 +16,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -372,6 +373,7 @@ pub fn head_ref(number: u64) -> String {
 }
 
 pub(crate) const MARK_REFS: &str = "refs/hunk-review/marks/";
+pub(crate) const COMMENT_REFS: &str = "refs/hunk-review/comments/";
 
 pub(crate) fn mark_ref(number: u64, head: &str) -> String {
     format!("{MARK_REFS}pr-{number}/{head}")
@@ -401,11 +403,26 @@ impl Repo {
     }
 
     pub(crate) fn try_cache_lock(path: &Path) -> Result<Option<File>> {
+        Self::try_cache_lock_for(path, Duration::ZERO)
+    }
+
+    pub(crate) fn try_cache_lock_for(path: &Path, timeout: Duration) -> Result<Option<File>> {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+        let deadline = Instant::now() + timeout;
         let file = Self::open_cache_lock(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error.into()),
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+                Err(TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(remaining.min(RETRY_INTERVAL));
+                }
+            }
         }
     }
 
@@ -685,9 +702,6 @@ impl Repo {
             runner.warn(t("repo.invalid_mark_head"));
             return false;
         }
-        let probe =
-            self.git(git, "git cat-file")
-                .args(["cat-file", "-e", &format!("{head}^{{commit}}")]);
         let _cache = match Self::cache_lock(&self.git_dir) {
             Ok(lock) => lock,
             Err(error) => {
@@ -695,22 +709,81 @@ impl Repo {
                     "repo.retain_mark_head",
                     &[("error", &format_args!("{error:#}"))],
                 )));
-                return runner.run(&probe).is_ok();
+                return self.probe_commit(runner, git, head).is_ok();
             }
         };
-        let reference = mark_ref(number, head);
-        if runner.run(&probe).is_ok() {
-            if !fs::read_to_string(self.git_dir.join(&reference))
+        self.retain_commit_locked(
+            runner,
+            git,
+            url,
+            head,
+            via,
+            attempted,
+            &mark_ref(number, head),
+            false,
+        )
+    }
+
+    /// The caller holds the cache lock across the batch.
+    #[allow(clippy::too_many_arguments)] // Same fetch context as ensure_commit.
+    pub(crate) fn retain_comment_commit_locked(
+        &self,
+        runner: &Runner,
+        git: &Git,
+        url: &str,
+        number: u64,
+        head: &str,
+        via: FetchVia<'_>,
+        attempted: &mut HashSet<String>,
+    ) {
+        if !crate::pr::is_oid(head) {
+            runner.warn(t("comments.invalid_commit"));
+            return;
+        }
+        let head = head.to_ascii_lowercase();
+        let reference = format!("{COMMENT_REFS}pr-{number}/{head}");
+        self.retain_commit_locked(runner, git, url, &head, via, attempted, &reference, true);
+    }
+
+    fn probe_commit(&self, runner: &Runner, git: &Git, head: &str) -> Result<()> {
+        runner
+            .run(&self.git(git, "git cat-file").args([
+                "cat-file",
+                "-e",
+                &format!("{head}^{{commit}}"),
+            ]))
+            .map(|_| ())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retain_commit_locked(
+        &self,
+        runner: &Runner,
+        git: &Git,
+        url: &str,
+        head: &str,
+        via: FetchVia<'_>,
+        attempted: &mut HashSet<String>,
+        reference: &str,
+        comment: bool,
+    ) -> bool {
+        let (retain_key, fetch_key) = if comment {
+            ("comments.retain_commit", "comments.fetch_commit")
+        } else {
+            ("repo.retain_mark_head", "repo.fetch_mark_head")
+        };
+        if self.probe_commit(runner, git, head).is_ok() {
+            if !fs::read_to_string(self.git_dir.join(reference))
                 .is_ok_and(|contents| contents.trim_end() == head)
                 && let Err(error) = runner.run(&self.git(git, "git update-ref").args([
                     "update-ref",
                     "--no-deref",
-                    &reference,
+                    reference,
                     head,
                 ]))
             {
                 runner.warn(&redact(&t_args(
-                    "repo.retain_mark_head",
+                    retain_key,
                     &[("error", &format_args!("{error:#}"))],
                 )));
             }
@@ -721,12 +794,12 @@ impl Repo {
         }
         let fetched = self
             .fetch_refs(runner, git, url, via, [format!("+{head}:{reference}")])
-            .and_then(|()| runner.run(&probe));
+            .and_then(|()| self.probe_commit(runner, git, head));
         match fetched {
-            Ok(_) => true,
+            Ok(()) => true,
             Err(error) => {
                 runner.warn(&redact(&t_args(
-                    "repo.fetch_mark_head",
+                    fetch_key,
                     &[("error", &format_args!("{error:#}"))],
                 )));
                 false
