@@ -723,6 +723,102 @@ fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn pending_comment_reveal_waits_for_updated_placement_in_a_shown_file(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.open_thread(3, cx);
+            let reveal = review.comments.reveal.as_ref().unwrap();
+            assert!(reveal.pending);
+            assert!(reveal.target.is_some());
+            assert!(matches!(&review.state, State::Ready(ready)
+                if matches!(ready.files.get(&0), Some(FileState::Shown { .. }))));
+
+            let mut threads = review.comments.threads.as_deref().unwrap().clone();
+            threads.threads[3].comments[0].body = "Edited on GitHub".into();
+            review.refresh_comment_view(&threads, cx);
+            review.comments.threads = Some(Arc::new(threads));
+            review.invalidate_comment_placement();
+            review.finish_comment_reveal(cx);
+            assert!(!review.in_comment_section());
+            assert!(review.comments.reveal.as_ref().unwrap().pending);
+        });
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let reveal = review.comments.reveal.as_ref().unwrap();
+        assert!(!reveal.pending);
+        assert_eq!(reveal.thread.comments[0].body, "Edited on GitHub");
+        assert!(!review.in_comment_section());
+    });
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+}
+
+#[gpui::test]
+fn comment_blocks_keep_their_rows_and_revision_until_replacement(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    let (view, old_revision, old_rows) = cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.open_thread(3, cx);
+            review.finish_comment_reveal(cx);
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            let FileState::Shown { view, .. } = &ready.files[&0] else {
+                unreachable!()
+            };
+            let view = view.clone();
+            let old_revision = view.blocks().borrow().revision;
+            let old_rows = review
+                .thread_block_rows(&view, &review.threads()[3])
+                .unwrap();
+            let old_top = top_row(view.scroll(cx));
+
+            let mut threads = review.comments.threads.as_deref().unwrap().clone();
+            threads.threads[3].resolved = true;
+            review.refresh_comment_view(&threads, cx);
+            review.comments.threads = Some(Arc::new(threads));
+            review.refresh_comment_placement();
+            for placed in [true, false] {
+                if !placed {
+                    review.invalidate_comment_placement();
+                }
+                assert_eq!(review.comments.placed.is_some(), placed);
+                review.sync_comment_blocks(cx);
+                assert_eq!(view.blocks().borrow().revision, old_revision);
+                assert_eq!(
+                    review.installed_thread_block_rows(&view, &review.threads()[3]),
+                    Some(old_rows.clone())
+                );
+                assert_eq!(top_row(view.scroll(cx)), old_top);
+                assert!(review.revealed_thread(cx).is_none());
+            }
+            (view, old_revision, old_rows)
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let revision = view.blocks().borrow().revision;
+        assert_ne!(revision, old_revision);
+        assert_eq!(revision, Some(review.comments.block_revision));
+        let rows = review
+            .thread_block_rows(&view, &review.threads()[3])
+            .unwrap();
+        assert!(rows.len() < old_rows.len());
+    });
+    assert!(cx.debug_bounds("comment-expand-visible").is_some());
+    assert!(cx.debug_bounds("comment-thread-panel").is_none());
+}
+
+#[gpui::test]
 fn switching_versions_reads_comments_while_an_old_resolve_is_pending(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let opened = fixture

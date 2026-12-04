@@ -139,6 +139,10 @@ impl Review {
 
     pub(in crate::review) fn sync_comment_blocks(&mut self, cx: &mut Context<Self>) {
         self.sync_section_block(cx);
+        if self.comment_placement_is_loading() {
+            // Keep the last installed rows and their scroll geometry until placement is ready.
+            return;
+        }
         let State::Ready(ready) = &self.state else {
             return;
         };
@@ -159,12 +163,20 @@ impl Review {
         view: &DiffView,
         thread: &Thread,
     ) -> Option<Range<usize>> {
-        let blocks = view.blocks().borrow();
-        if blocks.revision != Some(self.comments.block_revision) {
+        if view.blocks().borrow().revision != Some(self.comments.block_revision) {
             return None;
         }
+        self.installed_thread_block_rows(view, thread)
+    }
+
+    pub(super) fn installed_thread_block_rows(
+        &self,
+        view: &DiffView,
+        thread: &Thread,
+    ) -> Option<Range<usize>> {
         let id = block_id(thread);
-        blocks
+        view.blocks()
+            .borrow()
             .slots
             .iter()
             .find(|slot| slot.id == id)

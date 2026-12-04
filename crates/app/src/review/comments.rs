@@ -743,7 +743,7 @@ impl Review {
     }
 
     pub(super) fn finish_comment_reveal(&mut self, cx: &mut Context<Self>) {
-        if self.in_comment_section() {
+        if self.in_comment_section() || self.comment_placement_is_loading() {
             return;
         }
         let Some(reveal) = self.comments.reveal.as_ref() else {
@@ -764,9 +764,7 @@ impl Review {
             .iter()
             .position(|thread| thread.id == reveal.thread.id);
         let Some(target) = reveal.target else {
-            if self.comments.placed.is_some()
-                && let Some(index) = index
-            {
+            if let Some(index) = index {
                 self.comments.reveal = None;
                 self.open_thread(index, cx);
             }
@@ -860,12 +858,16 @@ impl Review {
         }
     }
 
+    fn comment_placement_is_loading(&self) -> bool {
+        self.comments.placed.is_none()
+            || self.comments.placement_stale
+            || self.comments.placement_task.is_some()
+    }
+
     fn historical_reveal_is_loading(&self, file: usize) -> bool {
         self.comment_comparison().is_some_and(|(compared, sha)| {
             compared == file
-                && (self.comments.placed.is_none()
-                    || self.comments.placement_stale
-                    || self.comments.placement_task.is_some()
+                && (self.comment_placement_is_loading()
                     || self.comments.historical_task.is_some()
                     || !self
                         .comments
@@ -885,6 +887,10 @@ impl Review {
             && let Some(target) = reveal.target
             && let Some(FileState::Shown { view, .. }) = ready.files.get(&target.file)
             && (self.thread_block_rows(view, &reveal.thread).is_some()
+                || (self.comment_placement_is_loading()
+                    && self
+                        .installed_thread_block_rows(view, &reveal.thread)
+                        .is_some())
                 || (target.side == ColumnSide::Historical
                     && self.historical_reveal_is_loading(target.file)))
         {
