@@ -113,7 +113,10 @@ fn author(thread: &Thread) -> &str {
         .unwrap_or_else(|| t("comments.ghost"))
 }
 
-fn comment_line_label(anchor: &CommentAnchor) -> String {
+fn comment_location_label(anchor: Option<&CommentAnchor>) -> String {
+    let Some(anchor) = anchor else {
+        return t("comments.file").to_owned();
+    };
     let range = anchor.range();
     let start = range.start + 1;
     if range.len() <= 1 {
@@ -1174,7 +1177,7 @@ impl Review {
                         .enumerate()
                         .filter(|(_, thread)| !thread.resolved)
                         .map(|(index, thread)| {
-                            let line = thread.anchor.as_ref().map(comment_line_label);
+                            let location = comment_location_label(thread.anchor.as_ref());
                             let buried = self
                                 .comment_targets(cx)
                                 .threads
@@ -1195,7 +1198,7 @@ impl Review {
                                     .truncate()
                                     .child(thread.path.clone()),
                             )
-                            .children(line.map(|line| div().flex_none().child(line)))
+                            .child(div().flex_none().child(location))
                             .child(div().flex_none().child(author(thread).to_owned()))
                             .children(buried.then(|| {
                                 div()

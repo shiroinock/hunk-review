@@ -35,6 +35,7 @@
   "comments.commented_version": "commented version",
   "comments.error": "Could not load comments ({error})",
   "comments.fetch_commit": "Could not fetch the comment version ({error})",
+  "comments.file": "file",
   "comments.force_pushed": "Later commits were force-pushed · compare with the nearest lines on the right",
   "comments.full_file": "now (full file)",
   "comments.ghost": "ghost",

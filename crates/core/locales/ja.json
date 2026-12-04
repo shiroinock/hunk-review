@@ -34,6 +34,7 @@
   "comments.commented_version": "書いた版",
   "comments.error": "コメントを読み込めなかった ({error})",
   "comments.fetch_commit": "書いた版を取得できなかった ({error})",
+  "comments.file": "ファイル",
   "comments.force_pushed": "後のコミットはフォースプッシュで消えた · 右の近い行と比べる",
   "comments.full_file": "今の版 (全文)",
   "comments.ghost": "ゴースト",

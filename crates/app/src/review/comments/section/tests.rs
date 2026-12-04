@@ -2029,7 +2029,15 @@ fn thread_label_uses_one_based_line_for_an_empty_range() {
         side: Side::Right,
         end: 0,
     };
-    assert_eq!(super::super::comment_line_label(&anchor), "L1");
+    assert_eq!(super::super::comment_location_label(Some(&anchor)), "L1");
+}
+
+#[test]
+fn thread_without_an_anchor_uses_the_file_label() {
+    assert_eq!(
+        super::super::comment_location_label(None),
+        t("comments.file")
+    );
 }
 
 #[gpui::test]
