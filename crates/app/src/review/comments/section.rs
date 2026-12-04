@@ -621,7 +621,7 @@ impl Section {
             ),
         };
         let inline = matches!(&content.view, SectionView::Diff(view)
-            if review.thread_block_row(view, &self.thread).is_some());
+            if review.thread_block_rows(view, &self.thread).is_some());
         root.child(div().flex_1().min_h_0().child(diff))
             .children((!inline).then(|| {
                 thread_panel(

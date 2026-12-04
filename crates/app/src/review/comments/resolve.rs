@@ -84,6 +84,8 @@ impl Review {
                 }
             }
             Err(error) => {
+                // GitHub may have applied the change even when gh could not return its result.
+                self.comments.resolve_read_pending = true;
                 let (log, banner) = if resolving {
                     ("comments.resolve_error", "comments.resolve_failed")
                 } else {

@@ -1,3 +1,4 @@
+use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{App, Context, ElementId, SharedString, WeakEntity};
@@ -148,7 +149,11 @@ impl Review {
         }
     }
 
-    pub(super) fn thread_block_row(&self, view: &DiffView, thread: &Thread) -> Option<usize> {
+    pub(super) fn thread_block_rows(
+        &self,
+        view: &DiffView,
+        thread: &Thread,
+    ) -> Option<Range<usize>> {
         let blocks = view.blocks().borrow();
         if blocks.revision != Some(self.comments.block_revision) {
             return None;
@@ -158,6 +163,6 @@ impl Review {
             .slots
             .iter()
             .find(|slot| slot.id == id)
-            .map(|slot| slot.start)
+            .map(|slot| slot.start..slot.end)
     }
 }

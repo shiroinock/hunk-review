@@ -563,7 +563,8 @@ fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
     wait_for_review(cx, &review);
-    cx.update(|_, cx| {
+    let short_window = cx.update(|window, cx| {
+        let window_size = window.viewport_size();
         review.update(cx, |review, cx| {
             review.open_thread(3, cx);
             review.finish_comment_reveal(cx);
@@ -573,6 +574,7 @@ fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
             let FileState::Shown { view, .. } = &ready.files[&0] else {
                 unreachable!()
             };
+            let first = view.diff(cx).row_of_new(1).unwrap();
             let end = view.diff(cx).row_of_new(2).unwrap();
             let blocks = review.file_comment_blocks(0, view, cx);
             let index = blocks.len() - 1;
@@ -580,9 +582,11 @@ fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
             assert_eq!(blocks[index].side, BlockSide::Right);
             assert_eq!(blocks[0].height, 33.0);
             let scroll = view.scroll(cx).0.borrow().deferred_scroll_to_item.unwrap();
-            assert_eq!(scroll.item_index, view.drawn_row(end, cx).unwrap());
+            assert_eq!(scroll.item_index, view.drawn_row(first, cx).unwrap());
             let thread = &review.threads()[3];
-            assert!(review.thread_block_row(view, thread).unwrap() > scroll.item_index);
+            let block = review.thread_block_rows(view, thread).unwrap();
+            let height = view.scroll(cx).0.borrow().base_handle.bounds().size.height;
+            assert!(px((block.end - scroll.item_index) as f32 * ROW) <= height);
             assert!(review.revealed_thread(cx).is_none());
 
             review.comments.block_revision += 1;
@@ -594,12 +598,45 @@ fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
             };
             assert!(
                 review
-                    .thread_block_row(view, &review.threads()[3])
+                    .thread_block_rows(view, &review.threads()[3])
                     .is_none()
             );
             assert!(review.revealed_thread(cx).is_some());
+            size(
+                window_size.width,
+                window_size.height - height + px(ROW * 3.0),
+            )
+        })
+    });
+    let full_window = cx.update(|window, _| window.viewport_size());
+    cx.simulate_resize(short_window);
+    draw(cx);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.open_thread(3, cx);
+            review.finish_comment_reveal(cx);
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            let FileState::Shown { view, .. } = &ready.files[&0] else {
+                unreachable!()
+            };
+            let first = view
+                .drawn_row(view.diff(cx).row_of_new(1).unwrap(), cx)
+                .unwrap();
+            let end = view
+                .drawn_row(view.diff(cx).row_of_new(2).unwrap(), cx)
+                .unwrap();
+            let block = review
+                .thread_block_rows(view, &review.threads()[3])
+                .unwrap();
+            let scroll = view.scroll(cx).0.borrow();
+            let height = scroll.base_handle.bounds().size.height;
+            assert!(px((block.end - first) as f32 * ROW) > height);
+            assert_eq!(scroll.deferred_scroll_to_item.unwrap().item_index, end);
         });
     });
+    cx.simulate_resize(full_window);
 
     cx.simulate_keystrokes("o");
     wait_for_review(cx, &review);
@@ -778,6 +815,10 @@ if [ -f "$root/deny" ]; then
   exit 1
 fi
 printf '%s\n' "$value" > "$root/resolved"
+if [ -f "$root/lose_reply" ]; then
+  printf '{"data":{"%s":{"thread":{}}}}\n' "$field"
+  exit 1
+fi
 printf '{"data":{"%s":{"thread":{"isResolved":%s}}}}\n' "$field" "$value"
 "#,
     )
@@ -855,9 +896,16 @@ printf '{"data":{"%s":{"thread":{"isResolved":%s}}}}\n' "$field" "$value"
             .unwrap()
             .starts_with("1/4")
     }));
+    // The write reached GitHub, but gh exited without the new resolution state.
+    fs::write(root.join("lose_reply"), "").unwrap();
+    click(cx, &review, "comment-resolve-visible");
+    assert!(cx.debug_bounds("comment-resolve-failed").is_some());
+    assert!(cx.debug_bounds("comment-resolved-3").is_some());
+    assert!(cx.debug_bounds("comment-expand-visible").is_some());
+    assert!(cx.update(|_, cx| review.read(cx).threads()[3].resolved));
     assert_eq!(
         fs::read_to_string(root.join("mutations")).unwrap(),
-        "resolveReviewThread\nresolveReviewThread\nunresolveReviewThread\nunresolveReviewThread\n"
+        "resolveReviewThread\nresolveReviewThread\nunresolveReviewThread\nunresolveReviewThread\nresolveReviewThread\n"
     );
 }
 

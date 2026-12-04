@@ -16,6 +16,7 @@ use hunk_review_core::proc::redact;
 use hunk_review_core::session::Opened;
 use lievre_gpui::tokens::{radius, space, text};
 use lievre_gpui::ui::button::Badge;
+use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
 use super::versions::short_sha;
@@ -800,16 +801,30 @@ impl Review {
             Some(FileState::Shown { view, .. }) => {
                 let rows = view.diff(cx).rows.len();
                 if let Some(destination) = destination {
-                    let row = if self.thread_block_row(view, thread).is_some() {
-                        destination.after.or(destination.row)
-                    } else {
-                        destination.row.or(destination.after)
-                    };
-                    if let Some(drawn) =
+                    let scroll = view.scroll(cx);
+                    let draw = |row: Option<usize>| {
                         row.and_then(|row| view.drawn_row(row.min(rows.saturating_sub(1)), cx))
-                    {
-                        view.scroll(cx)
-                            .scroll_to_item_strict(drawn, gpui::ScrollStrategy::Top);
+                    };
+                    let first = draw(destination.row);
+                    let top = if let Some(block) = self.thread_block_rows(view, thread) {
+                        let height = scroll.0.borrow().base_handle.bounds().size.height;
+                        // A newly opened diff may not have been laid out yet.
+                        let height = if height > px(0.0) {
+                            height
+                        } else {
+                            self.body_height.get()
+                        };
+                        first
+                            .filter(|first| {
+                                px(block.end.saturating_sub(*first) as f32 * ROW) <= height
+                            })
+                            .or_else(|| draw(destination.after))
+                            .or(first)
+                    } else {
+                        first.or_else(|| draw(destination.after))
+                    };
+                    if let Some(top) = top {
+                        scroll.scroll_to_item_strict(top, gpui::ScrollStrategy::Top);
                         true
                     } else {
                         latest.side != ColumnSide::Historical
@@ -845,7 +860,7 @@ impl Review {
         if let State::Ready(ready) = &self.state
             && let Some(target) = reveal.target
             && let Some(FileState::Shown { view, .. }) = ready.files.get(&target.file)
-            && self.thread_block_row(view, &reveal.thread).is_some()
+            && self.thread_block_rows(view, &reveal.thread).is_some()
         {
             return None;
         }
