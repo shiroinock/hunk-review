@@ -670,7 +670,7 @@ pub(crate) fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
     }
 }
 
-fn map_range(layout: &Layout, range: &Range<u32>) -> Vec<Range<u32>> {
+pub(crate) fn map_range(layout: &Layout, range: &Range<u32>) -> Vec<Range<u32>> {
     if range.is_empty() {
         let p = map_point(layout, range.start);
         return std::iter::once(p..p).collect();

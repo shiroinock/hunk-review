@@ -16,7 +16,7 @@ use crate::i18n::{t, t_args, t_plural};
 use crate::marks::Marks;
 use crate::pr::{Gh, PrRef, is_oid};
 use crate::proc::Runner;
-use crate::repo::{Git, MARK_REFS, Repo, head_ref, lock_file, lock_matches};
+use crate::repo::{COMMENT_REFS, Git, MARK_REFS, Repo, head_ref, lock_file, lock_matches};
 
 const DAY: Duration = Duration::from_secs(86_400);
 const MARK_RETENTION: Duration = DAY.saturating_mul(30);
@@ -308,14 +308,16 @@ struct Candidate {
     pr: PrRef,
     worktree: Option<PathBuf>,
     mark: Option<PathBuf>,
+    comments: bool,
     modified: Option<SystemTime>,
 }
 
 fn candidates(
-    dirs: &Dirs,
+    cleaner: &Cleaner<'_>,
     root: &Path,
-    include_marks: bool,
+    include_closed: bool,
     now: SystemTime,
+    error: &mut Option<anyhow::Error>,
 ) -> Result<Vec<Candidate>> {
     let mut candidates = BTreeMap::new();
     for repo in repository_dirs(root)? {
@@ -328,13 +330,14 @@ fn candidates(
                         pr,
                         worktree: Some(path),
                         mark: None,
+                        comments: false,
                     },
                 );
             }
         }
     }
-    if include_marks {
-        let marks_root = Marks::root(dirs);
+    if include_closed {
+        let marks_root = Marks::root(cleaner.dirs);
         for repo in repository_dirs(&marks_root)? {
             for (path, pr) in mark_files(&marks_root, &repo)? {
                 let stamp = modified(&path).unwrap_or(None);
@@ -346,9 +349,55 @@ fn candidates(
                             pr,
                             worktree: None,
                             mark: Some(path),
+                            comments: false,
                             modified: stamp,
                         });
                 }
+            }
+        }
+        let repos = cleaner.dirs.repos();
+        for repo in repository_dirs(&repos)? {
+            let Some(pr) = pr_in_repo(&repos, &repo, ".git", "1") else {
+                continue;
+            };
+            let refs = match cleaner.refs(&repo, COMMENT_REFS) {
+                Ok(refs) => refs,
+                Err(failure) => {
+                    error.get_or_insert_with(|| failure.context(pr.repo_arg()));
+                    continue;
+                }
+            };
+            for reference in refs {
+                let Some((number, _)) = reference
+                    .strip_prefix(COMMENT_REFS)
+                    .and_then(|relative| relative.strip_prefix("pr-"))
+                    .and_then(|relative| relative.split_once('/'))
+                else {
+                    continue;
+                };
+                let Some(pr) = pr_in_repo(&repos, &repo, ".git", number) else {
+                    continue;
+                };
+                let key = (pr.repo_arg(), pr.number);
+                if let Some(candidate) = candidates.get_mut(&key) {
+                    candidate.comments = true;
+                    continue;
+                }
+                let lock = lock_path(&Repo::worktree_path(cleaner.dirs, &pr));
+                let stamp = modified(&lock)
+                    .ok()
+                    .flatten()
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                candidates.insert(
+                    key,
+                    Candidate {
+                        pr,
+                        worktree: None,
+                        mark: None,
+                        comments: true,
+                        modified: Some(stamp),
+                    },
+                );
             }
         }
     }
@@ -407,7 +456,13 @@ pub fn run(
     };
     let mut error = None;
     if settings.unused_days != 0 || settings.closed {
-        for candidate in candidates(dirs, &root, settings.closed && gh.is_some(), options.now)? {
+        for candidate in candidates(
+            &cleaner,
+            &root,
+            settings.closed && gh.is_some(),
+            options.now,
+            &mut error,
+        )? {
             if let Err(failure) = cleaner.inspect(&root, &candidate, &mut report)
                 && error.is_none()
             {
@@ -539,7 +594,7 @@ impl Cleaner<'_> {
             && age.as_secs() / DAY.as_secs() >= self.settings.unused_days;
         let closed = if self.settings.closed
             && (worktree.is_none() || age >= DAY)
-            && ((!created && lock_stamp.is_some()) || mark.is_some())
+            && ((!created && lock_stamp.is_some()) || mark.is_some() || candidate.comments)
             && self.queries < MAX_STATE_QUERIES
             && let Some(gh) = self.gh
         {
@@ -646,7 +701,14 @@ impl Cleaner<'_> {
             }
         }
         if expired {
-            self.expired(candidate, &lock_name, &git_dir, has_clone, report)?;
+            self.expired(
+                candidate,
+                &lock_name,
+                lock.is_some(),
+                &git_dir,
+                has_clone,
+                report,
+            )?;
         }
         Ok(())
     }
@@ -724,6 +786,7 @@ impl Cleaner<'_> {
         &mut self,
         candidate: &Candidate,
         worktree_lock: &Path,
+        had_worktree_lock: bool,
         git_dir: &Path,
         has_clone: bool,
         report: &mut impl FnMut(&Path, &str),
@@ -753,9 +816,11 @@ impl Cleaner<'_> {
             return Ok(());
         }
         if has_clone && Repo::cache_exists(self.dirs, git_dir)? {
-            let prefix = format!("{MARK_REFS}pr-{}/", pr.number);
-            for reference in self.refs(git_dir, &prefix)? {
-                self.remove_ref(git_dir, &reference, report)?;
+            for namespace in [MARK_REFS, COMMENT_REFS] {
+                let prefix = format!("{namespace}pr-{}/", pr.number);
+                for reference in self.refs(git_dir, &prefix)? {
+                    self.remove_ref(git_dir, &reference, report)?;
+                }
             }
             if candidate.worktree.is_none() {
                 self.remove_head_ref(pr, git_dir, report)?;
@@ -769,7 +834,10 @@ impl Cleaner<'_> {
                         self.removed_marks += 1;
                     }
                 }
-                report(path, t("cleanup.expired"));
+                // A lock created just for this cleanup was not present in the dry run.
+                if path != worktree_lock || had_worktree_lock {
+                    report(path, t("cleanup.expired"));
+                }
             }
         }
         Ok(())

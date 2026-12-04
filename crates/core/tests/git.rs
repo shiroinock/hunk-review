@@ -1225,9 +1225,9 @@ fn cleanup_retires_only_expired_idle_pull_requests() {
         r#"
 test "$1 $2 $4 $5 $6 $7" = "pr view -R example.com/o/r --json state,closedAt" || exit 1
 case "$3" in
-  1|5|6|7|8|9) echo '{"state":"MERGED","closedAt":"2025-12-02T02:00:00+02:00"}' ;;
+  1|5|6|7|8|9|10) echo '{"state":"MERGED","closedAt":"2025-12-02T02:00:00+02:00"}' ;;
   2) echo '{"state":"CLOSED","closedAt":"2025-12-03T00:00:00Z"}' ;;
-  3) echo '{"state":"OPEN","closedAt":"2025-12-01T00:00:00Z"}' ;;
+  3|11) echo '{"state":"OPEN","closedAt":"2025-12-01T00:00:00Z"}' ;;
   4) echo '{"state":"MERGED","closedAt":null}' ;;
   *) exit 1 ;;
 esac
@@ -1236,6 +1236,10 @@ esac
     let head = &f.info.head_ref_oid;
     let base = &f.info.base_ref_oid;
     let worktree = |n| Repo::worktree_path(&f.dirs, &review_pr(n));
+    let comment_ref = |n| format!("refs/hunk-review/comments/pr-{n}/{head}");
+    for number in [1, 3, 7, 10, 11] {
+        fixture_git(&repo.git_dir, &["update-ref", &comment_ref(number), head]);
+    }
     fs::create_dir_all(worktree(1)).unwrap();
     let old = now - Duration::from_secs(2 * 86_400);
     for number in 1..=9 {
@@ -1254,6 +1258,8 @@ esac
             .set_modified(if number == 9 { now } else { old })
             .unwrap();
     }
+    // Both loose and packed comments refs qualify even without marks or a worktree.
+    fixture_git(&repo.git_dir, &["pack-refs", "--all"]);
     // 5 は窓で使用中、6 は印の lock が使用中。7 は worktree が無い古い PR。
     // 8 は今日付けた印、9 は今日使った PR に残っている古い印。
     let busy = File::open(worktree(5).with_extension("lock")).unwrap();
@@ -1294,6 +1300,13 @@ esac
     assert!(worktree(1).is_dir());
     assert_eq!(clean(&settings, false), planned);
     assert!(!worktree(1).exists());
+    for number in [1, 3, 7, 10, 11] {
+        assert_eq!(
+            repo.rev_parse(&runner, &git, &comment_ref(number))
+                .is_none(),
+            matches!(number, 1 | 7 | 10)
+        );
+    }
     for number in 1..=9 {
         let expires = matches!(number, 1 | 7);
         let file = mark_file(&f.dirs, number);

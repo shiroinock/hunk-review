@@ -372,6 +372,7 @@ pub fn head_ref(number: u64) -> String {
 }
 
 pub(crate) const MARK_REFS: &str = "refs/hunk-review/marks/";
+pub(crate) const COMMENT_REFS: &str = "refs/hunk-review/comments/";
 
 pub(crate) fn mark_ref(number: u64, head: &str) -> String {
     format!("{MARK_REFS}pr-{number}/{head}")
@@ -685,32 +686,92 @@ impl Repo {
             runner.warn(t("repo.invalid_mark_head"));
             return false;
         }
+        self.retain_commit(
+            runner,
+            git,
+            url,
+            head,
+            via,
+            attempted,
+            &mark_ref(number, head),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)] // Same fetch context as ensure_commit.
+    pub(crate) fn ensure_comment_commit(
+        &self,
+        runner: &Runner,
+        git: &Git,
+        url: &str,
+        number: u64,
+        head: &str,
+        via: FetchVia<'_>,
+        attempted: &mut HashSet<String>,
+    ) -> bool {
+        if !crate::pr::is_oid(head) {
+            runner.warn(t("comments.invalid_commit"));
+            return false;
+        }
+        let head = head.to_ascii_lowercase();
+        let reference = format!("{COMMENT_REFS}pr-{number}/{head}");
+        self.retain_commit(runner, git, url, &head, via, attempted, &reference, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retain_commit(
+        &self,
+        runner: &Runner,
+        git: &Git,
+        url: &str,
+        head: &str,
+        via: FetchVia<'_>,
+        attempted: &mut HashSet<String>,
+        reference: &str,
+        comment: bool,
+    ) -> bool {
         let probe =
             self.git(git, "git cat-file")
                 .args(["cat-file", "-e", &format!("{head}^{{commit}}")]);
-        let _cache = match Self::cache_lock(&self.git_dir) {
-            Ok(lock) => lock,
+        let (lock, retain_key, fetch_key) = if comment {
+            (
+                Self::try_cache_lock(&self.git_dir),
+                "comments.retain_commit",
+                "comments.fetch_commit",
+            )
+        } else {
+            (
+                Self::cache_lock(&self.git_dir).map(Some),
+                "repo.retain_mark_head",
+                "repo.fetch_mark_head",
+            )
+        };
+        let _cache = match lock {
+            Ok(Some(lock)) => lock,
+            Ok(None) => {
+                runner.warn(t("comments.cache_busy"));
+                return runner.run(&probe).is_ok();
+            }
             Err(error) => {
                 runner.warn(&redact(&t_args(
-                    "repo.retain_mark_head",
+                    retain_key,
                     &[("error", &format_args!("{error:#}"))],
                 )));
                 return runner.run(&probe).is_ok();
             }
         };
-        let reference = mark_ref(number, head);
         if runner.run(&probe).is_ok() {
-            if !fs::read_to_string(self.git_dir.join(&reference))
+            if !fs::read_to_string(self.git_dir.join(reference))
                 .is_ok_and(|contents| contents.trim_end() == head)
                 && let Err(error) = runner.run(&self.git(git, "git update-ref").args([
                     "update-ref",
                     "--no-deref",
-                    &reference,
+                    reference,
                     head,
                 ]))
             {
                 runner.warn(&redact(&t_args(
-                    "repo.retain_mark_head",
+                    retain_key,
                     &[("error", &format_args!("{error:#}"))],
                 )));
             }
@@ -726,7 +787,7 @@ impl Repo {
             Ok(_) => true,
             Err(error) => {
                 runner.warn(&redact(&t_args(
-                    "repo.fetch_mark_head",
+                    fetch_key,
                     &[("error", &format_args!("{error:#}"))],
                 )));
                 false

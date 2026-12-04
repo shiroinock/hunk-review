@@ -250,7 +250,7 @@ pub fn parse_patch(out: &[u8]) -> Result<Vec<PatchFile>> {
     Ok(files)
 }
 
-fn parse_hunk_header(line: &[u8]) -> Result<Hunk> {
+pub(crate) fn parse_hunk_header(line: &[u8]) -> Result<Hunk> {
     let text = std::str::from_utf8(line).unwrap_or("");
     let bad = || {
         t_args(
