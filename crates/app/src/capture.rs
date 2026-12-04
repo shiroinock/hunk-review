@@ -187,6 +187,9 @@ pub fn run(
                 }
             });
             wait(cx).await;
+            if !wait_for_view(cx, Review::capture_file_settled).await {
+                eprintln!("{}", t("capture.comments_timeout"));
+            }
             cx.update(|cx| shot_both(&format!("{i:02}"), cx));
             // The end of a long file too: nothing is cut after the last hunk.
             let long = cx.update(|cx| {
@@ -205,13 +208,14 @@ pub fn run(
         }
         if let Some(index) = thread {
             let unavailable = || t_args("capture.thread_unavailable", &[("thread", &index)]);
-            let opened = cx.update(|cx| {
-                let review = handle.entity(cx).map_err(|_| unavailable())?;
-                if !review.read(cx).capture_comments_settled() {
-                    return Err(unavailable());
-                }
-                review.update(cx, |review, cx| review.open_capture_thread(index, cx))
-            });
+            let opened = if wait_for_view(cx, Review::capture_comments_settled).await {
+                cx.update(|cx| {
+                    let review = handle.entity(cx).map_err(|_| unavailable())?;
+                    review.update(cx, |review, cx| review.open_capture_thread(index, cx))
+                })
+            } else {
+                Err(t("capture.comments_timeout").to_string())
+            };
             let result = match opened {
                 Ok(()) => {
                     wait_for_view(cx, |review| review.capture_thread_ready() != Some(false)).await;

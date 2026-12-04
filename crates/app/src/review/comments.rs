@@ -606,6 +606,14 @@ impl Review {
                 || !self.comment_placement_is_loading())
     }
 
+    /// The comments of the shown file are drawn, the comparison's column too.
+    #[cfg(feature = "capture")]
+    pub(crate) fn capture_file_settled(&self) -> bool {
+        self.capture_comments_settled()
+            && self.comments.historical_task.is_none()
+            && !self.comparison_is_loading()
+    }
+
     #[cfg(any(feature = "capture", test))]
     pub(crate) fn open_capture_thread(
         &mut self,
