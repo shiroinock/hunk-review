@@ -423,7 +423,7 @@ impl Review {
             return;
         };
         let revision = self.comments.block_revision;
-        if view.blocks().borrow().revision == Some(revision) {
+        if view.blocks_are_current(revision) {
             return;
         }
         let block = section
@@ -437,6 +437,7 @@ impl Review {
                     BlockSide::Left,
                     &section.thread,
                     Some(&content.history),
+                    view.blocks().borrow().width,
                     cx,
                 )
             });
@@ -776,7 +777,7 @@ fn section_diff(
         .size_full()
         .overflow_hidden()
         .children(initial_scroll)
-        .child(view.element())
+        .child(view.element(false, cx))
         .child(numbers)
         .into_any_element()
 }
@@ -1007,6 +1008,7 @@ pub(super) fn thread_panel(
     entries.extend(changes.map(|item| change(item).into_any_element()));
     let body = div()
         .id("comment-messages")
+        .debug_selector(|| "comment-messages".into())
         .min_h_0()
         .overflow_y_scroll()
         .flex()

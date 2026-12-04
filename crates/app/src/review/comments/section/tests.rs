@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::{Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 use hunk_review_core::config::{Config, Dirs};
 use hunk_review_core::i18n::set_test_locale;
 use hunk_review_core::interdiff::{CompareFrom, PreviousDiff};
@@ -18,10 +18,14 @@ use lievre_gpui::core::theme::{Mode, Theme};
 use lievre_gpui::tokens::SCHEMES;
 use lievre_gpui::ui::LievreTheme;
 
-use super::super::super::{FileState, Ready, TabId, top_row};
+use super::super::super::{DiffMode, FileState, Ready, TabId, top_row};
 use super::*;
 use crate::diff_mode::tests::TempDir;
 use crate::review_progress::FileProgress;
+
+// A Japanese phrase for the wrapping fixtures, escaped for the catalog check.
+const JAPANESE_PHRASE: &str =
+    "\u{65e5}\u{672c}\u{8a9e}\u{306e}\u{9577}\u{3044}\u{6bb5}\u{843d}\u{3092}";
 
 struct Fixture {
     temp: TempDir,
@@ -42,6 +46,16 @@ impl Fixture {
 
     fn with_second_file() -> Self {
         Self::build(false, true, false)
+    }
+
+    fn set_comment_body(&self, body: &str) {
+        let page = self.temp.0.join("comments.json");
+        let response = fs::read_to_string(&page).unwrap();
+        fs::write(
+            page,
+            response.replace(r"First line\nSecond line", &body.replace('\n', r"\n")),
+        )
+        .unwrap();
     }
 
     fn build(file_only: bool, second_file: bool, second_hunk: bool) -> Self {
@@ -713,6 +727,106 @@ fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
         };
         assert_eq!(top_row(view.scroll(cx)), 0);
     });
+}
+
+#[gpui::test]
+fn inline_thread_height_follows_wrapping_in_each_diff_view(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let paragraph = JAPANESE_PHRASE.repeat(6);
+    fixture.set_comment_body(&[paragraph.as_str(); 3].join("\n\n"));
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+
+    for (mode, section, narrow_width) in [
+        (DiffMode::Unified, false, 810.0),
+        (DiffMode::Split, false, 1000.0),
+        (DiffMode::Unified, true, 1240.0),
+    ] {
+        crate::diff_mode::save(&fixture.session.dirs.state.join("diff-mode"), mode).unwrap();
+        let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+        cx.simulate_resize(size(px(narrow_width), px(900.0)));
+        wait_for_review(cx, &review);
+        let (panel, message, action) = if section {
+            click(cx, &review, "comments-buried-pill");
+            (
+                "comment-inline-buried",
+                "comment-message-1",
+                "comment-resolve-buried",
+            )
+        } else {
+            cx.update(|_, cx| review.update(cx, |review, cx| review.open_thread(3, cx)));
+            (
+                "comment-inline-visible",
+                "comment-message-0",
+                "comment-resolve-visible",
+            )
+        };
+        wait_for_review(cx, &review);
+        draw(cx);
+        let narrow = assert_thread_fits(cx, panel, message, action);
+
+        cx.simulate_resize(size(px(1600.0), px(900.0)));
+        draw(cx);
+        draw(cx);
+        let wide = assert_thread_fits(cx, panel, message, action);
+        assert!(
+            wide < narrow,
+            "{mode:?} section={section}: {wide} >= {narrow}"
+        );
+    }
+}
+
+#[track_caller]
+fn assert_thread_fits(
+    cx: &mut VisualTestContext,
+    panel: &'static str,
+    message: &'static str,
+    action: &'static str,
+) -> Pixels {
+    let panel = cx.debug_bounds(panel).unwrap();
+    let message = cx.debug_bounds(message).unwrap();
+    let body = cx.debug_bounds("comment-messages").unwrap();
+    let action = cx.debug_bounds(action).unwrap();
+    assert!(
+        message.bottom() <= body.bottom(),
+        "{message:?} exceeds {body:?}"
+    );
+    assert!(
+        message.bottom() <= action.top(),
+        "{message:?} overlaps {action:?}"
+    );
+    assert!(action.bottom() <= panel.bottom());
+    panel.size.height
+}
+
+#[gpui::test]
+fn capped_inline_thread_scrolls_without_moving_resolve(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let paragraph = JAPANESE_PHRASE.repeat(3);
+    fixture.set_comment_body(&[paragraph.as_str(); 40].join("\n\n"));
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.simulate_resize(size(px(900.0), px(900.0)));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| review.update(cx, |review, cx| review.open_thread(3, cx)));
+    wait_for_review(cx, &review);
+    draw(cx);
+
+    let panel = cx.debug_bounds("comment-inline-visible").unwrap();
+    let body = cx.debug_bounds("comment-messages").unwrap();
+    let message = cx.debug_bounds("comment-message-0").unwrap();
+    let action = cx.debug_bounds("comment-resolve-visible").unwrap();
+    assert_eq!(panel.size.height, px(2.0 * PANEL_MAX_HEIGHT));
+    assert!(message.bottom() > body.bottom());
+    assert!(body.bottom() <= action.top() && action.bottom() <= panel.bottom());
+
+    cx.simulate_event(ScrollEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-90.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("comment-message-0").unwrap().top() < message.top());
+    assert_eq!(cx.debug_bounds("comment-resolve-visible"), Some(action));
 }
 
 #[gpui::test]

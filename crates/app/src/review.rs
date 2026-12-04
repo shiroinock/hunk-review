@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window, div, px,
+    Pixels, Render, SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window,
+    canvas, div, px,
 };
 use hunk_review_core::catchup::HunkState;
 use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
@@ -27,7 +28,7 @@ use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{space, text, weight};
 use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::ROW;
-use lievre_gpui::ui::diff::Block as DiffBlock;
+use lievre_gpui::ui::diff::{Block as DiffBlock, DIVIDER, GUTTER};
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
 use lievre_gpui::ui::segmented::SegmentedControl;
 use lievre_gpui::ui::split::{Side, SplitDiff, SplitDiffEvent};
@@ -69,6 +70,8 @@ pub enum DiffView {
 #[derive(Default)]
 pub struct DiffBlocks {
     revision: Option<u64>,
+    width: Option<Pixels>,
+    installed_width: Option<Pixels>,
     slots: Vec<BlockSlot>,
 }
 
@@ -101,11 +104,45 @@ impl DiffBlocks {
 }
 
 impl DiffView {
-    fn element(&self) -> AnyElement {
-        match self {
+    fn element(&self, hunks: bool, cx: &Context<Review>) -> AnyElement {
+        let element = match self {
             Self::Unified(view, ..) => view.clone().into_any_element(),
             Self::Split(view, ..) => view.clone().into_any_element(),
-        }
+        };
+        let diff = self.clone();
+        let review = cx.weak_entity();
+        let measure = canvas(
+            move |_, _, cx| {
+                // The list has prepainted. Its viewport excludes the diff frame's border.
+                let viewport = diff.scroll(cx).0.borrow().base_handle.bounds().size.width;
+                if viewport <= px(0.0) {
+                    return;
+                }
+                let width = viewport - px(if hunks { GUTTER } else { 0.0 });
+                let width = match diff {
+                    Self::Unified(..) => width,
+                    Self::Split(..) => (width - px(DIVIDER)) / 2.0,
+                }
+                .max(px(0.0));
+                let mut blocks = diff.blocks().borrow_mut();
+                if blocks.width != Some(width) {
+                    blocks.width = Some(width);
+                    let review = review.clone();
+                    cx.defer(move |cx| {
+                        let _ = review.update(cx, |_, cx| cx.notify());
+                    });
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .relative()
+            .size_full()
+            .child(element)
+            .child(measure)
+            .into_any_element()
     }
 
     fn set_viewed(&self, viewed: Vec<bool>, cx: &mut App) {
@@ -147,6 +184,11 @@ impl DiffView {
         }
     }
 
+    fn blocks_are_current(&self, revision: u64) -> bool {
+        let blocks = self.blocks().borrow();
+        blocks.revision == Some(revision) && blocks.installed_width == blocks.width
+    }
+
     fn set_blocks(&self, revision: u64, blocks: Vec<DiffBlock>, cx: &mut App) {
         let mut slots: Vec<_> = blocks
             .iter()
@@ -186,6 +228,8 @@ impl DiffView {
         };
         *layout = DiffBlocks {
             revision: Some(revision),
+            width: layout.width,
+            installed_width: layout.width,
             slots,
         };
         if changed {

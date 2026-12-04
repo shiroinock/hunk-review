@@ -668,7 +668,7 @@ impl Review {
             .as_ref()
             .map(|(_, rows)| rows.clone());
         if notice.is_none() && historical.is_none() {
-            return view.element();
+            return view.element(true, cx);
         }
         let p = *cx.palette();
         let diff_view = view.clone();
@@ -826,7 +826,7 @@ impl Review {
             .relative()
             .size_full()
             .overflow_hidden()
-            .child(view.element())
+            .child(view.element(true, cx))
             .child(overlays)
             .into_any_element()
     }

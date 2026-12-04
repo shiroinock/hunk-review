@@ -1,12 +1,16 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{App, Context, ElementId, Pixels, SharedString, WeakEntity, px};
+use gpui::{
+    App, Context, ElementId, IndentAdjustment, LineFragment, Pixels, SharedString, WeakEntity, px,
+};
 use hunk_review_core::comments::Thread;
 use lievre_gpui::core::line;
-use lievre_gpui::tokens::{space, text};
+use lievre_gpui::tokens::{space, text, weight};
 use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::diff::{Block, BlockSide};
+use lievre_gpui::ui::{ActiveTheme, sans};
+use unicode_width::UnicodeWidthStr;
 
 use super::section::{History, thread_panel};
 use super::{ColumnSide, DiffView, Review, State, TabId, Target};
@@ -40,23 +44,55 @@ fn block_id(thread: &Thread) -> ElementId {
     SharedString::from(thread.id.clone()).into()
 }
 
-fn block_height(thread: &Thread, history: Option<&History>, controls: &ThreadControls) -> f32 {
+fn block_height(
+    thread: &Thread,
+    history: Option<&History>,
+    controls: &ThreadControls,
+    width: Option<Pixels>,
+    cx: &App,
+) -> f32 {
     if controls.collapsed {
         return SUMMARY_HEIGHT;
     }
     let line_height = line::body(text::SM);
+    // Markdown paragraphs use the theme's body size inside the small-text panel.
+    let body_size = cx.theme().typography.body;
+    let body_line_height = line::body(body_size);
+    let wrap_width = width.map(|width| (width - px(2.0 * space::S3)).max(px(1.0)));
+    let mut wrapper = wrap_width.map(|width| {
+        (
+            cx.text_system()
+                .line_wrapper(sans(weight::REGULAR), px(body_size)),
+            width,
+        )
+    });
     let messages: f32 = thread
         .comments
         .iter()
         .map(|comment| {
-            // Use a compact column estimate. Wrapped text and long threads can scroll
-            // within the body, with the action still visible below it.
-            let lines = comment
+            let body_height = comment
                 .body
                 .split('\n')
-                .map(|line| line.chars().count().div_ceil(40).max(1))
-                .sum::<usize>();
-            (lines + 1) as f32 * line_height + space::S1 + space::S2
+                .map(|line| {
+                    if line.trim().is_empty() {
+                        return space::S2;
+                    }
+                    let lines = wrapper.as_mut().map_or_else(
+                        || line.width().div_ceil(40).max(1),
+                        |(wrapper, width)| {
+                            1 + wrapper
+                                .wrap_line(
+                                    &[LineFragment::Text { text: line }],
+                                    *width,
+                                    IndentAdjustment::NoIndent,
+                                )
+                                .count()
+                        },
+                    );
+                    lines as f32 * body_line_height
+                })
+                .sum::<f32>();
+            body_height + line_height + space::S1 + space::S2
         })
         .sum();
     let history = history.map_or(0, History::line_count);
@@ -70,6 +106,7 @@ fn block_height(thread: &Thread, history: Option<&History>, controls: &ThreadCon
         + header
         + action
         + messages
+        + space::S2
         + history as f32 * (line_height + space::S2))
         .min(2.0 * PANEL_MAX_HEIGHT)
 }
@@ -95,10 +132,11 @@ impl Review {
         side: BlockSide,
         thread: &Thread,
         history: Option<&History>,
+        width: Option<Pixels>,
         cx: &Context<Self>,
     ) -> Block {
         let controls = self.thread_controls(thread, true, cx);
-        let height = block_height(thread, history, &controls);
+        let height = block_height(thread, history, &controls, width, cx);
         let id = block_id(thread);
         let thread = thread.clone();
         let history = history.cloned();
@@ -133,6 +171,7 @@ impl Review {
         view: &DiffView,
         cx: &Context<Self>,
     ) -> Vec<Block> {
+        let width = view.blocks().borrow().width;
         self.threads()
             .iter()
             .zip(&self.comment_targets(cx).threads)
@@ -150,7 +189,7 @@ impl Review {
                         BlockSide::Left
                     }
                 };
-                Some(self.make_thread_block(after, side, thread, None, cx))
+                Some(self.make_thread_block(after, side, thread, None, width, cx))
             })
             .collect()
     }
@@ -171,7 +210,7 @@ impl Review {
             return;
         };
         let revision = self.comments.block_revision;
-        if view.blocks().borrow().revision != Some(revision) {
+        if !view.blocks_are_current(revision) {
             view.set_blocks(revision, self.file_comment_blocks(file, view, cx), cx);
         }
     }
@@ -181,7 +220,7 @@ impl Review {
         view: &DiffView,
         thread: &Thread,
     ) -> Option<Range<usize>> {
-        if view.blocks().borrow().revision != Some(self.comments.block_revision) {
+        if !view.blocks_are_current(self.comments.block_revision) {
             return None;
         }
         self.installed_thread_block_rows(view, thread)
