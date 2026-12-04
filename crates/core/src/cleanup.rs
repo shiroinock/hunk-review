@@ -114,6 +114,8 @@ impl Drop for WorktreeLease {
             let _ = stop.send(());
             let _ = thread.join();
         }
+        // A child may still hold an inherited descriptor between fork and exec.
+        let _ = self.file.unlock();
     }
 }
 
@@ -505,17 +507,27 @@ pub fn run(
     error.map_or(Ok(()), Err)
 }
 
+struct HeldLock(File);
+
+impl Drop for HeldLock {
+    fn drop(&mut self) {
+        // Closing this descriptor alone does not release a flock also inherited
+        // by another thread's child before exec.
+        let _ = self.0.unlock();
+    }
+}
+
 enum CleanupLock {
-    Held { _file: File },
+    Held { _file: HeldLock },
     Absent,
     Busy,
 }
 
 fn existing_lock(path: &Path) -> Result<CleanupLock> {
     match lock_file(path, false) {
-        Ok(file) if try_lock(&file)? && lock_matches(&file, path)? => {
-            Ok(CleanupLock::Held { _file: file })
-        }
+        Ok(file) if try_lock(&file)? && lock_matches(&file, path)? => Ok(CleanupLock::Held {
+            _file: HeldLock(file),
+        }),
         Ok(_) => Ok(CleanupLock::Busy),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(CleanupLock::Absent),
         Err(error) => Err(error.into()),
@@ -589,12 +601,13 @@ impl Cleaner<'_> {
         {
             return Ok(());
         }
+        let lock = lock.map(HeldLock);
         if created {
-            lock.as_ref().unwrap().set_modified(self.now)?;
+            lock.as_ref().unwrap().0.set_modified(self.now)?;
         }
         let lock_stamp = lock
             .as_ref()
-            .map(|file| file.metadata()?.modified())
+            .map(|HeldLock(file)| file.metadata()?.modified())
             .transpose()?;
         let age = lock_stamp
             .and_then(|stamp| self.now.duration_since(stamp).ok())
@@ -611,11 +624,11 @@ impl Cleaner<'_> {
         {
             self.queries += 1;
             // gh の応答を待つ間は、開く側を止めない。
-            if let Some(file) = &lock {
+            if let Some(HeldLock(file)) = &lock {
                 file.unlock()?;
             }
             let state = closed_state(self.runner, gh, pr).ok().flatten();
-            if let Some(file) = &lock
+            if let Some(HeldLock(file)) = &lock
                 && (!try_lock(file)?
                     || !lock_matches(file, &lock_name)?
                     || Some(file.metadata()?.modified()?) != lock_stamp)
@@ -652,7 +665,9 @@ impl Cleaner<'_> {
             if !created || !try_lock(&file)? || !lock_matches(&file, &lock_name)? {
                 return Ok(());
             }
-            CleanupLock::Held { _file: file }
+            CleanupLock::Held {
+                _file: HeldLock(file),
+            }
         };
         if matches!(new_lock, CleanupLock::Busy) || (worktree.is_none() && present(&path)?) {
             return Ok(());
@@ -729,7 +744,9 @@ impl Cleaner<'_> {
             return existing_lock(&Repo::cache_lock_path(git_dir)?);
         }
         Ok(match Repo::try_cache_lock(git_dir)? {
-            Some(file) => CleanupLock::Held { _file: file },
+            Some(file) => CleanupLock::Held {
+                _file: HeldLock(file),
+            },
             None => CleanupLock::Busy,
         })
     }
@@ -825,7 +842,9 @@ impl Cleaner<'_> {
             if !try_lock(&file)? || !lock_matches(&file, &mark_lock)? {
                 return Ok(());
             }
-            CleanupLock::Held { _file: file }
+            CleanupLock::Held {
+                _file: HeldLock(file),
+            }
         } else {
             existing_lock(&mark_lock)?
         };
@@ -924,5 +943,48 @@ pub fn start(cx: std::sync::Arc<crate::session::Context>) {
         });
     if let Err(error) = thread {
         runner.warn(&t_args("cleanup.start_failed", &[("error", &error)]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_cleanup_lock_releases_even_if_a_child_inherited_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repo.git.lock");
+        drop(lock_file(&path, true).unwrap());
+        let held = existing_lock(&path).unwrap();
+        let CleanupLock::Held {
+            _file: HeldLock(file),
+        } = &held
+        else {
+            panic!("expected an acquired lock");
+        };
+        let inherited = file.try_clone().unwrap();
+        assert!(matches!(existing_lock(&path).unwrap(), CleanupLock::Busy));
+        drop(held);
+        assert!(matches!(
+            existing_lock(&path).unwrap(),
+            CleanupLock::Held { .. }
+        ));
+        drop(inherited);
+    }
+
+    #[test]
+    fn dropping_worktree_lease_releases_even_if_a_child_inherited_the_descriptor() {
+        let dir = tempfile::tempdir().unwrap();
+        let worktree = dir.path().join("pr-1");
+        let lease = WorktreeLease::open(&worktree).unwrap();
+        let inherited = lease.file.try_clone().unwrap();
+        let path = lock_path(&worktree);
+        assert!(matches!(existing_lock(&path).unwrap(), CleanupLock::Busy));
+        drop(lease);
+        assert!(matches!(
+            existing_lock(&path).unwrap(),
+            CleanupLock::Held { .. }
+        ));
+        drop(inherited);
     }
 }
