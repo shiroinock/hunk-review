@@ -24,6 +24,18 @@ pub(super) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct TimelineTarget {
+    base: String,
+    head: String,
+}
+
+impl TimelineTarget {
+    fn matches(&self, opened: &Opened) -> bool {
+        self.base == opened.info.base_ref_oid && self.head == opened.info.head_ref_oid
+    }
+}
+
 pub(super) struct CatchupTask {
     stopped: Arc<AtomicBool>,
     _task: Task<()>,
@@ -62,8 +74,16 @@ impl Review {
             return;
         };
         let opened = ready.opened.clone();
-        let head = opened.info.head_ref_oid.clone();
         let marks = ready.marks.clone();
+        let target = TimelineTarget {
+            base: opened.info.base_ref_oid.clone(),
+            head: opened.info.head_ref_oid.clone(),
+        };
+        if self.timeline_target.as_ref() != Some(&target) {
+            self.timeline = None;
+            self.timeline_target = None;
+            self.timeline_failed = false;
+        }
         let session = self.session.clone();
         self.timeline_generation += 1;
         let generation = self.timeline_generation;
@@ -88,11 +108,13 @@ impl Review {
                 match result {
                     Ok(timeline) => {
                         this.timeline = Some(timeline);
-                        this.timeline_head = Some(head);
+                        this.timeline_target = Some(target);
                     }
                     Err(error) => {
-                        this.timeline = None;
-                        this.timeline_head = None;
+                        if this.timeline_target.as_ref() != Some(&target) {
+                            this.timeline = None;
+                            this.timeline_target = None;
+                        }
                         warn("review.timeline_error", &error);
                     }
                 }
@@ -136,7 +158,10 @@ impl Review {
         };
         if self.reloading
             || self.timeline_task.is_some()
-            || self.timeline_head.as_ref() != Some(&ready.opened.info.head_ref_oid)
+            || !self
+                .timeline_target
+                .as_ref()
+                .is_some_and(|target| target.matches(&ready.opened))
             || ready.catchup_pending.is_empty()
         {
             return;

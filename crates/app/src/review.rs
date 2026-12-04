@@ -50,7 +50,7 @@ mod versions;
 use definition::{OutsideTab, PrJump, PrScroll, QueuedLsp, invalidate_on_tab_change};
 use hover::{KeyHover, PointerHover, diff_hover_position};
 use keys::{Cursor, Key, Navigation};
-use versions::CatchupTask;
+use versions::{CatchupTask, TimelineTarget};
 
 fn warn(key: &str, error: &anyhow::Error) {
     eprintln!("{}", t_args(key, &[("error", &format_args!("{error:#}"))]));
@@ -366,7 +366,7 @@ pub struct Review {
     viewing: Option<String>,
     head: Option<Arc<Opened>>,
     timeline: Option<Timeline>,
-    timeline_head: Option<String>,
+    timeline_target: Option<TimelineTarget>,
     timeline_task: Option<Task<()>>,
     timeline_generation: u64,
     timeline_failed: bool,
@@ -510,7 +510,7 @@ impl Review {
             viewing: None,
             head: None,
             timeline: None,
-            timeline_head: None,
+            timeline_target: None,
             timeline_task: None,
             timeline_generation: 0,
             timeline_failed: false,
@@ -679,15 +679,6 @@ impl Review {
                         let order = pending_order(&progress);
                         this.generation += 1;
                         this.viewing = (!opened.is_head()).then(|| opened.shown_head().to_owned());
-                        if this
-                            .head
-                            .as_ref()
-                            .is_some_and(|previous| previous.shown_head() != head.shown_head())
-                        {
-                            this.timeline = None;
-                            this.timeline_head = None;
-                            this.timeline_failed = true;
-                        }
                         this.head = Some(head);
                         this.version_error = unavailable;
                         this.state = State::Ready(Box::new(Ready {
@@ -1610,11 +1601,205 @@ impl Render for Review {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hunk_review_core::config::Dirs;
+    use gpui::TestAppContext;
+    use hunk_review_core::config::{Config, Dirs};
     use hunk_review_core::hunk::{Hunk as GitHunk, LineKind};
-    use hunk_review_core::pr;
+    use hunk_review_core::pr::{self, Gh, PrInfo};
+    use hunk_review_core::proc::Runner;
+    use hunk_review_core::repo::{Git, Repo};
+    use std::path::Path;
+    use std::process::Command;
 
     use crate::diff_mode::tests::TempDir;
+
+    fn review_with_timeline(temp: &Path, cx: &mut TestAppContext) -> Entity<Review> {
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(temp)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init"]);
+        git(&["commit", "--allow-empty", "-m", "base"]);
+        let base = git(&["rev-parse", "HEAD"]);
+        git(&["commit", "--allow-empty", "-m", "head"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        let pr = pr::parse("Example.com/O/R#1", || unreachable!()).unwrap();
+        let session = Arc::new(Session {
+            dirs: Dirs {
+                config: temp.join("config"),
+                cache: temp.join("cache"),
+                state: temp.join("state"),
+            },
+            config: Config::default(),
+            runner: Runner::with(std::env::var_os("PATH").as_deref(), &[], temp.into(), None),
+            git: Git {
+                program: "git".into(),
+            },
+            gh: Gh {
+                program: "gh".into(),
+                wrapper: Vec::new(),
+            },
+        });
+        let opened = Arc::new(
+            Opened::detached(
+                pr.clone(),
+                PrInfo {
+                    number: 1,
+                    title: "Test".into(),
+                    url: String::new(),
+                    state: "OPEN".into(),
+                    base_ref_name: "main".into(),
+                    base_ref_oid: base.clone(),
+                    head_ref_name: "topic".into(),
+                    head_ref_oid: head,
+                    is_cross_repository: false,
+                },
+                base,
+                Vec::new(),
+                Repo {
+                    git_dir: temp.join(".git"),
+                },
+                temp.into(),
+                &temp.join("lease"),
+            )
+            .unwrap(),
+        );
+        let marks = Marks::load(&session.dirs, &pr).unwrap();
+        let review = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut review = Review::unloaded(session, pr, false);
+                review.head = Some(opened.clone());
+                review.state = State::Ready(Box::new(Ready {
+                    opened,
+                    tabs: Vec::new(),
+                    selected: None,
+                    files: HashMap::new(),
+                    outside: Vec::new(),
+                    selected_outside: None,
+                    jump_scroll: HashMap::new(),
+                    navigation: HashMap::new(),
+                    scroll_anchors: HashMap::new(),
+                    progress: Vec::new(),
+                    scanning: false,
+                    marks: Some(marks),
+                    marks_error: None,
+                    catchup: HashMap::new(),
+                    catchup_pending: BTreeSet::new(),
+                }));
+                review.build_timeline(cx);
+                review
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(review.read(cx).timeline.as_ref().unwrap().entries.len(), 2);
+        });
+        review
+    }
+
+    #[gpui::test]
+    fn reload_replaces_a_timeline_when_either_oid_changes(cx: &mut TestAppContext) {
+        for change_head in [true, false] {
+            let temp = TempDir::new();
+            let review = review_with_timeline(&temp.0, cx);
+            cx.update(|cx| {
+                review.update(cx, |review, cx| {
+                    let State::Ready(ready) = &mut review.state else {
+                        unreachable!()
+                    };
+                    let opened = Arc::make_mut(&mut ready.opened);
+                    if change_head {
+                        opened.info.head_ref_oid = opened.info.base_ref_oid.clone();
+                    } else {
+                        opened.info.base_ref_oid = opened.info.head_ref_oid.clone();
+                        opened.merge_base = opened.info.base_ref_oid.clone();
+                    }
+                    // The reload completion installs the new Opened before starting the build.
+                    review.head = Some(ready.opened.clone());
+                    review.build_timeline(cx);
+                    assert!(review.timeline_task.is_some());
+                    assert!(review.timeline.is_none());
+                    assert!(review.timeline_target.is_none());
+                    assert!(!review.timeline_failed);
+                });
+            });
+            cx.run_until_parked();
+            cx.update(|cx| {
+                let review = review.read(cx);
+                assert_eq!(review.timeline.as_ref().unwrap().entries.len(), 1);
+                assert!(!review.timeline_failed);
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn failed_timeline_rebuild_keeps_the_timeline_for_the_same_oids(cx: &mut TestAppContext) {
+        let temp = TempDir::new();
+        let review = review_with_timeline(&temp.0, cx);
+        cx.update(|cx| {
+            review.update(cx, |review, cx| {
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                Arc::make_mut(&mut ready.opened).repo.git_dir = temp.0.join("missing");
+                review.build_timeline(cx);
+                assert!(!review.timeline_failed);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            review.update(cx, |review, cx| {
+                assert!(review.timeline_failed);
+                assert_eq!(review.timeline.as_ref().unwrap().entries.len(), 2);
+                assert!(review.timeline_target.is_some());
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                Arc::make_mut(&mut ready.opened).repo.git_dir = temp.0.join(".git");
+                review.build_timeline(cx);
+                assert!(review.timeline_failed);
+            });
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let review = review.read(cx);
+            assert_eq!(review.timeline.as_ref().unwrap().entries.len(), 2);
+            assert!(!review.timeline_failed);
+        });
+    }
+
+    #[gpui::test]
+    fn start_catchup_waits_for_a_timeline_for_the_current_oids(cx: &mut TestAppContext) {
+        let temp = TempDir::new();
+        let review = review_with_timeline(&temp.0, cx);
+        cx.update(|cx| {
+            review.update(cx, |review, cx| {
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                let opened = Arc::make_mut(&mut ready.opened);
+                opened.info.head_ref_oid = opened.info.base_ref_oid.clone();
+                ready.catchup_pending.insert(0);
+
+                review.start_catchup(cx);
+                assert!(review.catchup_task.is_none());
+                review.timeline = None;
+                review.start_catchup(cx);
+                assert!(review.catchup_task.is_none());
+            });
+        });
+    }
 
     #[test]
     fn split_top_maps_to_the_first_present_diff_row() {
