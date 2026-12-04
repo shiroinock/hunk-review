@@ -21,6 +21,8 @@ use lievre_gpui::ui::markdown::MarkdownText;
 use lievre_gpui::ui::split::SplitDiff;
 use lievre_gpui::ui::{ActiveTheme, hsla, mono};
 
+use crate::jump::BannerSpec;
+
 use super::super::versions::short_sha;
 use super::super::{Review, Session, State, file_diff};
 use super::warn_comments;
@@ -285,26 +287,28 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         let find = |id: &str| threads.threads.iter().find(|thread| thread.id == id);
-        if let Some(mut section) = self.comments.section.take()
-            && let Some(thread) = find(&section.thread.id)
-        {
-            if section.thread.path == thread.path
-                && section.thread.commit == thread.commit
-                && section.thread.anchor == thread.anchor
-                && section
-                    .thread
-                    .comments
-                    .first()
-                    .map(|comment| &comment.diff_hunk)
-                    == thread.comments.first().map(|comment| &comment.diff_hunk)
-            {
-                section.thread = thread.clone();
-                self.comments.section = Some(section);
-            } else if self.timeline.is_some() {
-                self.open_comment_section(thread.clone(), cx);
+        if let Some(mut section) = self.comments.section.take() {
+            if let Some(thread) = find(&section.thread.id) {
+                if section.thread.path == thread.path
+                    && section.thread.commit == thread.commit
+                    && section.thread.anchor == thread.anchor
+                    && section
+                        .thread
+                        .comments
+                        .first()
+                        .map(|comment| &comment.diff_hunk)
+                        == thread.comments.first().map(|comment| &comment.diff_hunk)
+                {
+                    section.thread = thread.clone();
+                    self.comments.section = Some(section);
+                } else if self.timeline.is_some() {
+                    self.open_comment_section(thread.clone(), cx);
+                } else {
+                    // The same displayed version can outlive a live-head timeline rebuild.
+                    self.comments.section = Some(section);
+                }
             } else {
-                // The same displayed version can outlive a live-head timeline rebuild.
-                self.comments.section = Some(section);
+                self.note = Some(BannerSpec::note(t("comments.thread_removed")));
             }
         }
         self.comments.reveal = self.comments.reveal.take().and_then(|mut reveal| {

@@ -837,6 +837,10 @@ fn same_version_reload_retries_comments_and_reconciles_the_open_comment(cx: &mut
         assert!(review.threads().is_empty());
         assert!(review.comments.placed.is_some());
         assert!(review.comment_progress().is_none());
+        assert_eq!(
+            review.note.as_ref().unwrap().label.as_ref(),
+            t("comments.thread_removed")
+        );
     });
 }
 
@@ -988,14 +992,22 @@ fn missing_timeline_disables_buried_actions_and_clears_a_pending_reveal(cx: &mut
     draw(cx);
     assert!(cx.debug_bounds("comments-buried-pill").is_some());
     assert!(cx.debug_bounds("status-open-buried").is_some());
-    let timeline = cx.update(|_, cx| {
+    let (timeline, shown) = cx.update(|_, cx| {
         review.update(cx, |review, cx| {
             review.open_thread(3, cx);
             assert!(review.comments.reveal.as_ref().unwrap().pending);
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            let shown = ready
+                .files
+                .insert(0, FileState::Failed("read failed".into()))
+                .unwrap();
+            review.invalidate_comment_targets();
             let timeline = review.timeline.take().unwrap();
             // Exercise the click guard even if timeline rows are still available to draw.
             review.comparison.fixture.entries = Some(timeline.entries.clone());
-            timeline
+            (timeline, shown)
         })
     });
     draw(cx);
@@ -1017,6 +1029,11 @@ fn missing_timeline_disables_buried_actions_and_clears_a_pending_reveal(cx: &mut
 
     cx.update(|_, cx| {
         review.update(cx, |review, cx| {
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            ready.files.insert(0, shown);
+            review.invalidate_comment_targets();
             review.timeline = Some(timeline);
             review.comparison.fixture.entries = None;
             cx.notify();
@@ -1027,6 +1044,125 @@ fn missing_timeline_disables_buried_actions_and_clears_a_pending_reveal(cx: &mut
     assert!(cx.debug_bounds("status-open-buried").is_some());
     click(cx, "comment-thread-0");
     assert!(cx.debug_bounds("since-comment").is_some());
+}
+
+#[gpui::test]
+fn visible_thread_can_be_opened_from_threads_without_a_timeline(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.timeline = None;
+            cx.notify();
+        })
+    });
+    draw(cx);
+    click(cx, "comment-thread-0");
+    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    assert!(cx.debug_bounds("since-comment").is_none());
+    cx.update(|_, cx| {
+        let reveal = review.read(cx).comments.reveal.as_ref().unwrap();
+        assert!(!reveal.pending);
+        assert_eq!(reveal.thread.id, "file");
+    });
+}
+
+#[gpui::test]
+fn navigation_preserves_reveal_until_the_file_changes(cx: &mut TestAppContext) {
+    let mut fixture = Fixture::new();
+    let opened = Arc::get_mut(&mut fixture.opened).unwrap();
+    let mut other = opened.files[0].clone();
+    other.raw.old_path = b"other.txt".to_vec();
+    other.raw.new_path = b"other.txt".to_vec();
+    opened.files.push(other);
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "timeline-comment-3");
+    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    cx.simulate_keystrokes("j");
+    draw(cx);
+    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    cx.update(|_, cx| review.update(cx, |review, cx| review.select_tab(TabId::Pr(0), cx)));
+    draw(cx);
+    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    cx.simulate_keystrokes("v");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    cx.simulate_keystrokes("]");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comment-thread-panel").is_none());
+    cx.update(|_, cx| {
+        let State::Ready(ready) = &review.read(cx).state else {
+            unreachable!()
+        };
+        assert_eq!(ready.active_tab(), Some(TabId::Pr(1)));
+    });
+}
+
+#[test]
+fn kept_versions_follow_their_earliest_root_comment_time() {
+    use super::super::extra_version_rows;
+    use hunk_review_core::comments::{Comment, PlacedThread, Placement, TimelineRow};
+
+    let (threads, rows): (Vec<_>, Vec<_>) = [
+        (TimelineRow::Kept("a".into()), "2026-12-04T00:15:00Z"),
+        (TimelineRow::Unavailable, "2026-12-04T00:01:00Z"),
+        (TimelineRow::Kept("c".into()), "2026-12-04T00:10:00Z"),
+        (TimelineRow::Kept("d".into()), "2026-12-04T00:45:00Z"),
+        (TimelineRow::Kept("d".into()), "2026-12-04T01:05:00+01:00"),
+    ]
+    .into_iter()
+    .map(|(row, time)| {
+        (
+            Thread {
+                id: time.into(),
+                path: "file.txt".into(),
+                anchor: None,
+                commit: None,
+                resolved: false,
+                comments: vec![Comment {
+                    database_id: None,
+                    author: None,
+                    body: String::new(),
+                    created_at: time.into(),
+                    original_commit: None,
+                    diff_hunk: String::new(),
+                    reply_to: None,
+                }],
+            },
+            PlacedThread {
+                row,
+                anchor_version: None,
+                columns: Vec::new(),
+                buried: true,
+            },
+        )
+    })
+    .unzip();
+    let placement = Placement {
+        threads: rows,
+        resolved: 0,
+        unresolved: threads.len(),
+    };
+    assert_eq!(
+        extra_version_rows(&threads, &placement),
+        [
+            TimelineRow::Kept("d".into()),
+            TimelineRow::Kept("c".into()),
+            TimelineRow::Kept("a".into()),
+            TimelineRow::Unavailable
+        ],
+    );
 }
 
 #[test]

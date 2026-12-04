@@ -55,6 +55,12 @@ pub struct Comment {
     pub reply_to: Option<u64>,
 }
 
+impl Comment {
+    pub fn timestamp(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(&self.created_at).ok()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thread {
     pub id: String,

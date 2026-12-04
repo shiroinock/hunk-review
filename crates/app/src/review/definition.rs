@@ -504,13 +504,18 @@ impl Review {
     }
 
     pub(super) fn select_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
-        self.leave_comment_view(cx);
         self.clear_note(cx);
         self.clear_all_hover(cx);
         self.deferred_navigation = None;
         match tab {
             TabId::Pr(index) => self.open_file(index, cx),
             TabId::Outside(path) => {
+                if matches!(&self.state, State::Ready(ready)
+                    if ready.selected_outside.as_ref() != Some(&path)
+                        && ready.outside.iter().any(|tab| tab.path == path))
+                {
+                    self.leave_comment_view(cx);
+                }
                 if let State::Ready(ready) = &mut self.state
                     && ready.outside.iter().any(|tab| tab.path == path)
                 {
@@ -542,7 +547,8 @@ impl Review {
         if let Some(worker) = &self.worker {
             worker.send(Request::DidClose(path.clone()));
         }
-        if ready.selected_outside.as_ref() == Some(&path) {
+        let closed_active = ready.selected_outside.as_ref() == Some(&path);
+        if closed_active {
             invalidate_on_tab_change(
                 &self.request_id,
                 Some(TabId::Outside(path)),
@@ -552,6 +558,9 @@ impl Review {
             if let Some(index) = ready.selected {
                 self.open_file(index, cx);
             }
+        }
+        if closed_active {
+            self.leave_comment_view(cx);
         }
         cx.notify();
     }

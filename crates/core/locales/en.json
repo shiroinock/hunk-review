@@ -66,6 +66,7 @@
   "comments.snippet_context_failed": "Could not read the current file alongside the comment snippet ({error})",
   "comments.threads.one": "Thread ({n})",
   "comments.threads.other": "Threads ({n})",
+  "comments.thread_removed": "This thread is no longer in the review",
   "comments.timeline_count.one": "{n} thread",
   "comments.timeline_count.other": "{n} threads",
   "comments.truncated": "Comment thread {id} exceeds 100 comments. Showing the first 100",

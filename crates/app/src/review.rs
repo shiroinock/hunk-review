@@ -941,7 +941,11 @@ impl Review {
 
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.leave_comment_view(cx);
+        if matches!(&self.state, State::Ready(ready)
+            if index < ready.opened.files.len() && ready.active_tab() != Some(TabId::Pr(index)))
+        {
+            self.leave_comment_view(cx);
+        }
         self.load_file_tab(index, cx);
     }
 

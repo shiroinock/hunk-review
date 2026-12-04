@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -87,6 +87,33 @@ fn author(thread: &Thread) -> &str {
         .first()
         .and_then(|comment| comment.author.as_deref())
         .unwrap_or_else(|| t("comments.ghost"))
+}
+
+fn extra_version_rows(threads: &[Thread], placement: &Placement) -> Vec<TimelineRow> {
+    let mut kept = HashMap::new();
+    let mut unavailable = false;
+    for (thread, placed) in threads.iter().zip(&placement.threads) {
+        match &placed.row {
+            TimelineRow::Kept(sha) => {
+                let time = thread
+                    .comments
+                    .first()
+                    .and_then(|comment| comment.timestamp());
+                let order = (time.is_none(), time);
+                kept.entry(sha)
+                    .and_modify(|earliest| *earliest = order.min(*earliest))
+                    .or_insert(order);
+            }
+            TimelineRow::Unavailable => unavailable = true,
+            TimelineRow::Commit(_) => {}
+        }
+    }
+    let mut kept: Vec<_> = kept.into_iter().collect();
+    kept.sort_unstable_by_key(|&(sha, time)| (time, sha));
+    kept.into_iter()
+        .map(|(sha, _)| TimelineRow::Kept(sha.clone()))
+        .chain(unavailable.then_some(TimelineRow::Unavailable))
+        .collect()
 }
 
 fn warn_comments(session: &Session, key: &str, error: &anyhow::Error) {
@@ -533,6 +560,7 @@ impl Review {
             return;
         };
         if let Some(target) = self.target(index, cx) {
+            self.leave_comment_view(cx);
             self.open_file(target.file, cx);
             self.comments.reveal = Some(Reveal {
                 thread,
@@ -557,10 +585,6 @@ impl Review {
         else {
             return;
         };
-        if self.timeline.is_none() {
-            self.comments.reveal = None;
-            return;
-        }
         let State::Ready(ready) = &self.state else {
             return;
         };
@@ -597,8 +621,10 @@ impl Review {
             if let Some(reveal) = &mut self.comments.reveal {
                 reveal.pending = false;
             }
-        } else {
+        } else if self.timeline.is_some() {
             self.open_comment_section(thread.clone(), cx);
+        } else {
+            self.comments.reveal = None;
         }
     }
 
@@ -826,21 +852,9 @@ impl Review {
         let Some(placed) = &self.comments.placed else {
             return Vec::new();
         };
-        let mut kept = BTreeSet::new();
-        let mut unavailable = false;
-        for thread in &placed.placement.threads {
-            match &thread.row {
-                TimelineRow::Kept(sha) => {
-                    kept.insert(sha);
-                }
-                TimelineRow::Unavailable => unavailable = true,
-                _ => {}
-            }
-        }
         let p = *cx.palette();
-        kept.into_iter()
-            .map(|sha| TimelineRow::Kept(sha.clone()))
-            .chain(unavailable.then_some(TimelineRow::Unavailable))
+        extra_version_rows(self.threads(), &placed.placement)
+            .into_iter()
             .enumerate()
             .map(|(index, row)| {
                 let label = match &row {

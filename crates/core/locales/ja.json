@@ -63,6 +63,7 @@
   "comments.snippet": "書いた版 (断片)",
   "comments.snippet_context_failed": "断片と並べる今のファイルを読めなかった ({error})",
   "comments.threads.other": "スレッド ({n})",
+  "comments.thread_removed": "スレッドがレビューからなくなった",
   "comments.timeline_count.other": "{n} スレッド",
   "comments.truncated": "スレッド {id} は100件を超えたため、先頭の100件を表示",
   "comments.unavailable": "コメントを取得できなかった",
