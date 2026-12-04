@@ -508,7 +508,12 @@ impl Review {
         self.clear_all_hover(cx);
         self.deferred_navigation = None;
         match tab {
-            TabId::Pr(index) => self.open_file(index, cx),
+            TabId::Pr(index) => {
+                if matches!(&self.state, State::Ready(ready) if index < ready.opened.files.len()) {
+                    self.leave_comment_view(cx);
+                }
+                self.open_file(index, cx);
+            }
             TabId::Outside(path) => {
                 if matches!(&self.state, State::Ready(ready)
                     if ready.selected_outside.as_ref() != Some(&path)

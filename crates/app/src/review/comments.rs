@@ -47,7 +47,13 @@ pub(super) struct ReviewComments {
 struct Placed {
     placement: Placement,
     locations: Vec<Vec<Target>>,
+    file_lines: HashMap<usize, CommentFileLines>,
     anchors: Arc<AnchorBlobs>,
+}
+
+struct CommentFileLines {
+    old: u32,
+    new: u32,
 }
 
 #[derive(Default)]
@@ -77,7 +83,7 @@ enum ColumnSide {
 
 struct Reveal {
     thread: Thread,
-    target: Target,
+    target: Option<Target>,
     pending: bool,
 }
 
@@ -191,7 +197,7 @@ fn place(
         &opened.info.base_ref_oid,
         &columns,
     )?;
-    let locations = placement
+    let locations: Vec<Vec<Target>> = placement
         .threads
         .iter()
         .map(|thread| {
@@ -203,9 +209,39 @@ fn place(
                 .collect()
         })
         .collect();
+    let files: HashSet<_> = locations
+        .iter()
+        .flatten()
+        .map(|target| target.file)
+        .collect();
+    let file_lines = files
+        .into_iter()
+        .filter_map(|file| {
+            use hunk_review_core::hunk::Block;
+            use hunk_review_core::session::FileView;
+
+            let FileView::Text { layout, .. } =
+                opened.load_file(session, &opened.files[file]).ok()?
+            else {
+                return None;
+            };
+            // Both columns include all lines, including context outside hunks.
+            let lines = match layout.blocks.last() {
+                Some(Block::Context { old, new } | Block::Change { old, new }) => {
+                    CommentFileLines {
+                        old: old.end,
+                        new: new.end,
+                    }
+                }
+                None => CommentFileLines { old: 0, new: 0 },
+            };
+            Some((file, lines))
+        })
+        .collect();
     Ok(Placed {
         placement,
         locations,
+        file_lines,
         anchors: Arc::new(anchors),
     })
 }
@@ -280,14 +316,6 @@ impl Review {
         self.comments.historical_task = None;
         self.comments.historical_failed = None;
         self.comments.historical_matches.clear();
-    }
-
-    pub(super) fn refresh_comment_section(&mut self, cx: &mut Context<Self>) {
-        if self.in_comment_section()
-            && let Some(threads) = self.comments.threads.clone()
-        {
-            self.refresh_comment_view(&threads, cx);
-        }
     }
 
     pub(super) fn retry_comment_placement(&mut self) {
@@ -471,6 +499,16 @@ impl Review {
             }
             targets.threads.push(resolved);
         }
+        for buried in targets.buried_by_file.values_mut() {
+            buried.sort_by_key(|&index| {
+                let thread = &self.threads()[index];
+                let range = thread.anchor.as_ref().map(|anchor| {
+                    let range = anchor.range();
+                    (range.start, range.end)
+                });
+                (&thread.path, range)
+            });
+        }
         targets
     }
 
@@ -513,8 +551,18 @@ impl Review {
                     None => None,
                 },
                 Some(FileState::Binary | FileState::Failed(_)) => return None,
-                _ if matches!(target.side, ColumnSide::Historical) => return None,
-                _ => None,
+                _ => {
+                    let lines = placed.file_lines.get(&target.file)?;
+                    let end = match target.side {
+                        ColumnSide::Old => lines.old,
+                        ColumnSide::New => lines.new,
+                        ColumnSide::Historical => return None,
+                    };
+                    if anchor.is_some_and(|anchor| anchor.range().start >= end) {
+                        return None;
+                    }
+                    None
+                }
             };
             Some(ResolvedTarget { target, row })
         };
@@ -564,7 +612,7 @@ impl Review {
             self.open_file(target.file, cx);
             self.comments.reveal = Some(Reveal {
                 thread,
-                target,
+                target: Some(target),
                 pending: true,
             });
             cx.notify();
@@ -588,7 +636,22 @@ impl Review {
         let State::Ready(ready) = &self.state else {
             return;
         };
-        let target = reveal.target;
+        let Some(target) = reveal.target else {
+            if self.comments.placed.is_some()
+                && let Some(index) = self
+                    .threads()
+                    .iter()
+                    .position(|thread| thread.id == reveal.thread.id)
+            {
+                self.comments.reveal = None;
+                self.open_thread(index, cx);
+            } else if self.comments.placement_failed.is_some()
+                || (self.timeline_failed && self.timeline.is_none())
+            {
+                self.comments.reveal = None;
+            }
+            return;
+        };
         let thread = &reveal.thread;
         let revealed = match ready.files.get(&target.file) {
             None | Some(FileState::Loading) => return,
@@ -656,41 +719,11 @@ impl Review {
     }
 
     pub(super) fn open_buried(&mut self, cx: &mut Context<Self>) {
-        let State::Ready(ready) = &self.state else {
-            return;
-        };
-        let Some(TabId::Pr(file)) = ready.active_tab() else {
-            return;
-        };
-        let Some(buried) = self.buried_in_file(cx) else {
-            return;
-        };
-        let hunk = self
-            .comment_hunk(ready, file, cx)
-            .and_then(|hunk| ready.progress[file].hunks.spans()?.get(hunk));
-        let preferred = hunk.and_then(|hunk| {
-            let placed = self.comments.placed.as_ref()?;
-            buried.iter().find(|&&index| {
-                let Some(anchor) = &self.threads()[index].anchor else {
-                    return false;
-                };
-                let anchor = anchor.range();
-                placed.locations[index]
-                    .iter()
-                    .filter(|target| target.file == file)
-                    .any(|target| {
-                        let (start, len) = match target.side {
-                            ColumnSide::Old => (hunk.old_start, hunk.old_len),
-                            ColumnSide::New => (hunk.new_start, hunk.new_len),
-                            ColumnSide::Historical => return false,
-                        };
-                        let start = start.saturating_sub(1);
-                        len > 0 && start < anchor.end && anchor.start < start.saturating_add(len)
-                    })
-            })
-        });
-        let index = preferred.or_else(|| buried.first()).copied();
-        if let Some(index) = index {
+        if let Some(index) = self
+            .buried_in_file(cx)
+            .and_then(|buried| buried.first())
+            .copied()
+        {
             self.open_thread(index, cx);
         }
     }

@@ -36,16 +36,25 @@ impl Fixture {
     }
 
     fn with_file_comment(file_only: bool) -> Self {
+        Self::build(file_only, false)
+    }
+
+    fn with_second_file() -> Self {
+        Self::build(false, true)
+    }
+
+    fn build(file_only: bool, second_file: bool) -> Self {
         let temp = TempDir::new();
         let root = &temp.0;
         git(root, &["init", "-b", "main"]);
         let commit = |parent: Option<&str>, line: &str, message: &str| {
-            fs::write(
-                root.join("file.txt"),
-                format!("context\n{line}\nkeep\ntrailing\n"),
-            )
-            .unwrap();
+            let text = format!("context\n{line}\nkeep\ntrailing\n");
+            fs::write(root.join("file.txt"), &text).unwrap();
             git(root, &["add", "file.txt"]);
+            if second_file {
+                fs::write(root.join("other.txt"), &text).unwrap();
+                git(root, &["add", "other.txt"]);
+            }
             let tree = git(root, &["write-tree"]);
             let mut args = vec!["commit-tree", &tree, "-m", message];
             if let Some(parent) = parent {
@@ -716,7 +725,7 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
             review.open_buried(cx);
             assert_eq!(
                 review.comments.section.as_ref().unwrap().thread.id,
-                "left-2"
+                "unavailable"
             );
         })
     });
@@ -845,7 +854,7 @@ fn same_version_reload_retries_comments_and_reconciles_the_open_comment(cx: &mut
 }
 
 #[gpui::test]
-fn buried_order_does_not_treat_unrelated_blob_lines_as_current_hunk_lines(cx: &mut TestAppContext) {
+fn buried_order_uses_path_and_line_instead_of_github_order(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
@@ -854,6 +863,9 @@ fn buried_order_does_not_treat_unrelated_blob_lines_as_current_hunk_lines(cx: &m
         review.update(cx, |review, cx| {
             let mut threads = review.comments.threads.as_ref().unwrap().as_ref().clone();
             threads.threads.swap(0, 2);
+            let later = threads.threads[0].anchor.as_mut().unwrap();
+            later.start = None;
+            later.end = 4;
             review.comments.threads = Some(Arc::new(threads));
             review.invalidate_comment_placement();
             review.sync_comment_placement(cx);
@@ -867,7 +879,7 @@ fn buried_order_does_not_treat_unrelated_blob_lines_as_current_hunk_lines(cx: &m
     cx.update(|_, cx| {
         assert_eq!(
             review.read(cx).comments.section.as_ref().unwrap().thread.id,
-            "unavailable"
+            "buried"
         )
     });
 }
@@ -1073,12 +1085,7 @@ fn visible_thread_can_be_opened_from_threads_without_a_timeline(cx: &mut TestApp
 
 #[gpui::test]
 fn navigation_preserves_reveal_until_the_file_changes(cx: &mut TestAppContext) {
-    let mut fixture = Fixture::new();
-    let opened = Arc::get_mut(&mut fixture.opened).unwrap();
-    let mut other = opened.files[0].clone();
-    other.raw.old_path = b"other.txt".to_vec();
-    other.raw.new_path = b"other.txt".to_vec();
-    opened.files.push(other);
+    let fixture = Fixture::with_second_file();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
     cx.run_until_parked();
@@ -1088,9 +1095,6 @@ fn navigation_preserves_reveal_until_the_file_changes(cx: &mut TestAppContext) {
     click(cx, "timeline-comment-3");
     assert!(cx.debug_bounds("comment-thread-panel").is_some());
     cx.simulate_keystrokes("j");
-    draw(cx);
-    assert!(cx.debug_bounds("comment-thread-panel").is_some());
-    cx.update(|_, cx| review.update(cx, |review, cx| review.select_tab(TabId::Pr(0), cx)));
     draw(cx);
     assert!(cx.debug_bounds("comment-thread-panel").is_some());
     cx.simulate_keystrokes("v");
@@ -1106,6 +1110,171 @@ fn navigation_preserves_reveal_until_the_file_changes(cx: &mut TestAppContext) {
             unreachable!()
         };
         assert_eq!(ready.active_tab(), Some(TabId::Pr(1)));
+    });
+}
+
+#[gpui::test]
+fn explicitly_selecting_the_current_file_or_hunk_closes_the_section(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+
+    click(cx, "comments-buried-pill");
+    assert!(cx.debug_bounds("since-comment").is_some());
+    cx.update(|_, cx| review.update(cx, |review, cx| review.select_tab(TabId::Pr(0), cx)));
+    draw(cx);
+    assert!(cx.debug_bounds("since-comment").is_none());
+
+    click(cx, "comments-buried-pill");
+    assert!(cx.debug_bounds("since-comment").is_some());
+    click(cx, "catchup-hunk-0-0");
+    assert!(cx.debug_bounds("since-comment").is_none());
+}
+
+#[gpui::test]
+fn unopened_file_anchors_agree_with_the_whole_loaded_diff(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_second_file();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = review.comments.threads.as_deref().unwrap().clone();
+            for (id, line) in [("context", 4), ("missing-line", 40)] {
+                let mut thread = threads.threads[3].clone();
+                thread.id = id.into();
+                thread.path = "other.txt".into();
+                let anchor = thread.anchor.as_mut().unwrap();
+                anchor.path = thread.path.clone();
+                anchor.start = None;
+                anchor.end = line;
+                threads.threads.push(thread);
+            }
+            review.comments.threads = Some(Arc::new(threads));
+            review.invalidate_comment_placement();
+            review.sync_comment_placement(cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            assert!(!ready.files.contains_key(&1));
+            assert_eq!(review.target(4, cx).unwrap().file, 1);
+            assert!(review.target(5, cx).is_none());
+            review.open_file(1, cx);
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let State::Ready(ready) = &review.state else {
+            unreachable!()
+        };
+        assert!(matches!(ready.files.get(&1), Some(FileState::Shown { .. })));
+        assert_eq!(review.target(4, cx).unwrap().file, 1);
+        assert!(review.target(5, cx).is_none());
+    });
+}
+
+#[gpui::test]
+fn refreshed_reveal_moves_to_the_new_target_and_notices_removal(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_second_file();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "timeline-comment-3");
+    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+
+    let page = fixture.temp.0.join("comments.json");
+    let text = fs::read_to_string(&page).unwrap();
+    let index = text.rfind(r#""path":"file.txt""#).unwrap();
+    let mut updated = text;
+    updated.replace_range(
+        index..index + r#""path":"file.txt""#.len(),
+        r#""path":"other.txt""#,
+    );
+    fs::write(&page, updated).unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let State::Ready(ready) = &review.state else {
+            unreachable!()
+        };
+        assert_eq!(ready.active_tab(), Some(TabId::Pr(1)));
+        assert_eq!(
+            review.comments.reveal.as_ref().unwrap().thread.path,
+            "other.txt"
+        );
+    });
+
+    fs::write(&page, r#"{"data":{"viewer":{"login":"viewer"},"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#).unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.reveal.is_none());
+        assert_eq!(
+            review.note.as_ref().unwrap().label.as_ref(),
+            t("comments.thread_removed")
+        );
+    });
+}
+
+#[gpui::test]
+fn changed_timeline_rebuilds_the_open_comment_history(cx: &mut TestAppContext) {
+    use hunk_review_core::timeline::TimelineEntry;
+
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.timeline.as_mut().unwrap().entries.retain(|entry| {
+            !matches!(entry, TimelineEntry::Commit(commit) if commit.sha == fixture.head)
+        });
+            review.open_comment_section(review.threads()[0].clone(), cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let content = review
+                .comments
+                .section
+                .as_ref()
+                .unwrap()
+                .content
+                .as_ref()
+                .unwrap();
+            assert!(content.history.commits.is_empty());
+            review.build_timeline(cx);
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let section = review.read(cx).comments.section.as_ref().unwrap();
+        assert_eq!(section.thread.id, "buried");
+        let commits = &section.content.as_ref().unwrap().history.commits;
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].sha, fixture.head);
     });
 }
 

@@ -289,16 +289,7 @@ impl Review {
         let find = |id: &str| threads.threads.iter().find(|thread| thread.id == id);
         if let Some(mut section) = self.comments.section.take() {
             if let Some(thread) = find(&section.thread.id) {
-                if section.thread.path == thread.path
-                    && section.thread.commit == thread.commit
-                    && section.thread.anchor == thread.anchor
-                    && section
-                        .thread
-                        .comments
-                        .first()
-                        .map(|comment| &comment.diff_hunk)
-                        == thread.comments.first().map(|comment| &comment.diff_hunk)
-                {
+                if same_anchor(&section.thread, thread) {
                     section.thread = thread.clone();
                     self.comments.section = Some(section);
                 } else if self.timeline.is_some() {
@@ -311,10 +302,30 @@ impl Review {
                 self.note = Some(BannerSpec::note(t("comments.thread_removed")));
             }
         }
-        self.comments.reveal = self.comments.reveal.take().and_then(|mut reveal| {
-            reveal.thread = find(&reveal.thread.id)?.clone();
-            Some(reveal)
-        });
+        if let Some(mut reveal) = self.comments.reveal.take() {
+            if let Some(thread) = find(&reveal.thread.id) {
+                if !same_anchor(&reveal.thread, thread) {
+                    reveal.target = None;
+                    reveal.pending = true;
+                }
+                reveal.thread = thread.clone();
+                self.comments.reveal = Some(reveal);
+            } else {
+                self.note = Some(BannerSpec::note(t("comments.thread_removed")));
+            }
+        }
+    }
+
+    pub(in crate::review) fn rebuild_comment_section(&mut self, cx: &mut Context<Self>) {
+        if let Some(section) = &self.comments.section {
+            let thread = self
+                .threads()
+                .iter()
+                .find(|thread| thread.id == section.thread.id)
+                .unwrap_or(&section.thread)
+                .clone();
+            self.open_comment_section(thread, cx);
+        }
     }
 
     pub(in crate::review) fn leave_comment_view(&mut self, cx: &mut Context<Self>) {
@@ -336,6 +347,14 @@ impl Review {
     pub(in crate::review) fn comment_section(&self, cx: &Context<Self>) -> Option<AnyElement> {
         Some(self.comments.section.as_ref()?.element(cx))
     }
+}
+
+fn same_anchor(previous: &Thread, current: &Thread) -> bool {
+    previous.path == current.path
+        && previous.commit == current.commit
+        && previous.anchor == current.anchor
+        && previous.comments.first().map(|comment| &comment.diff_hunk)
+            == current.comments.first().map(|comment| &comment.diff_hunk)
 }
 
 impl Section {

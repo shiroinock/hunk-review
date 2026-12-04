@@ -113,17 +113,19 @@ impl Review {
                 this.timeline_failed = result.is_err();
                 match result {
                     Ok(timeline) => {
-                        if this
+                        let changed = this
                             .timeline
                             .as_ref()
-                            .is_none_or(|previous| previous.entries != timeline.entries)
-                        {
+                            .is_none_or(|previous| previous.entries != timeline.entries);
+                        if changed {
                             this.refresh_comment_placement();
                         }
                         this.timeline = Some(timeline);
                         this.timeline_target = Some(target);
                         this.reconcile_pinned(cx);
-                        this.refresh_comment_section(cx);
+                        if changed {
+                            this.rebuild_comment_section(cx);
+                        }
                     }
                     Err(error) => {
                         if this.timeline_target.as_ref() != Some(&target) {
@@ -725,6 +727,7 @@ impl Review {
                         .id(gpui::SharedString::from(format!(
                             "catchup-hunk-{file}-{hunk}"
                         )))
+                        .debug_selector(move || format!("catchup-hunk-{file}-{hunk}"))
                         .role(gpui::Role::Button)
                         .cursor_pointer()
                         .flex()

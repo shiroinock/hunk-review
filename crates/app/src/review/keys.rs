@@ -607,13 +607,6 @@ impl Review {
         self.current_hunk(ready, file, cx).index().unwrap_or(0)
     }
 
-    pub(super) fn comment_hunk(&self, ready: &Ready, file: usize, cx: &App) -> Option<usize> {
-        match self.current_hunk(ready, file, cx) {
-            HunkPosition::In(hunk) => Some(hunk),
-            _ => None,
-        }
-    }
-
     fn navigate(&mut self, command: Command, cx: &mut Context<Self>) {
         let State::Ready(ready) = &self.state else {
             return;
@@ -646,14 +639,14 @@ impl Review {
                 if ready.scanning && next.is_none_or(|(next, _)| next != file) {
                     self.defer_navigation(command, cx);
                 } else if let Some((file, hunk)) = next {
-                    self.reveal_hunk(file, hunk, cx);
+                    self.navigate_to_hunk(file, hunk, cx);
                 }
             }
             Command::File(direction) => {
                 if let Some((file, _)) = current
                     && let Some(file) = adjacent(file, ready.opened.files.len(), direction)
                 {
-                    self.reveal_hunk(file, 0, cx);
+                    self.navigate_to_hunk(file, 0, cx);
                 }
             }
             Command::Unviewed => {
@@ -663,7 +656,7 @@ impl Review {
                     (0..ready.progress.len()).map(|i| ready.viewed(i)),
                     current.map(|(file, hunk)| (file, hunk.index())),
                 ) {
-                    self.reveal_hunk(file, hunk, cx);
+                    self.navigate_to_hunk(file, hunk, cx);
                 } else {
                     let note = if ready.progress.iter().any(|file| file.hunks.is_pending()) {
                         BannerSpec::failed()
@@ -723,6 +716,11 @@ impl Review {
     }
 
     pub(super) fn reveal_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
+        self.leave_comment_view(cx);
+        self.navigate_to_hunk(file, hunk, cx);
+    }
+
+    fn navigate_to_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
         let State::Ready(ready) = &mut self.state else {
             return;
         };
