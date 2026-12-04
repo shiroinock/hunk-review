@@ -120,6 +120,9 @@ impl Review {
                         if this.timeline_target.as_ref() != Some(&target) {
                             this.timeline = None;
                             this.timeline_target = None;
+                            // The new head's timeline is unknown: a pin from the old one
+                            // may name a commit that is no longer in the PR.
+                            this.reconcile_pinned(cx);
                         }
                         warn("review.timeline_error", &error);
                     }
