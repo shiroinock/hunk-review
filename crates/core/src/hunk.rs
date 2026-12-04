@@ -250,7 +250,7 @@ pub fn parse_patch(out: &[u8]) -> Result<Vec<PatchFile>> {
     Ok(files)
 }
 
-fn parse_hunk_header(line: &[u8]) -> Result<Hunk> {
+pub(crate) fn parse_hunk_header(line: &[u8]) -> Result<Hunk> {
     let text = std::str::from_utf8(line).unwrap_or("");
     let bad = || {
         t_args(
@@ -454,12 +454,16 @@ impl Text {
         &self.bytes[self.starts[i]..self.starts[i + 1]]
     }
 
-    /// Line `i` for showing: without `\n` or `\r\n`, invalid UTF-8 replaced.
-    pub fn line(&self, i: usize) -> String {
+    /// Line `i` without its line ending, as stored.
+    pub(crate) fn line_bytes(&self, i: usize) -> &[u8] {
         let raw = self.raw(i);
         let raw = raw.strip_suffix(b"\n").unwrap_or(raw);
-        let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
-        String::from_utf8_lossy(raw).into_owned()
+        raw.strip_suffix(b"\r").unwrap_or(raw)
+    }
+
+    /// Line `i` for showing: without `\n` or `\r\n`, invalid UTF-8 replaced.
+    pub fn line(&self, i: usize) -> String {
+        String::from_utf8_lossy(self.line_bytes(i)).into_owned()
     }
 
     /// Binary as hunk-review decides it: a NUL anywhere (`.gitattributes` is not read).

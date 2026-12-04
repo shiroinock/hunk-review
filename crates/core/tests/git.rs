@@ -1225,9 +1225,9 @@ fn cleanup_retires_only_expired_idle_pull_requests() {
         r#"
 test "$1 $2 $4 $5 $6 $7" = "pr view -R example.com/o/r --json state,closedAt" || exit 1
 case "$3" in
-  1|5|6|7|8|9) echo '{"state":"MERGED","closedAt":"2025-12-02T02:00:00+02:00"}' ;;
+  1|5|6|7|8|9|10) echo '{"state":"MERGED","closedAt":"2025-12-02T02:00:00+02:00"}' ;;
   2) echo '{"state":"CLOSED","closedAt":"2025-12-03T00:00:00Z"}' ;;
-  3) echo '{"state":"OPEN","closedAt":"2025-12-01T00:00:00Z"}' ;;
+  3|11) echo '{"state":"OPEN","closedAt":"2025-12-01T00:00:00Z"}' ;;
   4) echo '{"state":"MERGED","closedAt":null}' ;;
   *) exit 1 ;;
 esac
@@ -1236,6 +1236,10 @@ esac
     let head = &f.info.head_ref_oid;
     let base = &f.info.base_ref_oid;
     let worktree = |n| Repo::worktree_path(&f.dirs, &review_pr(n));
+    let comment_ref = |n| format!("refs/hunk-review/comments/pr-{n}/{head}");
+    for number in [1, 3, 7, 10, 11] {
+        fixture_git(&repo.git_dir, &["update-ref", &comment_ref(number), head]);
+    }
     fs::create_dir_all(worktree(1)).unwrap();
     let old = now - Duration::from_secs(2 * 86_400);
     for number in 1..=9 {
@@ -1254,6 +1258,8 @@ esac
             .set_modified(if number == 9 { now } else { old })
             .unwrap();
     }
+    // Both loose and packed comments refs qualify even without marks or a worktree.
+    fixture_git(&repo.git_dir, &["pack-refs", "--all"]);
     // 5 は窓で使用中、6 は印の lock が使用中。7 は worktree が無い古い PR。
     // 8 は今日付けた印、9 は今日使った PR に残っている古い印。
     let busy = File::open(worktree(5).with_extension("lock")).unwrap();
@@ -1294,6 +1300,13 @@ esac
     assert!(worktree(1).is_dir());
     assert_eq!(clean(&settings, false), planned);
     assert!(!worktree(1).exists());
+    for number in [1, 3, 7, 10, 11] {
+        assert_eq!(
+            repo.rev_parse(&runner, &git, &comment_ref(number))
+                .is_none(),
+            matches!(number, 1 | 7 | 10)
+        );
+    }
     for number in 1..=9 {
         let expires = matches!(number, 1 | 7);
         let file = mark_file(&f.dirs, number);
@@ -1307,13 +1320,49 @@ esac
 }
 
 #[test]
-fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
+fn cleanup_does_not_scan_a_cache_clone_while_it_is_being_created() {
     use std::fs::{self, File};
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     let f = fixture();
     let runner = Runner::new(&f.dirs).unwrap();
     let git = Git::new(&runner).unwrap();
+    let gh = cleanup_gh(&f, "exit 1");
+    let dir = Repo::path(&f.dirs, &review_pr(1));
+    fs::create_dir_all(&dir).unwrap();
+    let lock = File::create(dir.with_extension("git.lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let clean = || {
+        run(
+            &f.dirs,
+            &Cleanup {
+                unused_days: 0,
+                closed: true,
+            },
+            &runner,
+            &git,
+            Some(&gh),
+            RunOptions {
+                now: SystemTime::now(),
+                dry_run: false,
+            },
+            |_, _| panic!("Incomplete clone"),
+        )
+        .unwrap();
+    };
+    clean();
+    fs::remove_file(dir.join("HEAD")).unwrap();
+    lock.unlock().unwrap();
+    clean();
+}
+
+#[test]
+fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let (f, runner, git, repo) = mark_fixture();
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(21_000 * 86_400);
     let log = f._tmp.path().join("queries");
     let gh = cleanup_gh(
@@ -1323,7 +1372,14 @@ fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
             log.display()
         ),
     );
-    for number in 1..=24 {
+    // Comment-only OPEN PRs without a worktree lock must not use the mark query budget.
+    let head = &f.info.head_ref_oid;
+    for number in 25..=45 {
+        let reference = format!("refs/hunk-review/comments/pr-{number}/{head}");
+        fixture_git(&repo.git_dir, &["update-ref", &reference, head]);
+    }
+    // The oldest worktree (24) has no mark and still goes before worktree 23.
+    for number in 1..=23 {
         write(
             &f.dirs.state,
             &format!("marks/example.com/o/r/pr-{number}.json"),

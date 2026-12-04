@@ -221,6 +221,19 @@ impl Runner {
     /// Runs `command` and returns its standard output. A failure carries the label, the exit
     /// code and the end of standard error, with tokens masked.
     pub fn run(&self, command: &Command) -> Result<Vec<u8>> {
+        let output = self.run_output(command)?;
+        if !output.status.success() {
+            return Err(command_failure(
+                &command.label,
+                output.status,
+                &output.stderr,
+            ));
+        }
+        Ok(output.stdout)
+    }
+
+    /// Keep stdout available to protocols that return usable data alongside an error.
+    pub(crate) fn run_output(&self, command: &Command) -> Result<std::process::Output> {
         let mut child = self.process(command)?;
         child
             .stdin(if command.stdin.is_some() {
@@ -247,14 +260,7 @@ impl Runner {
             let _ = writer.join();
         }
         self.log(&command.label, output.status.code());
-        if !output.status.success() {
-            return Err(command_failure(
-                &command.label,
-                output.status,
-                &output.stderr,
-            ));
-        }
-        Ok(output.stdout)
+        Ok(output)
     }
 
     fn process(&self, command: &Command) -> Result<std::process::Command> {
@@ -403,7 +409,7 @@ impl Runner {
     }
 }
 
-fn command_failure(label: &str, status: ExitStatus, stderr: &[u8]) -> anyhow::Error {
+pub(crate) fn command_failure(label: &str, status: ExitStatus, stderr: &[u8]) -> anyhow::Error {
     let stderr = String::from_utf8_lossy(stderr);
     let mut tail: Vec<&str> = stderr.trim_end().lines().rev().take(6).collect();
     tail.reverse();
