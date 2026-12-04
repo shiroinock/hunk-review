@@ -122,8 +122,10 @@ impl DiffView {
                 let width = match diff {
                     Self::Unified(..) => width,
                     Self::Split(..) => (width - px(DIVIDER)) / 2.0,
+                };
+                if width <= px(0.0) {
+                    return;
                 }
-                .max(px(0.0));
                 let mut blocks = diff.blocks().borrow_mut();
                 if blocks.width != Some(width) {
                     blocks.width = Some(width);
@@ -1480,8 +1482,8 @@ impl Review {
             .collect()
     }
 
-    /// The selected file's diff, when it is shown (for --capture).
-    #[cfg(feature = "capture")]
+    /// The selected file's diff, when it is shown.
+    #[cfg(any(feature = "capture", test))]
     pub fn shown(&self) -> Option<DiffView> {
         let State::Ready(ready) = &self.state else {
             return None;

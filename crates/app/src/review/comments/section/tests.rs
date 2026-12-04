@@ -870,7 +870,8 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
         review.update(cx, |review, cx| {
             let section = review.comments.section.as_mut().unwrap();
             let history = &mut section.content.as_mut().unwrap().history;
-            history.commits[0].message = "A long commit subject for the narrow column ".repeat(4);
+            // Exercise wrapping while keeping the whole thread below the panel cap.
+            history.commits[0].message = "A long commit subject for the narrow column ".repeat(3);
             review.comments.block_revision += 1;
             cx.notify();
         });
@@ -880,7 +881,10 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
     assert!(history.size.height > px(lievre_gpui::core::line::body(text::SM)));
     let badge = cx.debug_bounds("comment-since-status").unwrap();
     let body = cx.debug_bounds("comment-messages").unwrap();
-    assert!(history.bottom() <= body.bottom() && badge.bottom() <= body.bottom());
+    assert!(
+        history.bottom() <= body.bottom() && badge.bottom() <= body.bottom(),
+        "history {history:?}, badge {badge:?}, body {body:?}"
+    );
     assert_thread_fits(
         cx,
         "comment-inline-buried",
@@ -997,6 +1001,98 @@ fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestApp
         let reveal = review.read(cx).comments.reveal.as_ref().unwrap();
         assert!(!reveal.pending);
         assert_eq!(reveal.target.unwrap().side, ColumnSide::New);
+    });
+}
+
+#[gpui::test]
+fn pending_reveal_cancels_when_its_file_is_no_longer_active(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_second_file();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.open_thread(3, cx);
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            let shown = ready.files.insert(0, FileState::Loading).unwrap();
+            review.finish_comment_reveal(cx);
+            assert!(review.comments.reveal.as_ref().unwrap().pending);
+
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            ready.files.insert(0, shown);
+            ready.tabs.push(1);
+            ready.selected = Some(1);
+            review.finish_comment_reveal(cx);
+            assert!(review.comments.reveal.is_none());
+            review.select_tab(TabId::Pr(0), cx);
+            assert!(review.comments.reveal.is_none());
+            review.open_thread(3, cx);
+        });
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+    assert!(cx.update(|_, cx| !review.read(cx).comments.reveal.as_ref().unwrap().pending));
+}
+
+#[gpui::test]
+fn pending_reveal_finishes_without_a_positive_diff_width(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.simulate_resize(size(px(super::super::super::LIST_WIDTH), px(900.0)));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let view = review.shown().unwrap();
+            let viewport = view.scroll(cx).0.borrow().base_handle.bounds().size.width;
+            assert!(viewport <= px(super::super::super::GUTTER), "{viewport}");
+            // Discard any width recorded before the simulated resize.
+            view.blocks().borrow_mut().width = None;
+            view.blocks().borrow_mut().installed_width = None;
+            review.open_thread(3, cx);
+            review.finish_comment_reveal(cx);
+            assert!(review.comments.reveal.as_ref().unwrap().pending);
+        });
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.comments.reveal.as_ref().unwrap().pending);
+        let view = review.shown().unwrap();
+        assert!(view.blocks().borrow().width.is_none());
+    });
+    cx.simulate_resize(size(px(950.0), px(900.0)));
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+}
+
+#[gpui::test]
+fn pending_reveal_accepts_installed_rows_while_the_width_changes(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    draw(cx);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let view = review.shown().unwrap();
+            let measured = view.blocks().borrow().installed_width.unwrap();
+            for advance in [px(4.0), px(8.0), px(12.0)] {
+                // Prepaint has reported a new width and the installed rows are from
+                // the preceding layout.
+                view.blocks().borrow_mut().width = Some(measured + advance);
+                review.open_thread(3, cx);
+                review.finish_comment_reveal(cx);
+                assert!(!review.comments.reveal.as_ref().unwrap().pending);
+                assert!(review.revealed_thread(cx).is_none());
+                assert_eq!(view.blocks().borrow().installed_width, Some(measured));
+            }
+        });
     });
 }
 

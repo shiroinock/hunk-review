@@ -5,6 +5,7 @@ use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, AppContext, AvailableSpace, Context, InteractiveElement, IntoElement,
     ParentElement, Pixels, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
@@ -59,7 +60,7 @@ enum SectionView {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct History {
     status: SinceStatus,
     target_path: Vec<u8>,
@@ -73,7 +74,7 @@ enum FallbackReason {
     ComparisonUnavailable,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Change {
     sha: String,
     message: String,
@@ -883,7 +884,6 @@ pub(super) fn thread_panel_height(
             "measure-comment-inline"
         })
         .w(width)
-        .font(mono(weight::REGULAR))
         .child(contents)
         .into_any_element()
         .layout_as_root(
@@ -914,6 +914,7 @@ fn thread_panel_element(
         .flex_none()
         .w_full()
         .min_w_0()
+        .when(inline, |panel| panel.font(mono(weight::REGULAR)))
         .bg(hsla(p.surface))
         .border_t_1()
         .border_color(hsla(p.border));

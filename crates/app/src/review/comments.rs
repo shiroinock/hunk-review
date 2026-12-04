@@ -1,4 +1,4 @@
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -48,6 +48,8 @@ pub(super) struct ReviewComments {
     section: Option<section::Section>,
     reveal: Option<Reveal>,
     block_revision: u64,
+    panel_heights: RefCell<blocks::PanelHeightCache>,
+    panel_typography: Option<blocks::PanelTypography>,
     expanded_resolved: HashSet<String>,
     resolving: HashMap<String, (u64, Task<()>)>,
     resolve_failed: Option<&'static str>,
@@ -102,6 +104,7 @@ struct Reveal {
     target: Option<Target>,
     comparison_hunk: Option<usize>,
     pending: bool,
+    waited_for_width: bool,
     placement_generation: Option<u64>,
 }
 
@@ -371,6 +374,10 @@ impl Review {
                 .any(|thread| thread.resolved && &thread.id == id)
         });
         self.refresh_comment_view(&threads, cx);
+        self.comments
+            .panel_heights
+            .get_mut()
+            .retain_threads(&threads.threads);
         self.comments.threads = Some(Arc::new(threads));
         if same_placement {
             self.update_placement_resolution_counts();
@@ -824,6 +831,7 @@ impl Review {
                 target: None,
                 comparison_hunk: None,
                 pending: true,
+                waited_for_width: false,
                 placement_generation: Some(self.comments.placement_generation),
             });
             if self.comments.placement_failed == Some(self.comments.retry_epoch) {
@@ -845,6 +853,7 @@ impl Review {
                 target: Some(target),
                 comparison_hunk,
                 pending: true,
+                waited_for_width: false,
                 placement_generation: None,
             });
             cx.notify();
@@ -887,12 +896,19 @@ impl Review {
             self.comments.reveal = None;
             return;
         }
-        if self.comment_placement_is_loading() {
-            return;
-        }
         let State::Ready(ready) = &self.state else {
             return;
         };
+        if reveal.pending
+            && let Some(target) = reveal.target
+            && ready.active_tab() != Some(TabId::Pr(target.file))
+        {
+            self.comments.reveal = None;
+            return;
+        }
+        if self.comment_placement_is_loading() {
+            return;
+        }
         let index = self
             .threads()
             .iter()
@@ -939,6 +955,7 @@ impl Review {
             let mut reveal = self.comments.reveal.take().unwrap();
             self.open_file(latest.file, cx);
             reveal.target = Some(latest);
+            reveal.waited_for_width = false;
             self.comments.reveal = Some(reveal);
             cx.notify();
             return;
@@ -948,11 +965,20 @@ impl Review {
             Some(FileState::Shown { view, .. }) => {
                 let rows = view.diff(cx).rows.len();
                 if let Some(destination) = destination {
-                    if destination.after.is_some()
-                        && (!view.blocks_have_measured_width()
-                            || !view.blocks_are_current(self.comments.block_revision))
-                    {
-                        return;
+                    if destination.after.is_some() && !reveal.waited_for_width {
+                        let blocks = view.blocks().borrow();
+                        let measured = blocks.revision == Some(self.comments.block_revision)
+                            && blocks.installed_width.is_some();
+                        if !measured && blocks.width.is_none() {
+                            // Allow the active diff one prepaint. A zero-width diff may never
+                            // supply a measurement, so schedule the retry independently.
+                            self.comments.reveal.as_mut().unwrap().waited_for_width = true;
+                            let review = cx.weak_entity();
+                            cx.defer(move |cx| {
+                                let _ = review.update(cx, |_, cx| cx.notify());
+                            });
+                            return;
+                        }
                     }
                     let scroll = view.scroll(cx);
                     let draw = |row: Option<usize>| {
