@@ -29,6 +29,7 @@
   "comments.cache_busy": "Cache busy. Comment version could not be kept",
   "comments.check_by_comparing": "Check by comparing",
   "comments.fetch_commit": "Could not fetch the comment version ({error})",
+  "comments.graphql_warning": "GitHub returned a warning while reading comments ({error})",
   "comments.invalid_blobs": "Unexpected reply while looking up comment blobs",
   "comments.invalid_commit": "Invalid comment version",
   "comments.invalid_cursor": "Invalid comment page cursor",

@@ -1320,13 +1320,49 @@ esac
 }
 
 #[test]
-fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
+fn cleanup_does_not_scan_a_cache_clone_while_it_is_being_created() {
     use std::fs::{self, File};
-    use std::time::{Duration, SystemTime};
+    use std::time::SystemTime;
 
     let f = fixture();
     let runner = Runner::new(&f.dirs).unwrap();
     let git = Git::new(&runner).unwrap();
+    let gh = cleanup_gh(&f, "exit 1");
+    let dir = Repo::path(&f.dirs, &review_pr(1));
+    fs::create_dir_all(&dir).unwrap();
+    let lock = File::create(dir.with_extension("git.lock")).unwrap();
+    lock.lock().unwrap();
+    fs::write(dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    let clean = || {
+        run(
+            &f.dirs,
+            &Cleanup {
+                unused_days: 0,
+                closed: true,
+            },
+            &runner,
+            &git,
+            Some(&gh),
+            RunOptions {
+                now: SystemTime::now(),
+                dry_run: false,
+            },
+            |_, _| panic!("Incomplete clone"),
+        )
+        .unwrap();
+    };
+    clean();
+    fs::remove_file(dir.join("HEAD")).unwrap();
+    lock.unlock().unwrap();
+    clean();
+}
+
+#[test]
+fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let (f, runner, git, repo) = mark_fixture();
     let now = SystemTime::UNIX_EPOCH + Duration::from_secs(21_000 * 86_400);
     let log = f._tmp.path().join("queries");
     let gh = cleanup_gh(
@@ -1336,6 +1372,12 @@ fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
             log.display()
         ),
     );
+    // Comment-only OPEN PRs without a worktree lock must not use the mark query budget.
+    let head = &f.info.head_ref_oid;
+    for number in 25..=45 {
+        let reference = format!("refs/hunk-review/comments/pr-{number}/{head}");
+        fixture_git(&repo.git_dir, &["update-ref", &reference, head]);
+    }
     for number in 1..=24 {
         write(
             &f.dirs.state,

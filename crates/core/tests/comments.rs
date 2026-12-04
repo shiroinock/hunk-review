@@ -96,17 +96,16 @@ fn reads_graphql_pages_and_keeps_root_first() {
         &[wire_comment(&fixture.base, 3, Value::Null, Value::Null)],
     );
     let third = wire_thread("NO-LINE", "LINE", Value::Null, &[]);
+    let unknown = wire_thread("UNKNOWN", "NEW_SUBJECT_TYPE", json!(3), &[]);
     let cursor = "opaque==";
     fs::write(
         root.join("page-one"),
         response(&[first], Some(cursor)).to_string(),
     )
     .unwrap();
-    fs::write(
-        root.join("page-two"),
-        response(&[second, third], None).to_string(),
-    )
-    .unwrap();
+    let mut partial = response(&[second, third, unknown], None);
+    partial["errors"] = json!([{"message":"Partial GitHub reply ghp_example_token"}]);
+    fs::write(root.join("page-two"), partial.to_string()).unwrap();
     let executable = root.join("gh");
     fs::write(
         &executable,
@@ -127,7 +126,7 @@ esac
 shift 6
 case "$#" in
   0) exec /bin/cat "${0%/*}/page-one" ;;
-  2) test "$1 $2" = "-f cursor=opaque=="; exec /bin/cat "${0%/*}/page-two" ;;
+  2) test "$1 $2" = "-f cursor=opaque=="; /bin/cat "${0%/*}/page-two"; exit 1 ;;
   *) exit 3 ;;
 esac
 "#,
@@ -143,14 +142,14 @@ esac
         runner: &runner,
         gh: &gh,
     };
-    assert_eq!(sink.threads(&pr()).unwrap().threads.len(), 3);
+    assert_eq!(sink.threads(&pr()).unwrap().threads.len(), 4);
     for (owner, repo) in [("2048", "true"), ("true", "2048")] {
         let pr = PrRef {
             owner: owner.into(),
             repo: repo.into(),
             ..pr()
         };
-        assert_eq!(sink.threads(&pr).unwrap().threads.len(), 3);
+        assert_eq!(sink.threads(&pr).unwrap().threads.len(), 4);
     }
     let review = fixture.review(&fixture.head);
     let threads = read(&sink, &pr(), &review, &mut HashSet::new()).unwrap();
@@ -170,7 +169,12 @@ esac
     assert!(threads.threads[1].resolved);
     assert_eq!(threads.threads[1].anchor, None);
     assert_eq!(threads.threads[2].anchor, None);
-    assert!(fs::read_to_string(log).unwrap().contains("LINE"));
+    assert_eq!(threads.threads[3].id, "UNKNOWN");
+    assert_eq!(threads.threads[3].anchor, None);
+    let log = fs::read_to_string(log).unwrap();
+    assert!(log.contains("LINE"));
+    assert!(log.contains("Partial GitHub reply ghp_\u{2026}"));
+    assert!(!log.contains("example_token"));
     for commit in [&fixture.base, &fixture.head] {
         assert_eq!(
             fixture
@@ -180,6 +184,47 @@ esac
             Some(commit)
         );
     }
+}
+
+#[test]
+fn line_threads_follow_renames_and_only_count_content_changes() {
+    let fixture = Fixture::new();
+    let right = thread(&fixture.head, Side::Right);
+    let check = |head: &str| {
+        since(
+            &right,
+            &fixture.timeline(head),
+            &fixture.review(head),
+            &fixture.base,
+        )
+        .unwrap()
+    };
+    git(&fixture.source, &["mv", "file.txt", "moved.txt"]);
+    git(&fixture.source, &["commit", "-m", "renamed"]);
+    let renamed = git(&fixture.source, &["rev-parse", "HEAD"]);
+    fixture.publish_head();
+    let untouched = check(&renamed);
+    assert_eq!(untouched.status, SinceStatus::Untouched);
+    assert!(untouched.commits.is_empty());
+
+    git(&fixture.source, &["mv", "moved.txt", "final.txt"]);
+    let renamed_and_changed = fixture.advance(
+        "final.txt",
+        "first\nedited\nthird\nfourth\n",
+        "renamed and edited",
+    );
+    let changed_again =
+        fixture.advance("final.txt", "first\nagain\nthird\nfourth\n", "edited again");
+    let changed = check(&changed_again);
+    assert_eq!(changed.status, SinceStatus::LinesChanged);
+    assert_eq!(
+        changed
+            .commits
+            .iter()
+            .map(|commit| &commit.sha)
+            .collect::<Vec<_>>(),
+        [&renamed_and_changed, &changed_again],
+    );
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {

@@ -5,11 +5,11 @@ use std::ops::Range;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-use crate::hunk::{Block, LineKind, Mode, Text, parse_hunk_header};
+use crate::hunk::{Block, FileChange, LineKind, Mode, Text, parse_hunk_header};
 use crate::i18n::{t, t_args};
 use crate::interdiff::{Review, map_range, map_range_with_deletions, overlaps};
 use crate::pr::{Gh, PrRef, is_oid};
-use crate::proc::{Command, Runner, redact};
+use crate::proc::{Command, Runner, command_failure, redact};
 use crate::session::{FileView, load_file};
 use crate::space::Commit;
 use crate::timeline::{Timeline, TimelineEntry};
@@ -137,7 +137,24 @@ impl ReviewSink for GhSink<'_> {
 
 impl GhSink<'_> {
     fn page(&self, command: &Command) -> Result<Page> {
-        let page = parse_page(&self.runner.run(command)?)?;
+        let output = self.runner.run_output(command)?;
+        let parsed = parse_page(&output.stdout);
+        if !output.status.success() && !parsed.as_ref().is_ok_and(|page| !page.errors.is_empty()) {
+            return Err(command_failure(
+                &command.label,
+                output.status,
+                &output.stderr,
+            ));
+        }
+        let page = parsed?;
+        for error in &page.errors {
+            let message = error.get("message").and_then(serde_json::Value::as_str);
+            let message = message.map_or_else(|| error.to_string(), str::to_owned);
+            self.runner.warn(&redact(&t_args(
+                "comments.graphql_warning",
+                &[("error", &message)],
+            )));
+        }
         for id in &page.truncated {
             self.runner
                 .warn(&redact(&t_args("comments.truncated", &[("id", id)])));
@@ -219,8 +236,9 @@ struct WireThread {
 #[derive(Deserialize, PartialEq)]
 #[serde(rename_all = "UPPERCASE")]
 enum SubjectType {
-    File,
     Line,
+    #[serde(other)]
+    File,
 }
 
 /// One decoded page. The caller can log the thread IDs that exceeded the comment limit.
@@ -229,6 +247,7 @@ pub struct Page {
     pub threads: Threads,
     pub next: Option<String>,
     pub truncated: Vec<String>,
+    pub errors: Vec<serde_json::Value>,
 }
 
 pub fn parse_page(json: &[u8]) -> Result<Page> {
@@ -255,7 +274,6 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
     }
 
     let response: Response = serde_json::from_slice(json).context(t("comments.invalid_reply"))?;
-    ensure!(response.errors.is_empty(), t("comments.invalid_reply"));
     let data = response.data.context(t("comments.invalid_reply"))?;
     let Connection { page_info, nodes } = data.repository.pull_request.review_threads;
     let next = if page_info.has_next_page {
@@ -320,6 +338,7 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
         },
         next,
         truncated,
+        errors: response.errors,
     })
 }
 
@@ -714,23 +733,30 @@ pub fn since(
         vec![range]
     };
     if let Some(history) = history {
-        let mut by_commit = HashMap::from([(original, ranges)]);
+        let mut by_commit = HashMap::from([(original, (path.to_vec(), ranges))]);
         for (commit, parent) in &history {
-            let Some(ranges) = by_commit.get(parent.as_str()) else {
+            let Some((path, ranges)) = by_commit.get(parent.as_str()) else {
                 continue;
             };
             let diff = review
                 .repo
                 .diff(review.runner, review.git, parent, &commit.sha)?;
-            let Some(file) = diff
-                .iter()
-                .find(|file| file.raw.old_path == path || file.raw.path() == path)
-            else {
-                by_commit.insert(commit.sha.as_str(), ranges.clone());
+            let Some(file) = change_at_path(&diff, path) else {
+                by_commit.insert(commit.sha.as_str(), (path.clone(), ranges.clone()));
                 continue;
             };
-            if file.raw.path() != path || !file.raw.has_new() {
+            if !file.raw.has_new() {
                 result.commits.push(commit.clone());
+                continue;
+            }
+            if file.raw.has_old()
+                && file.raw.new_path != *path
+                && file.raw.old_oid == file.raw.new_oid
+            {
+                by_commit.insert(
+                    commit.sha.as_str(),
+                    (file.raw.new_path.clone(), ranges.clone()),
+                );
                 continue;
             }
             let FileView::Text { layout, .. } =
@@ -751,7 +777,7 @@ pub fn since(
                 .flat_map(|range| map_range(&layout, range))
                 .collect();
             if !mapped.is_empty() {
-                by_commit.insert(commit.sha.as_str(), mapped);
+                by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), mapped));
             }
         }
         if !result.commits.is_empty() {
@@ -775,6 +801,12 @@ pub fn since(
         }
     }
     Ok(result)
+}
+
+fn change_at_path<'a>(diff: &'a [FileChange], path: &[u8]) -> Option<&'a FileChange> {
+    diff.iter()
+        .find(|file| file.raw.has_old() && file.raw.old_path == path)
+        .or_else(|| diff.iter().find(|file| file.raw.path() == path))
 }
 
 /// Use the first parent descending from the anchor for each commit. Keep the
@@ -882,20 +914,12 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
             }
         }
     }
-    let (reference, original) = match &thread.anchor {
-        Some(anchor) if anchor.side == Side::Left => {
-            let reference = rows.iter().rfind(|row| row.new.is_some());
-            (
-                reference,
-                reference
-                    .and_then(|row| row.new)
-                    .map_or(new_start, |line| line as usize),
-            )
-        }
-        anchor => (
-            rows.last(),
-            anchor.as_ref().map_or(0, |anchor| anchor.end as usize),
-        ),
+    let reference = rows.iter().rfind(|row| row.new.is_some());
+    let original = match &thread.anchor {
+        Some(anchor) if anchor.side == Side::Left => reference
+            .and_then(|row| row.new)
+            .map_or(new_start, |line| line as usize),
+        anchor => anchor.as_ref().map_or(0, |anchor| anchor.end as usize),
     };
     let right_line = reference
         .and_then(|last| {
@@ -910,6 +934,27 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_the_old_path_when_two_renames_share_a_name() {
+        use crate::hunk::{RawEntry, Status};
+
+        let rename = |old: &[u8], new: &[u8]| FileChange {
+            raw: RawEntry {
+                status: Status::Renamed(100),
+                old_mode: Mode(0o100644),
+                new_mode: Mode(0o100644),
+                old_oid: String::new(),
+                new_oid: String::new(),
+                old_path: old.to_vec(),
+                new_path: new.to_vec(),
+            },
+            hunks: Vec::new(),
+            binary: false,
+        };
+        let diff = [rename(b"b", b"a"), rename(b"a", b"c")];
+        assert_eq!(change_at_path(&diff, b"a").unwrap().raw.path(), b"c");
+    }
 
     #[test]
     fn rejects_graphql_errors_and_missing_cursors() {
@@ -956,7 +1001,7 @@ mod tests {
 
     #[test]
     fn left_fallback_matches_new_side_text_near_its_new_line() {
-        let thread = Thread {
+        let mut thread = Thread {
             id: "thread".into(),
             path: "file".into(),
             anchor: Some(CommentAnchor {
@@ -981,5 +1026,7 @@ mod tests {
         assert_eq!(fallback_rows(&thread, &text).right_line, 4);
         let no_match = Text::new(b"a\nb\nc\nd\ne\n".to_vec());
         assert_eq!(fallback_rows(&thread, &no_match).right_line, 3);
+        thread.anchor.as_mut().unwrap().side = Side::Right;
+        assert_eq!(fallback_rows(&thread, &text).right_line, 8);
     }
 }
