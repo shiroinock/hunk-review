@@ -125,6 +125,7 @@ fn first_commit(
                 .args([
                     "rev-list",
                     "--reverse",
+                    "--topo-order",
                     "--no-commit-header",
                     "--encoding=UTF-8",
                     "--format=%H%x00%s",
