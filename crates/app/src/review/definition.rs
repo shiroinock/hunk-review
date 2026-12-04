@@ -700,7 +700,7 @@ impl Review {
         }
         let active_tab = ready.active_tab();
         let in_section = self.in_comment_section();
-        if !in_section && matches!(active_tab, Some(TabId::Pr(_))) {
+        if !in_section && self.has_openable_comment(cx) {
             bar = bar.end(
                 div()
                     .id("status-open-buried")

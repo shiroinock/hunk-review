@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::prelude::FluentBuilder;
@@ -6,7 +6,9 @@ use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Task, div, px,
 };
-use hunk_review_core::comments::{self, GhSink, Placement, Side, Thread, Threads, TimelineRow};
+use hunk_review_core::comments::{
+    self, AnchorBlobs, GhSink, Placement, Side, Thread, Threads, TimelineRow,
+};
 use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::proc::redact;
 use hunk_review_core::session::Opened;
@@ -27,8 +29,10 @@ pub(super) struct ReviewComments {
     unavailable: bool,
     placement_generation: u64,
     placement_task: Option<Task<()>>,
-    placed_for: Option<(u64, Option<(usize, String)>)>,
+    placement_started: bool,
     placed: Option<Placed>,
+    historical_task: Option<Task<()>>,
+    historical_matches: HashMap<usize, HashMap<String, Vec<bool>>>,
     section: Option<section::Section>,
     reveal: Option<Reveal>,
 }
@@ -36,7 +40,7 @@ pub(super) struct ReviewComments {
 struct Placed {
     placement: Placement,
     locations: Vec<Vec<Target>>,
-    comparison: Option<(usize, String)>,
+    anchors: Arc<AnchorBlobs>,
 }
 
 #[derive(Clone, Copy)]
@@ -78,7 +82,6 @@ fn place(
     timeline: &hunk_review_core::timeline::Timeline,
     opened: &Opened,
     session: &super::Session,
-    comparison: Option<(usize, &str)>,
 ) -> anyhow::Result<Placed> {
     let paths: HashSet<_> = threads
         .threads
@@ -104,13 +107,10 @@ fn place(
         if raw.has_old() {
             add(&opened.merge_base, &raw.old_path, ColumnSide::Old);
         }
-        if let Some((_, version)) = comparison.filter(|(index, _)| *index == file) {
-            add(version, raw.path(), ColumnSide::Historical);
-        }
     }
     let url = opened.pr.https_url();
     let review = opened.interdiff(session, &url);
-    let placement = comments::place(
+    let (placement, anchors) = comments::place_with_anchors(
         threads,
         timeline,
         &review,
@@ -132,7 +132,7 @@ fn place(
     Ok(Placed {
         placement,
         locations,
-        comparison: comparison.map(|(file, version)| (file, version.to_owned())),
+        anchors: Arc::new(anchors),
     })
 }
 
@@ -186,39 +186,34 @@ impl Review {
     pub(super) fn invalidate_comment_placement(&mut self) {
         self.comments.placement_generation += 1;
         self.comments.placement_task = None;
-        self.comments.placed_for = None;
+        self.comments.placement_started = false;
         self.comments.placed = None;
+        self.comments.historical_task = None;
+        self.comments.historical_matches.clear();
     }
 
     pub(super) fn sync_comment_placement(&mut self, cx: &mut Context<Self>) {
+        if self.comments.placed.is_some() {
+            self.sync_historical_comments(cx);
+            return;
+        }
         let (State::Ready(ready), Some(threads), Some(timeline)) =
             (&self.state, &self.comments.threads, &self.timeline)
         else {
             return;
         };
-        let comparison = self
-            .comment_comparison()
-            .map(|(file, sha)| (file, sha.to_owned()));
-        let key = (self.generation, comparison);
-        if self.comments.placed_for.as_ref() == Some(&key) {
+        if self.comments.placement_started {
             return;
         }
-        self.comments.placement_generation += 1;
-        self.comments.placed_for = Some(key.clone());
+        self.comments.placement_started = true;
         let generation = self.comments.placement_generation;
         let opened = ready.opened.clone();
         let session = self.session.clone();
         let threads = threads.clone();
         let timeline = timeline.clone();
-        let task = cx.background_executor().spawn(async move {
-            place(
-                &threads,
-                &timeline,
-                &opened,
-                &session,
-                key.1.as_ref().map(|(file, sha)| (*file, sha.as_str())),
-            )
-        });
+        let task = cx
+            .background_executor()
+            .spawn(async move { place(&threads, &timeline, &opened, &session) });
         self.comments.placement_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -234,6 +229,55 @@ impl Review {
                         warn_comments(&this.session, &error);
                     }
                 }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn sync_historical_comments(&mut self, cx: &mut Context<Self>) {
+        let (State::Ready(ready), Some(placed), Some((file, sha))) = (
+            &self.state,
+            &self.comments.placed,
+            self.comment_comparison(),
+        ) else {
+            return;
+        };
+        if self.comments.historical_task.is_some()
+            || self
+                .comments
+                .historical_matches
+                .get(&file)
+                .is_some_and(|versions| versions.contains_key(sha))
+        {
+            return;
+        }
+        let opened = ready.opened.clone();
+        let session = self.session.clone();
+        let anchors = placed.anchors.clone();
+        let sha = sha.to_owned();
+        let version = sha.clone();
+        let generation = self.comments.placement_generation;
+        let task = cx.background_executor().spawn(async move {
+            let url = opened.pr.https_url();
+            let review = opened.interdiff(&session, &url);
+            anchors.column_matches(&review, &version, opened.files[file].raw.path())
+        });
+        self.comments.historical_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.comments.placement_generation != generation {
+                    return;
+                }
+                this.comments.historical_task = None;
+                let matches = result.unwrap_or_else(|error| {
+                    warn_comments(&this.session, &error);
+                    Vec::new()
+                });
+                this.comments
+                    .historical_matches
+                    .entry(file)
+                    .or_default()
+                    .insert(sha, matches);
                 cx.notify();
             });
         }));
@@ -264,34 +308,43 @@ impl Review {
     }
 
     fn target(&self, index: usize, cx: &App) -> Option<Target> {
-        let anchor = self.threads().get(index)?.anchor.as_ref()?;
+        let anchor = self.threads().get(index)?.anchor.as_ref();
         let State::Ready(ready) = &self.state else {
             return None;
         };
         let placed = self.comments.placed.as_ref()?;
+        let historical = self.comment_comparison().and_then(|(file, sha)| {
+            self.comments
+                .historical_matches
+                .get(&file)?
+                .get(sha)?
+                .get(index)
+                .copied()
+                .filter(|matches| *matches)
+                .map(|_| Target {
+                    file,
+                    side: ColumnSide::Historical,
+                })
+        });
         let targets = placed.locations.get(index)?;
-        let comparison = placed
-            .comparison
-            .as_ref()
-            .map(|(file, sha)| (*file, sha.as_str()));
+        let buried = placed.placement.threads.get(index)?.buried;
         let matches = |target: Target| match ready.files.get(&target.file) {
-            Some(FileState::Shown { view, .. }) => {
-                self.anchor_row(view, target, anchor.end, cx).is_some()
-            }
+            Some(FileState::Shown { view, .. }) => anchor.is_none_or(|anchor| {
+                self.anchor_row(view, target, anchor.range().start + 1, cx)
+                    .is_some()
+            }),
             Some(FileState::Binary | FileState::Failed(_)) => false,
             _ => !matches!(target.side, ColumnSide::Historical),
         };
-        let preferred = match anchor.side {
-            Side::Left => ColumnSide::Old,
-            Side::Right => ColumnSide::New,
+        let preferred = match anchor.map(|anchor| anchor.side) {
+            Some(Side::Left) => ColumnSide::Old,
+            _ => ColumnSide::New,
         };
         targets
             .iter()
             .copied()
-            .filter(|target| {
-                !matches!(target.side, ColumnSide::Historical)
-                    || comparison == self.comment_comparison()
-            })
+            .filter(|_| !buried)
+            .chain(historical)
             .filter(|target| matches(*target))
             .min_by_key(|target| match (target.side, preferred) {
                 (ColumnSide::Old, ColumnSide::Old) | (ColumnSide::New, ColumnSide::New) => 0,
@@ -342,18 +395,21 @@ impl Review {
         };
         let target = reveal.target;
         let thread = &reveal.thread;
-        let row = match ready.files.get(&target.file) {
+        let revealed = match ready.files.get(&target.file) {
             None | Some(FileState::Loading) => return,
-            Some(FileState::Shown { view, .. }) => thread.anchor.as_ref().and_then(|anchor| {
-                let row = self.anchor_row(view, target, anchor.end, cx)?;
-                let drawn = view.drawn_row(row, cx)?;
-                view.scroll(cx)
-                    .scroll_to_item_strict(drawn, gpui::ScrollStrategy::Top);
-                Some(row)
+            Some(FileState::Shown { view, .. }) => thread.anchor.as_ref().is_none_or(|anchor| {
+                let drawn = self
+                    .anchor_row(view, target, anchor.range().start + 1, cx)
+                    .and_then(|row| view.drawn_row(row, cx));
+                if let Some(drawn) = drawn {
+                    view.scroll(cx)
+                        .scroll_to_item_strict(drawn, gpui::ScrollStrategy::Top);
+                }
+                drawn.is_some()
             }),
-            _ => None,
+            _ => false,
         };
-        if row.is_some() {
+        if revealed {
             if let Some(reveal) = &mut self.comments.reveal {
                 reveal.pending = false;
             }
@@ -371,27 +427,39 @@ impl Review {
         Some(section::thread_panel(&reveal.thread, None, cx))
     }
 
-    fn buried_in_file(&self, cx: &App) -> Vec<usize> {
+    fn threads_in_file(&self) -> impl Iterator<Item = (usize, &Thread)> {
         let State::Ready(ready) = &self.state else {
-            return Vec::new();
+            return None.into_iter().flatten();
         };
         let Some(TabId::Pr(file)) = ready.active_tab() else {
-            return Vec::new();
+            return None.into_iter().flatten();
         };
-        if self.comments.placed.is_none() {
-            return Vec::new();
-        }
         let change = &ready.opened.files[file].raw;
-        self.threads()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, thread)| {
-                let path = thread.path.as_bytes();
-                (self.target(index, cx).is_none()
-                    && (change.path() == path || change.old_path == path))
-                    .then_some(index)
+        self.comments
+            .placed
+            .as_ref()
+            .map(|_| {
+                self.threads()
+                    .iter()
+                    .enumerate()
+                    .filter(move |(_, thread)| {
+                        let path = thread.path.as_bytes();
+                        change.path() == path || change.old_path == path
+                    })
             })
+            .into_iter()
+            .flatten()
+    }
+
+    fn buried_in_file(&self, cx: &App) -> Vec<usize> {
+        self.threads_in_file()
+            .filter_map(|(index, _)| self.target(index, cx).is_none().then_some(index))
             .collect()
+    }
+
+    pub(super) fn has_openable_comment(&self, cx: &App) -> bool {
+        self.threads_in_file()
+            .any(|(index, thread)| thread.anchor.is_none() || self.target(index, cx).is_none())
     }
 
     pub(super) fn open_buried(&mut self, cx: &mut Context<Self>) {
@@ -421,6 +489,13 @@ impl Review {
         });
         if let Some(&index) = preferred.or_else(|| buried.first()) {
             self.open_thread(index, cx);
+            return;
+        }
+        let file_thread = self
+            .threads_in_file()
+            .find_map(|(_, thread)| thread.anchor.is_none().then(|| thread.clone()));
+        if let Some(thread) = file_thread {
+            self.open_comment_section(thread, cx);
         }
     }
 

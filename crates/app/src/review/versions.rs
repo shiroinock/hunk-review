@@ -623,7 +623,8 @@ impl Review {
 
     pub(super) fn hunks_panel(&self, ready: &Ready, cx: &Context<Self>) -> Option<AnyElement> {
         let threads = self.threads_group(cx);
-        if self.timeline.is_none() && threads.is_none() {
+        let marks = ready.marks.as_ref().filter(|_| self.timeline.is_some());
+        if marks.is_none() && threads.is_none() {
             return None;
         }
         let palette = *cx.palette();
@@ -632,13 +633,14 @@ impl Review {
         let mut never: Vec<gpui::AnyElement> = Vec::new();
         let mut notes: Vec<gpui::AnyElement> = Vec::new();
         let mut viewed = 0;
-        for (file, change) in ready
-            .opened
-            .files
-            .iter()
-            .enumerate()
-            .filter(|_| ready.marks.is_some())
-        {
+        for (marks, (file, change)) in marks.into_iter().flat_map(|marks| {
+            ready
+                .opened
+                .files
+                .iter()
+                .enumerate()
+                .map(move |file| (marks, file))
+        }) {
             let path = change.path();
             let states = ready.catchup.get(&file);
             if matches!(states, Some(FileCatchup::CannotClassify)) {
@@ -668,12 +670,7 @@ impl Review {
             let Some(spans) = ready.progress[file].hunks.spans() else {
                 continue;
             };
-            if states.is_none()
-                && ready
-                    .marks
-                    .as_ref()
-                    .is_some_and(|marks| marks.has_path(&path))
-            {
+            if states.is_none() && marks.has_path(&path) {
                 continue;
             }
             for (hunk, span) in spans.iter().enumerate() {
@@ -761,8 +758,10 @@ impl Review {
                 .border_b_1()
                 .border_color(hsla(palette.border))
                 .text_size(px(text::SM))
-                .child(
+                .children(marks.map(|_| {
                     div()
+                        .id("hunks-at-heading")
+                        .debug_selector(|| "hunks-at-heading".into())
                         .flex()
                         .items_center()
                         .justify_between()
@@ -775,8 +774,8 @@ impl Review {
                         .child(Badge::new(t_args(
                             "review.hunks_viewed",
                             &[("count", &viewed)],
-                        ))),
-                )
+                        )))
+                }))
                 .child(
                     div()
                         .id(("catchup-rows", generation as usize))

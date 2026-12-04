@@ -216,6 +216,7 @@ impl Review {
         let session = self.session.clone();
         let now = opened.shown_head().to_owned();
         let generation = self.generation;
+        self.comments.reveal = None;
         self.clear_all_hover(cx);
         self.clear_note(cx);
         self.deferred_navigation = None;
@@ -291,7 +292,7 @@ impl Section {
                     .thread
                     .anchor
                     .as_ref()
-                    .and_then(|anchor| diff.row_of_old(anchor.end))
+                    .and_then(|anchor| diff.row_of_old(anchor.range().start + 1))
                     .unwrap_or(0);
                 let view = cx.new(|cx| {
                     let mut view = SplitDiff::new(diff, cx);
@@ -523,9 +524,13 @@ fn section_diff(
 }
 
 fn snippet_offsets(rows: &Fallback) -> (usize, usize) {
+    let reference = rows
+        .reference_index()
+        .unwrap_or_else(|| rows.rows.len().saturating_sub(1));
+    let right = rows.right_line.saturating_sub(1);
     (
-        rows.right_line.saturating_sub(rows.rows.len()),
-        rows.rows.len().saturating_sub(rows.right_line),
+        right.saturating_sub(reference),
+        reference.saturating_sub(right),
     )
 }
 

@@ -453,6 +453,39 @@ pub struct Placement {
 
 type Column<'a> = (&'a str, &'a [u8]);
 
+/// Anchor blobs in thread order, reusable while only the comparison column changes.
+pub struct AnchorBlobs(Vec<Option<(Vec<u8>, String)>>);
+
+impl AnchorBlobs {
+    /// Look up only the newly displayed column. No anchor versions are resolved here.
+    pub fn column_matches(
+        &self,
+        review: &Review<'_>,
+        version: &str,
+        path: &[u8],
+    ) -> Result<Vec<bool>> {
+        let column = (version, path);
+        if !self
+            .0
+            .iter()
+            .flatten()
+            .any(|(anchor_path, _)| anchor_path == path)
+        {
+            return Ok(vec![false; self.0.len()]);
+        }
+        let blobs = blob_ids(review, std::iter::once(column))?;
+        Ok(self
+            .0
+            .iter()
+            .map(|anchor| {
+                anchor.as_ref().is_some_and(|(anchor_path, oid)| {
+                    anchor_path == path && blobs.get(&column) == Some(oid)
+                })
+            })
+            .collect())
+    }
+}
+
 /// Locate threads at the displayed version. Pass the PR base OID from `Opened::info`,
 /// and the actual version and path for each displayed side of the diff.
 pub fn place(
@@ -462,6 +495,17 @@ pub fn place(
     base: &str,
     columns: &[(&str, &[u8])],
 ) -> Result<Placement> {
+    place_with_anchors(threads, timeline, review, base, columns).map(|(placement, _)| placement)
+}
+
+/// Locate threads and retain the anchor blobs for additional columns.
+pub fn place_with_anchors(
+    threads: &Threads,
+    timeline: &Timeline,
+    review: &Review<'_>,
+    base: &str,
+    columns: &[(&str, &[u8])],
+) -> Result<(Placement, AnchorBlobs)> {
     let mut commits = HashMap::new();
     let mut bases = HashMap::new();
     let mut placed = Vec::with_capacity(threads.threads.len());
@@ -565,26 +609,38 @@ pub fn place(
                     column.1 == path && anchor.is_some_and(|oid| blobs.get(column) == Some(oid))
                 })
                 .collect();
-            (columns, fallback.map(|(version, _)| version.to_owned()))
+            (
+                columns,
+                fallback.map(|(version, _)| version.to_owned()),
+                anchor.map(|oid| (path.to_vec(), oid.clone())),
+            )
         })
         .collect();
-    for (placed, (columns, fallback)) in placed.iter_mut().zip(visibility) {
-        placed.columns = columns;
-        placed.buried = !placed.columns.contains(&true);
-        if let Some(fallback) = fallback {
-            placed.anchor_version = Some(fallback);
-        }
-    }
+    let anchors = placed
+        .iter_mut()
+        .zip(visibility)
+        .map(|(placed, (columns, fallback, anchor))| {
+            placed.columns = columns;
+            placed.buried = !placed.columns.contains(&true);
+            if let Some(fallback) = fallback {
+                placed.anchor_version = Some(fallback);
+            }
+            anchor
+        })
+        .collect();
     let resolved = threads
         .threads
         .iter()
         .filter(|thread| thread.resolved)
         .count();
-    Ok(Placement {
-        threads: placed,
-        unresolved: threads.threads.len() - resolved,
-        resolved,
-    })
+    Ok((
+        Placement {
+            threads: placed,
+            unresolved: threads.threads.len() - resolved,
+            resolved,
+        },
+        AnchorBlobs(anchors),
+    ))
 }
 
 fn merge_base(review: &Review<'_>, base: &str, commit: &str) -> Option<String> {
@@ -996,6 +1052,17 @@ pub struct Fallback {
     pub right_line: usize,
 }
 
+impl Fallback {
+    /// The snippet row used to find the corresponding line in T.
+    pub fn reference_index(&self) -> Option<usize> {
+        reference_index(&self.rows)
+    }
+}
+
+fn reference_index(rows: &[FallbackRow]) -> Option<usize> {
+    rows.iter().rposition(|row| row.new.is_some())
+}
+
 pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
     let mut rows = Vec::new();
     let mut new_start = 0;
@@ -1026,7 +1093,7 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
             }
         }
     }
-    let reference = rows.iter().rfind(|row| row.new.is_some());
+    let reference = reference_index(&rows).map(|index| &rows[index]);
     let original = match &thread.anchor {
         Some(anchor) if anchor.side == Side::Left => reference
             .and_then(|row| row.new)

@@ -6,7 +6,7 @@ use std::process::Command;
 
 use hunk_review_core::comments::{
     Comment, CommentAnchor, GhSink, ReviewSink, Side, SinceStatus, Thread, Threads, TimelineRow,
-    place, read, retain_commits, since,
+    place, place_with_anchors, read, retain_commits, since,
 };
 use hunk_review_core::config::Dirs;
 use hunk_review_core::hunk::LineKind;
@@ -709,7 +709,7 @@ fn file_thread_on_a_deleted_path_uses_the_old_side() {
     let later = fixture.advance("other.rs", "fn other() {}\n", "unrelated");
     let review = fixture.review(&later);
     let timeline = fixture.timeline(&later);
-    let placed = place(
+    let (placed, anchors) = place_with_anchors(
         &threads(vec![file.clone()]),
         &timeline,
         &review,
@@ -719,6 +719,22 @@ fn file_thread_on_a_deleted_path_uses_the_old_side() {
     .unwrap();
     assert_eq!(placed.threads[0].columns, [true, false]);
     assert!(!placed.threads[0].buried);
+    assert_eq!(
+        anchors
+            .column_matches(&review, &fixture.base, b"old.rs")
+            .unwrap(),
+        [true]
+    );
+    assert_eq!(
+        anchors.column_matches(&review, &later, b"old.rs").unwrap(),
+        [false]
+    );
+    assert_eq!(
+        anchors
+            .column_matches(&review, &later, b"other.rs")
+            .unwrap(),
+        [false]
+    );
     assert_eq!(
         placed.threads[0].anchor_version.as_deref(),
         Some(fixture.base.as_str())
