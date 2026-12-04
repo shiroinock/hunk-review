@@ -99,15 +99,17 @@ fn reads_graphql_pages_and_keeps_root_first() {
     let third = wire_thread("NO-LINE", "LINE", Value::Null, &[]);
     let unknown = wire_thread("UNKNOWN", "NEW_SUBJECT_TYPE", json!(3), &[]);
     let cursor = "opaque==";
-    fs::write(
-        root.join("page-one"),
-        response(&[first], Some(cursor)).to_string(),
-    )
-    .unwrap();
+    let repeated_error = "Partial GitHub reply ghp_example_token";
+    let mut first_page = response(&[first], Some(cursor));
+    first_page["errors"] = json!([{"message": repeated_error, "path": ["first"]}]);
+    fs::write(root.join("page-one"), first_page.to_string()).unwrap();
     let mut missing = wire_thread("ghp_missing_connection_token", "FILE", Value::Null, &[]);
     missing["comments"] = Value::Null;
     let mut partial = response(&[second, Value::Null, third, missing, unknown], None);
-    partial["errors"] = json!([{"message":"Partial GitHub reply ghp_example_token"}]);
+    partial["errors"] = json!([
+        {"message": repeated_error, "path": ["second"]},
+        {"message": "Another partial error"},
+    ]);
     fs::write(root.join("page-two"), partial.to_string()).unwrap();
     let executable = root.join("gh");
     fs::write(
@@ -146,6 +148,14 @@ esac
         gh: &gh,
     };
     assert_eq!(sink.threads(&pr()).unwrap().threads.len(), 4);
+    let first_log = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        first_log
+            .matches("Partial GitHub reply ghp_\u{2026}")
+            .count(),
+        1
+    );
+    assert_eq!(first_log.matches("Another partial error").count(), 1);
     for (owner, repo) in [("2048", "true"), ("true", "2048")] {
         let pr = PrRef {
             owner: owner.into(),
@@ -176,7 +186,7 @@ esac
     assert_eq!(threads.threads[3].anchor, None);
     let log = fs::read_to_string(log).unwrap();
     assert!(log.contains("LINE"));
-    assert!(log.contains("Partial GitHub reply ghp_\u{2026}"));
+    assert_eq!(log.matches("Partial GitHub reply ghp_\u{2026}").count(), 4);
     assert!(!log.contains("example_token"));
     assert!(log.contains("Skipped a missing comment in thread LINE"));
     assert!(log.contains("Skipped a missing review thread"));
@@ -553,6 +563,51 @@ fn left_deletion_tracks_the_position_in_the_original_commit() {
 }
 
 #[test]
+fn line_threads_find_the_contiguous_anchor_after_a_rebase() {
+    let fixture = Fixture::new();
+    let mut right = thread(&fixture.head, Side::Right);
+    let anchor = right.anchor.as_mut().unwrap();
+    anchor.start = Some((Side::Right, 2));
+    anchor.end = 3;
+
+    git(&fixture.source, &["switch", "main"]);
+    Fixture::commit(
+        &fixture.source,
+        "file.txt",
+        "one\ntwo\nthree\nfirst\nold\nthird\nfourth\n",
+        "insert three lines above",
+    );
+    git(&fixture.source, &["rebase", "main", "topic"]);
+    let rebased = git(&fixture.source, &["rev-parse", "HEAD"]);
+    git(&fixture.source, &["push", fixture.url.as_str(), "main"]);
+    fixture.publish_head();
+    assert!(
+        !fixture
+            .repo
+            .contains(&fixture.runner, &fixture.git, &fixture.head, &rebased)
+    );
+    let check = |head: &str| {
+        since(
+            &right,
+            &fixture.timeline(head),
+            &fixture.review(head),
+            &fixture.base,
+        )
+        .unwrap()
+    };
+    let untouched = check(&rebased);
+    assert_eq!(untouched.status, SinceStatus::Untouched);
+    assert!(untouched.commits.is_empty());
+
+    let changed = fixture.advance(
+        "file.txt",
+        "one\ntwo\nthree\nfirst\nedited\nthird\nfourth\nanchor\n",
+        "change the anchored lines",
+    );
+    assert_eq!(check(&changed).status, SinceStatus::LinesChanged);
+}
+
+#[test]
 fn left_deletion_compares_neighboring_lines_after_a_force_push() {
     let fixture = Fixture::new();
     let original = fixture.advance("file.txt", "first\nthird\nfourth\n", "deleted line");
@@ -569,13 +624,13 @@ fn left_deletion_compares_neighboring_lines_after_a_force_push() {
     git(&fixture.source, &["reset", "--hard", &fixture.base]);
     let matching = fixture.advance(
         "file.txt",
-        "first\nthird\nchanged fourth\n",
+        "one\ntwo\nthree\nfirst\nthird\nchanged fourth\n",
         "matching neighbors",
     );
     assert_eq!(check(&left, &matching).status, SinceStatus::Untouched);
     let changed = fixture.advance(
         "file.txt",
-        "first\nchanged third\nfourth\n",
+        "one\ntwo\nthree\nfirst\nchanged third\nfourth\n",
         "changed neighbor",
     );
     let result = check(&left, &changed);
@@ -716,7 +771,7 @@ fn keeps_force_pushed_commits_and_falls_back_for_unavailable_ones() {
     );
     assert_eq!(placed.threads[1].row, TimelineRow::Unavailable);
     let result = since(&right, &timeline, &review, &fixture.base).unwrap();
-    assert_eq!(result.status, SinceStatus::LinesChanged);
+    assert_eq!(result.status, SinceStatus::Untouched);
     assert!(result.commits.is_empty());
 
     let fallback = since(&missing, &timeline, &review, &fixture.base).unwrap();

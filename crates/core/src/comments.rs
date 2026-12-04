@@ -128,15 +128,19 @@ impl ReviewSink for GhSink<'_> {
             "-F".into(),
             format!("number={}", pr.number),
         ]);
+        let mut warned = HashSet::new();
         let Page {
             mut threads,
             mut next,
             ..
-        } = self.page(&command)?;
+        } = self.page(&command, &mut warned)?;
         let mut seen = HashSet::new();
         while let Some(cursor) = next {
             ensure!(seen.insert(cursor.clone()), t("comments.invalid_cursor"));
-            let page = self.page(&command.clone().arg("-f").arg(format!("cursor={cursor}")))?;
+            let page = self.page(
+                &command.clone().arg("-f").arg(format!("cursor={cursor}")),
+                &mut warned,
+            )?;
             threads.threads.extend(page.threads.threads);
             next = page.next;
         }
@@ -145,7 +149,7 @@ impl ReviewSink for GhSink<'_> {
 }
 
 impl GhSink<'_> {
-    fn page(&self, command: &Command) -> Result<Page> {
+    fn page(&self, command: &Command, warned: &mut HashSet<String>) -> Result<Page> {
         let output = self.runner.run_output(command)?;
         let parsed = parse_page(&output.stdout);
         if !output.status.success() && !parsed.as_ref().is_ok_and(|page| !page.errors.is_empty()) {
@@ -159,10 +163,10 @@ impl GhSink<'_> {
         for error in &page.errors {
             let message = error.get("message").and_then(serde_json::Value::as_str);
             let message = message.map_or_else(|| error.to_string(), str::to_owned);
-            self.runner.warn(&redact(&t_args(
-                "comments.graphql_warning",
-                &[("error", &message)],
-            )));
+            let warning = redact(&t_args("comments.graphql_warning", &[("error", &message)]));
+            if warned.insert(warning.clone()) {
+                self.runner.warn(&warning);
+            }
         }
         for id in &page.truncated {
             self.runner
@@ -830,33 +834,49 @@ pub fn since(
 fn compare_range(old: &Text, new: &Text, range: Range<u32>) -> SinceStatus {
     use SinceStatus::{CheckByComparing, LinesChanged, Untouched};
 
-    let range = range.start as usize..range.end as usize;
-    if !range.is_empty() {
-        return if range.end <= old.len()
-            && range.end <= new.len()
-            && range.into_iter().all(|line| old.raw(line) == new.raw(line))
-        {
-            Untouched
-        } else {
-            LinesChanged
-        };
+    let mut range = range.start as usize..range.end as usize;
+    if range.is_empty() {
+        // A deletion has no lines of its own. Search for its adjacent lines together.
+        range = range.start.saturating_sub(1)..range.start.saturating_add(1).min(old.len());
+        if range.is_empty() || new.is_empty() {
+            return CheckByComparing;
+        }
     }
-    let mut compared = false;
-    let mut changed = false;
-    for line in [range.start.checked_sub(1), Some(range.start)]
-        .into_iter()
-        .flatten()
+    let Some(last_start) = new.len().checked_sub(range.len()) else {
+        return LinesChanged;
+    };
+    if range.end <= old.len()
+        && nearest_match(range.start, last_start, |start| {
+            range
+                .clone()
+                .enumerate()
+                .all(|(offset, line)| old.line_bytes(line) == new.line_bytes(start + offset))
+        })
+        .is_some()
     {
-        let old_line = (line < old.len()).then(|| old.raw(line));
-        let new_line = (line < new.len()).then(|| new.raw(line));
-        compared |= old_line.is_some() && new_line.is_some();
-        changed |= old_line != new_line;
+        Untouched
+    } else {
+        LinesChanged
     }
-    match (compared, changed) {
-        (false, _) => CheckByComparing,
-        (true, true) => LinesChanged,
-        (true, false) => Untouched,
-    }
+}
+
+/// Search outwards from the original line, preferring the earlier match at equal distance.
+fn nearest_match(
+    origin: usize,
+    last: usize,
+    mut matches: impl FnMut(usize) -> bool,
+) -> Option<usize> {
+    let origin = origin.min(last);
+    let after = last - origin;
+    (0..=origin.max(after))
+        .flat_map(|distance| {
+            [
+                origin.checked_sub(distance),
+                (distance > 0 && distance <= after).then(|| origin + distance),
+            ]
+        })
+        .flatten()
+        .find(|&line| matches(line))
 }
 
 fn change_at_path<'a>(diff: &'a [FileChange], path: &[u8]) -> Option<&'a FileChange> {
@@ -980,9 +1000,11 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
     };
     let right_line = reference
         .and_then(|last| {
-            (1..=t_text.len())
-                .filter(|&line| t_text.line(line - 1) == last.text)
-                .min_by_key(|&line| line.abs_diff(original))
+            let end = t_text.len().checked_sub(1)?;
+            nearest_match(original.saturating_sub(1), end, |line| {
+                t_text.line(line) == last.text
+            })
+            .map(|line| line + 1)
         })
         .unwrap_or_else(|| original.max(1).min(t_text.len()));
     Fallback { rows, right_line }
@@ -991,6 +1013,15 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compares_line_contents_without_crlf_or_a_final_newline() {
+        let old = Text::new(b"anchor\r\nlast".to_vec());
+        let new = Text::new(b"anchor\nlast\n".to_vec());
+        assert_eq!(compare_range(&old, &new, 0..2), SinceStatus::Untouched);
+        assert_eq!(compare_range(&new, &old, 1..2), SinceStatus::Untouched);
+        assert_eq!(compare_range(&old, &new, 1..1), SinceStatus::Untouched);
+    }
 
     #[test]
     fn follows_the_old_path_when_two_renames_share_a_name() {
