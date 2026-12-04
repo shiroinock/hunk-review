@@ -11,7 +11,7 @@ use crate::i18n::{t, t_args};
 use crate::interdiff::{Review, map_range, map_range_with_deletions, overlaps};
 use crate::pr::{Gh, PrRef, is_oid};
 use crate::proc::{Command, Runner, command_failure, redact};
-use crate::repo::Repo;
+use crate::repo::{Git, Repo};
 use crate::session::{FileView, load_file};
 use crate::space::Commit;
 use crate::timeline::{Timeline, TimelineEntry};
@@ -739,6 +739,8 @@ pub struct Since {
     pub commits: Vec<Commit>,
     pub status: SinceStatus,
     pub fallback: Option<Fallback>,
+    /// Git confirmed that the original comment commit is missing locally.
+    pub original_missing: bool,
 }
 
 /// Determine which commits changed the anchored lines between the original version and T.
@@ -749,11 +751,23 @@ pub fn since(
     review: &Review<'_>,
     base: &str,
 ) -> Result<Since> {
-    let original = thread
-        .commit
-        .as_deref()
-        .filter(|oid| is_oid(oid))
-        .and_then(|commit| review.repo.rev_parse(review.runner, review.git, commit));
+    let commit = thread.commit.as_deref().filter(|oid| is_oid(oid));
+    let original =
+        commit.and_then(|commit| review.repo.rev_parse(review.runner, review.git, commit));
+    let original_missing = if let Some(commit) = commit.filter(|_| original.is_none()) {
+        // A batch lookup distinguishes a missing object from a failed git command.
+        let mut env = Git::local_env();
+        env.set.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+        let mut command = review
+            .repo
+            .git(review.git, "git cat-file")
+            .env(env)
+            .args(["cat-file", "--batch-check=%(objecttype)"]);
+        command.stdin = Some(format!("{commit}\n").into_bytes());
+        review.runner.run(&command)? == format!("{commit} missing\n").as_bytes()
+    } else {
+        false
+    };
     let left = thread
         .anchor
         .as_ref()
@@ -789,6 +803,7 @@ pub fn since(
         commits: Vec::new(),
         status: SinceStatus::Untouched,
         fallback: None,
+        original_missing,
     };
     if version.is_none() || (thread.anchor.is_some() && old_blob.is_none()) {
         let right = new_blob

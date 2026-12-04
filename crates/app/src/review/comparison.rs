@@ -57,6 +57,7 @@ struct Notice {
 #[derive(Clone)]
 struct HistoricalNumbers {
     start: usize,
+    replaced_len: usize,
     old: Vec<Option<u32>>,
 }
 
@@ -104,6 +105,26 @@ impl Review {
             .map(|row| numbers.start + row)
     }
 
+    pub(super) fn comment_base_row(&self, file: usize, row: usize) -> Option<usize> {
+        match self.comparison.painted.as_ref() {
+            Some((_, numbers))
+                if self
+                    .comment_comparison()
+                    .is_some_and(|(active, _)| active == file) =>
+            {
+                let end = numbers.start + numbers.replaced_len;
+                if row < numbers.start {
+                    Some(row)
+                } else if row >= end {
+                    Some(row - numbers.replaced_len + numbers.old.len())
+                } else {
+                    None
+                }
+            }
+            _ => Some(row),
+        }
+    }
+
     pub(super) fn compare_control(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut options = vec![(CompareFrom::Last, t("review.compare_last"))];
         if let Some(sha) = &self.pinned {
@@ -138,6 +159,7 @@ impl Review {
             return;
         }
         self.compare_from = mode;
+        self.retry_comment_placement();
         self.clear_comparison_feedback(cx);
         self.sync_comparison(cx);
         cx.notify();
@@ -886,6 +908,7 @@ fn splice_comparison(
     // numbers in the overlay so these rows never index the PR base's colors.
     let numbers = HistoricalNumbers {
         start: historical.start,
+        replaced_len: replaced.len(),
         old: rows.iter_mut().map(|row| row.old.take()).collect(),
     };
     let replaced_len = replaced.len();

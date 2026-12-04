@@ -842,6 +842,7 @@ fn keeps_force_pushed_commits_and_falls_back_for_unavailable_ones() {
     assert!(result.commits.is_empty());
 
     let fallback = since(&missing, &timeline, &review, &fixture.base).unwrap();
+    assert!(fallback.original_missing);
     assert_eq!(fallback.status, SinceStatus::CheckByComparing);
     let fallback = fallback.fallback.unwrap();
     assert_eq!(fallback.right_line, 3);

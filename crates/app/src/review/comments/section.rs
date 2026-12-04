@@ -53,7 +53,13 @@ enum SectionView {
 pub(super) struct History {
     status: SinceStatus,
     commits: Vec<Change>,
-    fallback: bool,
+    fallback: Option<FallbackReason>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FallbackReason {
+    OriginalMissing,
+    ComparisonUnavailable,
 }
 
 struct Change {
@@ -120,7 +126,7 @@ fn fetch_section(
     let mut history = History {
         status: since.status,
         commits: Vec::new(),
-        fallback: false,
+        fallback: None,
     };
     if let Some(version) = since.anchor_version {
         let previous = opened.with_attempted(|attempted| {
@@ -198,7 +204,11 @@ fn fetch_section(
         .fallback
         .unwrap_or_else(|| comments::fallback_rows(thread, &right));
     history.status = SinceStatus::CheckByComparing;
-    history.fallback = true;
+    history.fallback = Some(if since.original_missing {
+        FallbackReason::OriginalMissing
+    } else {
+        FallbackReason::ComparisonUnavailable
+    });
     Ok((LoadedView::Snippet { rows, right }, history))
 }
 
@@ -232,7 +242,7 @@ impl Review {
                     History {
                         status: SinceStatus::CheckByComparing,
                         commits: Vec::new(),
-                        fallback: true,
+                        fallback: Some(FallbackReason::ComparisonUnavailable),
                     },
                 )
             })
@@ -328,7 +338,7 @@ impl Section {
         let fallback = self
             .content
             .as_ref()
-            .is_some_and(|content| content.history.fallback);
+            .and_then(|content| content.history.fallback);
         let version = self
             .content
             .as_ref()
@@ -381,16 +391,18 @@ impl Section {
             .flex_col()
             .gap(px(space::S2))
             .child(banner)
-            .children(fallback.then(|| {
-                div()
-                    .id("comment-fallback")
-                    .debug_selector(|| "comment-fallback".into())
-                    .px(px(space::S3))
-                    .py(px(space::S2))
-                    .bg(hsla(p.warning_soft))
-                    .text_color(hsla(p.warning))
-                    .child(t("comments.version_unavailable"))
-            }))
+            .children(
+                (fallback == Some(FallbackReason::OriginalMissing)).then(|| {
+                    div()
+                        .id("comment-fallback")
+                        .debug_selector(|| "comment-fallback".into())
+                        .px(px(space::S3))
+                        .py(px(space::S2))
+                        .bg(hsla(p.warning_soft))
+                        .text_color(hsla(p.warning))
+                        .child(t("comments.version_unavailable"))
+                }),
+            )
             .child(
                 div()
                     .flex()
@@ -400,7 +412,7 @@ impl Section {
                         version
                             .map(short_sha)
                             .unwrap_or_else(|| t("comments.unknown_sha")),
-                        if fallback {
+                        if fallback.is_some() {
                             "comments.snippet"
                         } else {
                             "comments.commented_version"
@@ -410,7 +422,7 @@ impl Section {
                     .child(heading(
                         "comment-now",
                         short_sha(&self.now),
-                        if fallback {
+                        if fallback.is_some() {
                             "comments.full_file"
                         } else {
                             "comments.now"
@@ -662,7 +674,10 @@ pub(super) fn thread_panel(
                 .child(MarkdownText::new(&comment.body))
                 .into_any_element(),
         );
-        if index == 0 && history.is_some_and(|history| history.fallback) {
+        if index == 0
+            && history
+                .is_some_and(|history| history.fallback == Some(FallbackReason::OriginalMissing))
+        {
             entries.push(
                 div()
                     .flex_none()

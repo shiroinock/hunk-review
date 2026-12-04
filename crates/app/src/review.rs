@@ -690,6 +690,12 @@ impl Review {
                 let reloaded = result.is_ok();
                 match result {
                     Ok((head, opened, unavailable)) => {
+                        let comments_changed = this.head.as_ref().is_none_or(|previous| {
+                            previous.info.head_ref_oid != head.info.head_ref_oid
+                                || previous.info.base_ref_oid != head.info.base_ref_oid
+                        }) || matches!(&this.state, State::Ready(ready)
+                            if ready.opened.shown_head() != opened.shown_head()
+                                || ready.opened.merge_base != opened.merge_base);
                         if !this.cleanup_started {
                             this.cleanup_started = true;
                             hunk_review_core::cleanup::start(this.session.clone());
@@ -767,8 +773,12 @@ impl Review {
                             catchup: HashMap::new(),
                             catchup_pending: BTreeSet::new(),
                         }));
+                        this.invalidate_comment_placement();
+                        if comments_changed {
+                            this.leave_comment_view(cx);
+                            this.read_comments(cx);
+                        }
                         this.build_timeline(cx);
-                        this.read_comments(cx);
                         this.classify_hunks(None, cx);
                         this.start_lsp(cx);
                         if let Some(selected) = selected {
@@ -798,7 +808,7 @@ impl Review {
                             }
                         }
                         this.start_catchup(cx);
-                        this.read_comments(cx);
+                        this.retry_comment_placement();
                     }
                     Err(e) => this.state = State::Failed(format!("{e:#}").into()),
                 }
@@ -878,7 +888,6 @@ impl Review {
         if !self.reloading {
             drop(self.catchup_task.take());
             self.reloading = true;
-            self.cancel_comment_read();
             self.cancel_version();
             self.version_error = None;
             self.reload_error = None;

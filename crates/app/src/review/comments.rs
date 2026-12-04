@@ -9,7 +9,7 @@ use gpui::{
 use hunk_review_core::comments::{
     self, AnchorBlobs, GhSink, Placement, Side, Thread, Threads, TimelineRow,
 };
-use hunk_review_core::i18n::{t, t_args};
+use hunk_review_core::i18n::{t, t_args, t_plural};
 use hunk_review_core::proc::redact;
 use hunk_review_core::session::Opened;
 use lievre_gpui::tokens::{radius, space, text};
@@ -26,12 +26,15 @@ pub(super) struct ReviewComments {
     read_generation: u64,
     read_task: Option<Task<()>>,
     threads: Option<Arc<Threads>>,
-    unavailable: bool,
+    read_failed: bool,
     placement_generation: u64,
     placement_task: Option<Task<()>>,
-    placement_started: bool,
+    retry_epoch: u64,
+    placement_failed: Option<u64>,
     placed: Option<Placed>,
     historical_task: Option<Task<()>>,
+    historical_failed: Option<u64>,
+    comparison_column: Option<(usize, String)>,
     historical_matches: HashMap<usize, HashMap<String, Vec<bool>>>,
     section: Option<section::Section>,
     reveal: Option<Reveal>,
@@ -149,10 +152,6 @@ impl Review {
         let opened = ready.opened.clone();
         let session = self.session.clone();
         self.cancel_comment_read();
-        self.leave_comment_view(cx);
-        self.invalidate_comment_placement();
-        self.comments.threads = None;
-        self.comments.unavailable = false;
         let generation = self.comments.read_generation;
         let task = cx.background_executor().spawn(async move {
             let url = opened.pr.https_url();
@@ -171,9 +170,13 @@ impl Review {
                 }
                 this.comments.read_task = None;
                 match result {
-                    Ok(threads) => this.comments.threads = Some(Arc::new(threads)),
+                    Ok(threads) => {
+                        this.comments.read_failed = false;
+                        this.invalidate_comment_placement();
+                        this.comments.threads = Some(Arc::new(threads));
+                    }
                     Err(error) => {
-                        this.comments.unavailable = true;
+                        this.comments.read_failed = true;
                         warn_comments(&this.session, &error);
                     }
                 }
@@ -186,13 +189,28 @@ impl Review {
     pub(super) fn invalidate_comment_placement(&mut self) {
         self.comments.placement_generation += 1;
         self.comments.placement_task = None;
-        self.comments.placement_started = false;
+        self.comments.placement_failed = None;
         self.comments.placed = None;
         self.comments.historical_task = None;
+        self.comments.historical_failed = None;
         self.comments.historical_matches.clear();
     }
 
+    pub(super) fn retry_comment_placement(&mut self) {
+        self.comments.retry_epoch += 1;
+    }
+
     pub(super) fn sync_comment_placement(&mut self, cx: &mut Context<Self>) {
+        let comparison = self.comment_comparison();
+        let previous = self
+            .comments
+            .comparison_column
+            .as_ref()
+            .map(|(file, sha)| (*file, sha.as_str()));
+        if comparison != previous {
+            self.comments.comparison_column = comparison.map(|(file, sha)| (file, sha.to_owned()));
+            self.retry_comment_placement();
+        }
         if self.comments.placed.is_some() {
             self.sync_historical_comments(cx);
             return;
@@ -202,10 +220,11 @@ impl Review {
         else {
             return;
         };
-        if self.comments.placement_started {
+        let attempt = self.comments.retry_epoch;
+        if self.comments.placement_task.is_some() || self.comments.placement_failed == Some(attempt)
+        {
             return;
         }
-        self.comments.placement_started = true;
         let generation = self.comments.placement_generation;
         let opened = ready.opened.clone();
         let session = self.session.clone();
@@ -221,11 +240,13 @@ impl Review {
                     return;
                 }
                 this.comments.placement_task = None;
-                this.comments.unavailable = result.is_err();
                 match result {
-                    Ok(placed) => this.comments.placed = Some(placed),
+                    Ok(placed) => {
+                        this.comments.placement_failed = None;
+                        this.comments.placed = Some(placed);
+                    }
                     Err(error) => {
-                        this.comments.placed = None;
+                        this.comments.placement_failed = Some(attempt);
                         warn_comments(&this.session, &error);
                     }
                 }
@@ -242,7 +263,9 @@ impl Review {
         ) else {
             return;
         };
+        let attempt = self.comments.retry_epoch;
         if self.comments.historical_task.is_some()
+            || self.comments.historical_failed == Some(attempt)
             || self
                 .comments
                 .historical_matches
@@ -269,22 +292,28 @@ impl Review {
                     return;
                 }
                 this.comments.historical_task = None;
-                let matches = result.unwrap_or_else(|error| {
-                    warn_comments(&this.session, &error);
-                    Vec::new()
-                });
-                this.comments
-                    .historical_matches
-                    .entry(file)
-                    .or_default()
-                    .insert(sha, matches);
+                match result {
+                    Ok(matches) => {
+                        this.comments.historical_failed = None;
+                        this.comments
+                            .historical_matches
+                            .entry(file)
+                            .or_default()
+                            .insert(sha, matches);
+                    }
+                    Err(error) => {
+                        this.comments.historical_failed = Some(attempt);
+                        warn_comments(&this.session, &error);
+                    }
+                }
                 cx.notify();
             });
         }));
     }
 
     pub(super) fn comments_warning(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        (self.comments.unavailable
+        (self.comments.read_failed
+            || self.comments.placement_failed.is_some()
             || (self.comments.threads.is_some() && self.timeline_failed && self.timeline.is_none()))
         .then(|| {
             let p = cx.palette();
@@ -355,7 +384,19 @@ impl Review {
 
     fn anchor_row(&self, view: &DiffView, target: Target, line: u32, cx: &App) -> Option<usize> {
         match target.side {
-            ColumnSide::Old => view.diff(cx).row_of_old(line),
+            ColumnSide::Old => {
+                let State::Ready(ready) = &self.state else {
+                    return None;
+                };
+                let Some(FileState::Shown {
+                    normal: Some(normal),
+                    ..
+                }) = ready.files.get(&target.file)
+                else {
+                    return view.diff(cx).row_of_old(line);
+                };
+                self.comment_base_row(target.file, normal.diff.row_of_old(line)?)
+            }
             ColumnSide::New => view.diff(cx).row_of_new(line),
             ColumnSide::Historical => self.comment_historical_row(target.file, line),
         }
@@ -459,7 +500,7 @@ impl Review {
 
     pub(super) fn has_openable_comment(&self, cx: &App) -> bool {
         self.threads_in_file()
-            .any(|(index, thread)| thread.anchor.is_none() || self.target(index, cx).is_none())
+            .any(|(index, _)| self.target(index, cx).is_none())
     }
 
     pub(super) fn open_buried(&mut self, cx: &mut Context<Self>) {
@@ -489,13 +530,6 @@ impl Review {
         });
         if let Some(&index) = preferred.or_else(|| buried.first()) {
             self.open_thread(index, cx);
-            return;
-        }
-        let file_thread = self
-            .threads_in_file()
-            .find_map(|(_, thread)| thread.anchor.is_none().then(|| thread.clone()));
-        if let Some(thread) = file_thread {
-            self.open_comment_section(thread, cx);
         }
     }
 
@@ -525,12 +559,11 @@ impl Review {
 
     pub(super) fn comment_progress(&self) -> Option<gpui::Div> {
         let placed = &self.comments.placed.as_ref()?.placement;
-        Some(div().child(t_args(
+        let total = placed.resolved + placed.unresolved;
+        Some(div().child(t_plural(
             "comments.progress",
-            &[
-                ("resolved", &placed.resolved),
-                ("total", &(placed.resolved + placed.unresolved)),
-            ],
+            total as u64,
+            &[("resolved", &placed.resolved)],
         )))
     }
 
@@ -553,7 +586,7 @@ impl Review {
             div()
                 .flex_none()
                 .text_color(hsla(cx.palette().muted))
-                .child(t_args("comments.timeline_count", &[("count", &count)]))
+                .child(t_plural("comments.timeline_count", count as u64, &[]))
         })
     }
 
@@ -720,7 +753,7 @@ impl Review {
                         .px(px(space::S4))
                         .py(px(space::S1))
                         .text_color(hsla(p.muted))
-                        .child(t_args("comments.threads", &[("count", &placed.unresolved)])),
+                        .child(t_plural("comments.threads", placed.unresolved as u64, &[])),
                 )
                 .children(
                     self.threads()

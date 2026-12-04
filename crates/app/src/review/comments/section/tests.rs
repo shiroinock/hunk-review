@@ -333,7 +333,7 @@ fn comments_timeline_threads_and_sections(cx: &mut TestAppContext) {
 
     // Opening an unavailable thread shows only the stored fragment on the left.
     click(cx, "comment-thread-2");
-    assert!(cx.debug_bounds("comment-fallback").is_some());
+    assert!(cx.debug_bounds("comment-fallback").is_none());
     cx.update(|_, cx| {
         let content = review
             .read(cx)
@@ -345,6 +345,10 @@ fn comments_timeline_threads_and_sections(cx: &mut TestAppContext) {
             .as_ref()
             .unwrap();
         assert_eq!(content.history.status, SinceStatus::CheckByComparing);
+        assert_eq!(
+            content.history.fallback,
+            Some(FallbackReason::ComparisonUnavailable)
+        );
         let SectionView::Snippet { rows, right, .. } = &content.view else {
             unreachable!()
         };
@@ -361,6 +365,12 @@ fn comments_timeline_threads_and_sections(cx: &mut TestAppContext) {
 
     // A version switch re-places the same response even if gh is now unavailable.
     fs::remove_file(fixture.temp.0.join("comments.json")).unwrap();
+    cx.simulate_keystrokes(", .");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("since-comment").is_some());
+    cx.update(|_, cx| assert!(review.read(cx).viewing.is_none()));
+    cx.simulate_keystrokes("ctrl--");
     cx.simulate_keystrokes(",");
     cx.run_until_parked();
     draw(cx);
@@ -463,7 +473,7 @@ fn file_comment_keeps_its_column_and_threads_survive_missing_marks(cx: &mut Test
     assert!(cx.debug_bounds("comment-threads").is_some());
     assert!(cx.debug_bounds("comments-buried-pill").is_none());
     assert!(cx.debug_bounds("comment-buried-0").is_none());
-    assert!(cx.debug_bounds("status-open-buried").is_some());
+    assert!(cx.debug_bounds("status-open-buried").is_none());
     click(cx, "comment-thread-0");
     assert!(cx.debug_bounds("comment-thread-panel").is_some());
     assert!(cx.debug_bounds("since-comment").is_none());
@@ -484,7 +494,7 @@ fn file_comment_keeps_its_column_and_threads_survive_missing_marks(cx: &mut Test
     cx.simulate_keystrokes("o");
     cx.run_until_parked();
     draw(cx);
-    assert!(cx.debug_bounds("since-comment").is_some());
+    assert!(cx.debug_bounds("since-comment").is_none());
 }
 
 #[gpui::test]
@@ -620,4 +630,198 @@ fn historical_columns_reuse_anchor_placement_and_cached_matches(cx: &mut TestApp
     cx.run_until_parked();
     draw(cx);
     assert_eq!(fs::read_to_string(log).unwrap().lines().count(), 1);
+}
+
+#[gpui::test]
+fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = review.comments.threads.as_ref().unwrap().as_ref().clone();
+            for line in [2, 3] {
+                let mut thread = threads.threads[0].clone();
+                thread.id = format!("left-{line}");
+                let anchor = thread.anchor.as_mut().unwrap();
+                anchor.start = None;
+                anchor.side = comments::Side::Left;
+                anchor.end = line;
+                threads.threads.push(thread);
+            }
+            threads.threads[0].anchor.as_mut().unwrap().start = None;
+            review.comments.threads = Some(Arc::new(threads));
+            review.invalidate_comment_placement();
+            review.sync_comment_placement(cx);
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(matches!(
+            review.target(4, cx).unwrap().side,
+            super::super::ColumnSide::Old
+        ));
+        assert!(matches!(
+            review.target(5, cx).unwrap().side,
+            super::super::ColumnSide::Old
+        ));
+    });
+    let old = Text::new(b"context\nanchor\nkeep\ntrailing\n".to_vec());
+    let new = Text::new(b"context\nafter\nkeep\ntrailing\n".to_vec());
+    let previous = Arc::new(PreviousDiff {
+        head: fixture.commented.clone(),
+        layout: Layout::whole(b"file.txt", &old, &new),
+        old,
+        new,
+    });
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comparison.fixture.pinned = Some((fixture.commented.clone(), Some(previous)));
+            review.pin_version(&fixture.commented, cx);
+            review.cycle_compare_from(cx);
+        })
+    });
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(matches!(
+            review.target(0, cx).unwrap().side,
+            super::super::ColumnSide::Historical
+        ));
+        assert!(review.target(4, cx).is_none());
+        let outside = review.target(5, cx).unwrap();
+        assert!(matches!(outside.side, super::super::ColumnSide::Old));
+        let State::Ready(ready) = &review.state else {
+            unreachable!()
+        };
+        let FileState::Shown { view, .. } = &ready.files[&0] else {
+            unreachable!()
+        };
+        let row = review.anchor_row(view, outside, 3, cx).unwrap();
+        assert_eq!(view.diff(cx).rows[row].old, Some(3));
+    });
+}
+
+#[gpui::test]
+fn failed_reload_and_failed_comment_refresh_keep_the_open_section_and_threads(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    cx.simulate_keystrokes("o");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("since-comment").is_some());
+    fs::remove_file(fixture.temp.0.join("comments.json")).unwrap();
+
+    let log = fixture.temp.0.join("commands.log");
+    fs::write(&log, "").unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| review.reload(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("since-comment").is_some());
+    assert!(cx.debug_bounds("comment-threads").is_some());
+    assert!(cx.debug_bounds("comments-unavailable").is_none());
+    assert!(!fs::read_to_string(&log).unwrap().contains("gh api graphql"));
+    cx.update(|_, cx| assert!(review.read(cx).reload_error.is_some()));
+
+    cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("since-comment").is_some());
+    assert!(cx.debug_bounds("comment-threads").is_some());
+    assert!(cx.debug_bounds("comments-unavailable").is_some());
+}
+
+#[gpui::test]
+fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    let git_dir = &fixture.opened.repo.git_dir;
+    let moved = git_dir.with_extension("moved");
+    let log = fixture.temp.0.join("commands.log");
+    fs::rename(git_dir, &moved).unwrap();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.invalidate_comment_placement();
+            review.sync_comment_placement(cx);
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comments-unavailable").is_some());
+    let commands = fs::read_to_string(&log).unwrap();
+    draw(cx);
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&log).unwrap(), commands);
+
+    fs::rename(&moved, git_dir).unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| review.cycle_compare_from(cx)));
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comments-unavailable").is_none());
+    assert!(cx.debug_bounds("comment-threads").is_some());
+
+    let old = Text::new(b"context\nanchor\nkeep\ntrailing\n".to_vec());
+    let new = Text::new(b"context\nafter\nkeep\ntrailing\n".to_vec());
+    let previous = Arc::new(PreviousDiff {
+        head: fixture.commented.clone(),
+        layout: Layout::whole(b"file.txt", &old, &new),
+        old,
+        new,
+    });
+    fs::rename(git_dir, &moved).unwrap();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comparison.fixture.pinned = Some((fixture.commented.clone(), Some(previous)));
+            review.pin_version(&fixture.commented, cx);
+            review.cycle_compare_from(cx);
+            review.cycle_compare_from(cx);
+        })
+    });
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.historical_failed.is_some());
+        assert!(review.comments.historical_matches.is_empty());
+    });
+    let commands = fs::read_to_string(&log).unwrap();
+    draw(cx);
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(&log).unwrap(), commands);
+
+    fs::rename(&moved, git_dir).unwrap();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.cycle_compare_from(cx);
+            review.cycle_compare_from(cx);
+            review.cycle_compare_from(cx);
+        })
+    });
+    draw(cx);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.historical_failed.is_none());
+        assert!(review.comments.historical_matches[&0][&fixture.commented][0]);
+    });
 }

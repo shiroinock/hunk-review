@@ -560,7 +560,6 @@ impl Review {
         if self.in_comment_section() {
             match command {
                 Command::Back => self.back_from_comment(cx),
-                Command::Version(direction) => self.step_version(direction, cx),
                 Command::Tab(direction) => self.navigate(Command::Tab(direction), cx),
                 _ => {}
             }
