@@ -516,8 +516,7 @@ impl Review {
             }
             TabId::Outside(path) => {
                 if matches!(&self.state, State::Ready(ready)
-                    if ready.selected_outside.as_ref() != Some(&path)
-                        && ready.outside.iter().any(|tab| tab.path == path))
+                    if ready.outside.iter().any(|tab| tab.path == path))
                 {
                     self.leave_comment_view(cx);
                 }

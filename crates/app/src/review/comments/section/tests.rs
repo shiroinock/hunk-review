@@ -1459,6 +1459,65 @@ fn explicitly_selecting_the_current_file_hunk_or_version_closes_the_section(
 }
 
 #[gpui::test]
+fn selecting_the_current_outside_tab_closes_the_section(cx: &mut TestAppContext) {
+    use hunk_review_core::lsp::Target;
+    use lievre_gpui::core::code::Position;
+
+    use crate::lsp_worker::{Definition, DefinitionOutcome, Request, Worker};
+
+    let fixture = Fixture::new();
+    let path = std::path::PathBuf::from("outside.txt");
+    fs::write(fixture.opened.worktree.join(&path), "outside the PR\n").unwrap();
+    let (worker, requests) = Worker::fake_requests();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.worker = Some(worker);
+            review.set_cursor(TabId::Pr(0), Some(Position::new(0, 0)), cx);
+            review.definition_at_caret(cx);
+        })
+    });
+    let Request::Definition {
+        request_id, reply, ..
+    } = requests.try_recv().unwrap()
+    else {
+        panic!("expected a definition request");
+    };
+    assert!(
+        reply
+            .try_send(Definition {
+                request_id,
+                outcome: DefinitionOutcome::Complete(Ok(vec![Target::InRepo {
+                    path: path.clone(),
+                    line: 0,
+                    character: 0,
+                }])),
+            })
+            .is_ok()
+    );
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "timeline-comment-0");
+    assert!(cx.debug_bounds("since-comment").is_some());
+
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let outside = TabId::Outside(path);
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            assert_eq!(ready.active_tab().as_ref(), Some(&outside));
+            review.select_tab(outside, cx);
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("since-comment").is_none());
+}
+
+#[gpui::test]
 fn selecting_a_placed_thread_supersedes_deferred_hunk_navigation(cx: &mut TestAppContext) {
     use super::super::super::keys::{Command, Direction};
 
