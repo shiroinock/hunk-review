@@ -241,10 +241,10 @@ GPUI での sticky の作り方:
 
 **英語の文言の決まり(`en.json`)**
 
-- 長い文を入れない。文で説明しない。
+- 長い文を入れない。文で説明しない(例外:断面の注記 `Later commits were force-pushed …`)。
 - 状態は、名前と短い記号・語で出す。例:`ruby-lsp ✓`・`ts-ls off`・`ts-ls …`(起動中)・`ruby-lsp ✗`(落ちた)。
 - ボタンやラベルも短く、1〜2 語。例:`Comment`・`Open`・`Send`・`Back`・`Draft 1`・`Outside PR`・`Viewed`・`Done`・`1-col|Split`。
-- 数は `1/3`・`3/11` の形で出し、単位の語を付けない。
+- 数は `1/3`・`3/11` の形で出し、単位の語を付けない(例外:段 5 のスレッドの数 `{resolved}/{n} thread(s) resolved`・`{n} thread(s)`。数えるものが hunk と違うため)。
 - 詳しいことは、要るときだけツールチップか下の帯に出す。
 - 2 進のファイルは `Binary` とだけ出す。前に見たあとで中身が変わった hunk は `Changed` の印にする。
 
@@ -314,7 +314,7 @@ theme = "system"   # "system"(既定)・"paper"・"ink"
 | Button | `送る`・`コメント`・`取消`・`下書きへ` |
 | Badge | `下書き 1`・`PR 外`・言語サーバーの状態(`ruby-lsp ✓`) |
 | Checkbox | (lievre にある、ラベル付きのもの)。溝に置く小さい形は無いので、L10 として足す |
-| Textarea | コメントを書く(後の段)。IME の口(`EntityInputHandler`)を持つ |
+| Textarea | コメントと返信を書く(段 5 で L12 として足した。9 の 11)。IME の口(`EntityInputHandler`)を持つ |
 | Kbd | キーの手引き |
 
 ### lievre に足すもの(一覧)
@@ -334,6 +334,7 @@ theme = "system"   # "system"(既定)・"paper"・"ink"
 | L5 | 左の帯のファイルの行(FileListItem) | ファイル名、ディレクトリ、進み、選んでいる状態。グループの見出しと、全体の進みの棒 | `div`、`uniform_list` |
 | L6 | 下の帯(StatusBar) | 名前と記号の状態(`ruby-lsp ✓`・`ts-ls off`)、キーの手引きを横に並べる。文は入れない | `div` |
 | L11 | 浮き出し(Popover)と最小の Markdown(MarkdownText)、位置の hover のイベント | 段 4 の hover 用。窓の座標の点のそばに出す面、段落・フェンスのコード・行の中のコード・箇条書き・見出し・水平線だけの Markdown、CodeView と差分の部品(1列は `UnifiedDiff`、左右は L8)が出す `Hovered`・`HoverEnded` | `deferred`・`anchored`、`div` |
+| L12・L13 | 文を書く欄(Textarea)・差分の段(DiffBlock)と溝の `+` のイベント | 段 5 で足した(9 の 11) |
 | L7 | 知らせの帯(Banner) | 短い印と語(`PR 外 · verify! から`)と、`戻る` の口 | `div`、Button |
 
 lievre の `tokens.json` に足すトークン(Paper と Ink の両方に):
@@ -497,7 +498,7 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 
 - 左上は PR 全体の年表(上が古い。一番上は base で固定)。行は左にコミット、右に「見た」(目のアイコン+その版で印を付けた hunk の数)とコメントの数。
   - コミットを押す=その版 T で PR を出す(`Viewing` の札)。前後の版を動くキーは `,`(古い方へ)・`.`(新しい方へ)(`[`・`]` は PR のファイルの移動)。年表では現在のコミットのあとに `Gone` が並び、キーで動くときは、現在のコミットを古い方から `Gone` の群を経て head を終点とする。再読込は見ている T を保つ(外れた版が取れなくなったら head に戻り、`Version unavailable` を帯に出す)。Shift+クリックで比べる始点を固定(`Pinned`)。
-  - rebase されたコミットに `Rebased onto main`。force-push で消えたコミットは点線の丸と `Kept`。表示中の左右の版に付いていないコメントは点線の `buried`。
+  - rebase されたコミットに `Rebased onto main`。force-push で消えたコミットは点線の丸と `Kept`。表示中の T の PR の差分に描けないコメントは点線の `buried`(9 の 2)。
 - 左下は「`Hunks at <T>`」の一覧:`Changed since last viewed`(各行に `last viewed at <版>`、消えた版は `gone`)・`Never viewed`。この版で見たものは数だけ出して隠す。行の左のバッジは幅をそろえる。
 - 右は選んだ hunk の左右比較。`Compare from` は `Last viewed`(既定。hunk ごとに、その hunk を最後に見た版から)・`Pinned`・`main`(PR 全体の差分)。左に始点の版(行番号は青)、右に T。
 - `Space`:どこから比べていても、右(T)の行と重なる `base..T` の hunk(複数なら全部)に T で印を付ける。重なる hunk が無い(始点からの変化が PR の差分に入っていない。例:途中で入れて戻した)ときは印を付けず、その行の近くに `Not marked: this change isn't in the PR diff`・どのコミットで入りどのコミットで消えたか・`Esc` で消す、を出す。
@@ -506,9 +507,9 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 
 **3. コメント(段 5)とのつなぎ口。段 4b では起点を印に縛らない形にしておく**
 
-- 段 4b の比較の部品は、`(from の版, to の版, path)` を受けて任意の 2 版の差分を返す(印・最後に見た版・Pinned・main は、from を決める呼び方の違いだけ)。コメントは段 5 で、`original_commit_id`・`original_line` の版から T への断面を同じ部品で出す。
-- 埋もれたコメントを押すと書いた版→T の断面を開く(`Back to timeline` で戻る。「`<sha> <メッセージ> — changed these lines →`」で挟まれたコミットを出し、`Lines changed`・`Untouched` の印を付け、「直った」とは言わない)。書いた版が取れないときは `diff_hunk` の断片だけを左に出す(`Commented version unavailable`・印は `Check by comparing`)。自分のコメントの版は印と同じく ref に残す。これらは段 5。
-- 未決(段 5 の前に決める。段 4b では出さない):他人のコメントを年表・一覧に含めるか、`Resolve` を GitHub に返すか、返信の出し方。
+- 段 4b の比較の部品は、`(from の版, to の版, path)` を受けて任意の 2 版の差分を返す(名前を変えたファイルでは from と to で path が違う。段 5 ② で `diff_from_paths` を足す)(印・最後に見た版・Pinned・main は、from を決める呼び方の違いだけ)。コメントは段 5 で、`original_commit_id`・`original_line`(GraphQL では `originalCommit`・`originalLine`。9 の「アンカーの版」)の版から T への断面を同じ部品で出す。
+- 埋もれたコメントを押すと書いた版→T の断面を開く(`Back to timeline` で戻る。「`<sha> <メッセージ> — changed these lines →`」で挟まれたコミットを出し、`Lines changed`・`Untouched` の印を付け、「直った」とは言わない)。書いた版が取れないときは `diff_hunk` の断片だけを左に出す(`Commented version unavailable`・印は `Check by comparing`)。読んだスレッドの書いた版は ref に残す(「9. コメント」の 6)。これらは段 5。
+- 未決だった 3 件(他人のコメントを年表・一覧に含めるか、`Resolve` を GitHub に返すか、返信の出し方)は、ユーザーが答えた(2026-12-04)。答えと段 5 の形は「9. コメント」。
 - **head より前の T を選んだとき(ユーザー確定 2026-12-04)**:T では言語サーバーを切り、読むだけにする。定義へのジャンプ・hover は head の版のときだけ有効で、T のあいだは下の帯に `LSP off at <sha>` を出す(head に戻せば元どおり)。作業ツリーは動かさず、T の全文と差分は git から取る。T 用の worktree を別に作る形と、1 つの worktree を T にチェックアウトし直す形は採らない。T で定義を追いたい要望が出たら、読んでいる行から head の同じ場所を開く形(`Open at head`)を足す。
 
 **PR の分け方(残り)**
@@ -526,7 +527,7 @@ PR①(#16)・②(#17)は上の形のうち、印・ref・掃除・取得・`変�
 - GitHub への読み書きは、すべて `gh` に任せる。アプリは GitHub の API を直接呼ばない。
 - 使うもの:
   - PR の情報:`gh pr view <番号> -R <host>/<owner>/<repo> --json number,title,url,state,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository`
-  - コメント(後の段):`gh api --hostname <host>` で review comment の API を呼ぶ(「9. コメント」)。
+  - コメント(段 5):読むのと `Resolve` は `gh api --hostname <host> graphql`、送るのは `gh api --hostname <host>` の review と返信の REST(「9. コメント」)。本文は標準入力で渡す。
 - 出し先は、開いた PR の host・owner・repo をアプリが自分で引数に埋める。gh の `{owner}`・`{repo}` の置き換え(いまいるディレクトリの remote で埋まる)は使わない。
 - 包むコマンドを設定で変えられる。`wrapper` を前に付けて起こす:
 
@@ -731,27 +732,207 @@ closed = true      # false で、閉じた・マージした PR を理由には�
 - 窓を操作する自動の道が無いので、app の層の試験(キー操作・hover・帯の組み)と、README の「ファーストパイロット」の手順で確かめる。手順はユーザーが自分の公開の PR で触る。
 - 段 3b の残り(窓の中の ⌘クリック・画面の before/after)も、同じ手順の中で見る。
 
-## 9. コメント(後の段。つなぎ口だけ決める)
+## 9. コメント(段 5)
 
-- 付け先は、差分の部品の行の範囲(path、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。hunk の中の行に限る(GitHub は差分の外の行を受け付けず、レビューごと 422 で断るため。`+` も hunk の溝にだけある)。1列でも左右でも同じ形で、左右では左の欄が `LEFT`、右の欄が `RIGHT`。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写る(1行だけのときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる)。
-- 書いたコメントは、まず手元の下書きに置く(`$XDG_STATE_HOME/hunk-review/drafts/…`)。`送る` で、下書きを1つのレビューにして送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。host・owner・repo は開いた PR のものを埋め(「7. gh の呼び出し」)、本文は標準入力で渡して引数に載せない。`event`(既定は `COMMENT`)を必ず入れる(省くとレビューは `PENDING` のまま残り、届かない)。
-- 文を書く欄は lievre の Textarea(gpui の `EntityInputHandler` で IME を受ける)。
-- core に次の口だけ先に置く。中身は後の段で作る。
+段 4b の画面の確定(「段 4b の画面と印のかたち」の「3. コメント」)と、未決だった件へのユーザーの答え(2026-12-04・2026-12-05)を合わせた形。画面モックは「Your idea 3」(Comment)・「Idea 3 fallback」(CommentFallback)・「Your idea 5」の年表のコメント列と `buried`。
 
-```rust
-// start は1行だけのとき None
-pub struct CommentAnchor { pub path: String, pub start: Option<(Side, u32)>, pub side: Side, pub end: u32 }
-pub struct DraftComment { pub anchor: CommentAnchor, pub body: String }
-// commit はコメントごとでなく、レビュー(下書きの束)に1つ。API の commit_id に写る
-pub struct DraftReview { pub commit: String, pub event: ReviewEvent, pub comments: Vec<DraftComment>, pub body: String }
-pub enum ReviewEvent { Comment, Approve, RequestChanges }
+**ユーザーの答え(2026-12-04)**
 
-pub trait ReviewSink {
-    fn submit(&self, pr: &PrRef, review: &DraftReview) -> anyhow::Result<()>;
+- 他の人のレビューコメントも、年表と一覧に出す(自分のものに限らない)。
+- アプリで `Resolve` を押したら、GitHub の会話も resolve にする(`Unresolve` も返す)。
+- 返信は、年表ではスレッドの最初のコメントの 1 点にまとめ、返信の数を添える。
+
+**ユーザーの答え(2026-12-05)**
+
+- head でない版 T でもコメントを書ける。T ごとに 1 つのレビューにまとめて送る。force-push で外れた版(`Gone`)では書けない。
+- 返信も下書きに置き、`Send` でまとめて送る。
+- `Send` のときに 1 回確かめを挟む(`Send N` と `Cancel`)。
+- 読んだすべてのスレッドの書いた版を ref に残す(自分のコメントに限らない)。
+- `Approve` と `Request changes` も段 5 に入れる。`Send` のときに `Comment`・`Approve`・`Request changes` を選ぶ。自分の PR での扱いは下の「送る」で決めた。
+
+### 1. コメントの元と、付ける版
+
+- コメントは GitHub のレビューコメントのスレッド。読むのは `gh api graphql` の 1 本の問い合わせ(下の「読む」)で、スレッドごとに `path`・`diffSide`・`startDiffSide`・`originalLine`・`originalStartLine`・`isResolved`・`subjectType`・`viewerCanResolve`・`viewerCanUnresolve`、コメントごとに `fullDatabaseId`・`author.login`・`body`・`createdAt`・`originalCommit.oid`・`diffHunk`・`replyTo.fullDatabaseId`・`state` を取る(スレッドとコメントの `pageInfo` も)。id は `databaseId`(Int、32 ビット)でなく `fullDatabaseId`(BigInt。文字列で返る)を u64 に直して持つ(2^31 を超える id で壊れないように)。① ② の問い合わせは `databaseId` を読み、`state` を読んでいないので、③ で直す。
+- **書いた版**(コメントを描ける版)は、スレッドの最初のコメントの `originalCommit`(以下 C)と `originalLine`(・`originalStartLine`)で決める。消えず、push で動かないので、迷わない。`line`(GitHub がいまの head に写した行)と `isOutdated` は使わない。
+  - `RIGHT` のスレッドは、C のファイルの行。
+  - `LEFT` のスレッドは、C の merge-base(PR の base との)のファイルの行(GitHub の `LEFT` は、その版の差分の旧側を指すため)。merge-base(C) は読むたびにいまの base から求めるので、base を付け替えると版がずれうる。ずれて blob が合わなければ `buried`(断面は blob の比べか fallback)になる。GitHub の画面で 1 コミットを選んで付けた `LEFT` のコメントが merge-base(C) でなく parent(C) を指すかは ④ で確かめる。base の付け替え(base の枝が squash・rebase でマージされて自動で付け替わったとき)では、欄の merge-base(T) も同じく動くので blob が合っても付け替える前の版とは限らない。根の `diffHunk` の旧側と行の中身を比べて合わなければ `buried` にする直しを、`LEFT` のスレッドすべてに ③ か後の段で入れる。
+  - 以下、この「書いた版のファイル」を**アンカーの版**と呼ぶ(`RIGHT` は C、`LEFT` は merge-base(C))。
+- **名前を変えたファイル**:スレッドの `path` は C の側の名前。merge-base(C)..C で名前を変えたファイルの `LEFT` のスレッドは、merge-base(C) に `path` が無いので、段 5 では追わず `buried`(断面は fallback)にする(旧側の名前に引き直すのは後の段)。断面(9 の 4)で C..T のコミットをたどるときは、`-M` の組の名前の変更を追う(中身も変えたコミットは、その差分でアンカーの範囲を写し、範囲に重なれば挟む)。断面の右は、追った先の path の T の全文(`Since` がその path を返す。追えないとき・T が C の子孫でないときは元の path)。`FILE` のスレッドも `-M` の名前の変更を追い、追った path を触ったコミットを挟む。描けるか(9 の 2)の blob の比べは同じ `path` でだけ行うので、C のあとで名前を変えたファイルのスレッドは `buried` になる。
+- 返信(`replyTo` のあるコメント)はスレッドの最初のコメントに付く。返信も同じスレッドの中に時刻の順に描く。
+- ファイルに付けたコメント(`subjectType` が `FILE`)は行を持たない。年表と一覧には出し、差分の行の段には描かない。一覧か年表から押すと、描けるときはそのファイルを開いて差分の下の面にスレッドを出し、`buried` なら断面を開く(9 の 4「描く」)。
+
+### 2. 描けるか(`buried`)
+
+- スレッドは、いま画面に出ている差分の欄(1列の新旧、左右の左・右、比べの左・右)のうち、**その欄のファイルの blob がアンカーの版の同じ path の blob と同じ**ものに描く。blob が同じなら行番号もそのまま合うので、行の写しは要らない(C のあとでそのファイルを触っていなければ、head の差分にもそのまま描ける)。blob が合っても、アンカーの行がその欄の差分に無ければ `buried`。
+  - 比べ(`Last viewed`・`Pinned`)の左の欄は、差し替えた hunk の範囲の行だけが始点の版で、範囲の外は base のまま。blob が合っても、アンカーの行がその範囲の外ならその欄には描かない。
+  - 2 進のファイルのスレッドは、`FILE` を含めていつも `buried`(断面は `Binary`)。
+  - `FILE` のスレッドで、アンカーの版にファイルが無いとき(ファイルを消した変更へのコメント)は、merge-base の blob で比べる。
+- 表示中の T の PR の差分の欄(1列の新旧、左右の左・右)に描けないスレッドは `buried`。比べの左の欄に合えばそこにも描くが、`buried` の印・ピル・一覧は変えない(`Compare from` を替えても `buried` は変わらない)。年表では点線の吹き出し、差分の中では、そのファイルの先頭の帯に `N buried · open` の点線のピルにまとめる。押すと「書いた版 → T の断面」(9 の 4)を開く。
+- blob の比べは `git cat-file --batch-check` で `<版>:<path>` の oid を引く(「差分の取り方」と同じ呼び出し)。アンカーの版が手元に無ければ、取る(9 の 6)まで `buried` とする。
+
+### 3. 年表と一覧
+
+- **年表**(段 4b の左上):スレッドごとに 1 点。置く行は C の行(`RIGHT`・`LEFT` とも)。中身は `<login>` と本文の最初の行の頭、返信があれば `+N`(返信の数)。描けないものは点線(`buried`)。解決済みのスレッドは薄くし、`Resolved` を添える。
+  - C が年表に無いとき(force-push で外れた):ref に残っていれば(9 の 6)、`Gone` の並びに C の行を足し(点線の丸と `Kept`)、そこに置く。取れなければ(C が年表に `Gone` の行としてあっても中身が取れないときも)、`Gone` の並びの最後に `Commented version unavailable` の行を 1 つ作り、そこにまとめる。
+  - 年表の行の右の列の数(「コメントの数」)は、その行に置いたスレッドの数(返信は数えない)。
+- **`Hunks at <T>` の一覧**:一番下に `Threads (N)` の群を足す。解決していないスレッドを、`path` と行(`L120–122`。始まりと終わりの側が違う範囲は終わりの行だけ。`FILE` のスレッドは `file`)、`<login>`、描けないものは `buried` で並べる。解決済みは `N resolved · hidden` と数だけ出す(この版で見た hunk と同じ扱い)。押すと、描けるものはその行へ送り、描けないものは断面を開く。
+- 左の帯の一番下の進みに、解決したスレッドの数を足す(文言は9 の 10 のキー `{resolved}/{n} thread(s) resolved` が正。モックの `0 of 2 threads resolved` は同じもの)。
+
+### 4. 描く:差分の中のスレッド、書いた版 → T の断面
+
+- **差分の中**:スレッドはアンカーの終わりの行の下に、差分の行と同じ幅の段として差し込む(左右では、描ける側の欄の下に置き、反対の欄は空の地)。段の中は、コメントごとに `<login>`・時刻・本文(lievre の MarkdownText)、下に `Reply`・`Resolve`(解決済みは `Unresolve`)。アンカーの範囲の行番号の地の色(モックの `anc`)は断面の左の欄にだけ付ける(差分の中の溝の地は lievre に口が無いので後の段)。
+  - 解決済みのスレッドは、段を畳んだ 1 行(`Resolved` と `<login>`)で出し、押すと開く(開いた見出しの `Resolved` を押すと畳む)。段の高さは中身で決まるが、2×184px で頭打ちにし、中をスクロールする。
+  - 差分の下の固定の面に出すのは、`FILE` のスレッドと、押したのに段にできなかったスレッドだけ(アンカーの行が差分に無いスレッドは、9 の 2 で `buried`)。
+  - 段の高さは中身で決まるので、差分の部品(lievre の UnifiedDiff・SplitDiff)に「行のあとに高さを持つ段を差し込む」口を足す(下の「lievre に足すもの」)。段は行の並びの一部で、スクロールで行と一緒に動く。全文を出す要件は変わらない(段の分だけ並びが伸びる)。
+- **書いた版 → T の断面**(Your idea 3):`buried` のピル・年表の点線の吹き出し・一覧の行・キー `o`(いまのファイルの解決していない `buried` のスレッドを、path と行の順に断面を閉じて押し直すたびに巡る。ピルも同じ。解決済みは年表からだけ開く)で開く。
+  - `FILE` のスレッド(行を持たない)は、スレッドを左の欄の頭に出す。T が C の先祖のときは下の決まり(`Check by comparing`)が先。挟むコミットは C..T のうち追った `path` の中身を変えたもの(名前だけの変更は挟まない)、印は挟んだコミットでなく C と追った先の T の blob で決め、違えば `Lines changed`、同じなら `Untouched`(途中で変えて戻したときは、コミットを挟んだまま `Untouched`)。C にファイルが無い(消した変更へのコメント)とき、T にあれば空の左と T の全文、どちらにも無ければ断片と `Check by comparing`。
+  - 帯:`Since comment` と `Back to timeline`(`⌃-` でも戻る。断面が開いているあいだの `⌃-` は、定義へのジャンプの戻るより先に断面を閉じ、開く前のタブと位置へ戻す)。左にアンカーの版の全文(行番号は青)、右に T の全文。段 4b の比べの部品に、`Review::diff_from_paths(path, since.target_path, アンカーの版)` を渡して作る(右は名前の変更を追った先の path)。左のアンカーの行の下に、スレッドを描く。
+  - スレッドの中に、C..T(`git rev-list --ancestry-path C..T`)のコミットのうち**アンカーの行を変えたもの**を、時刻の順でコメントの間に挟む:`<sha> <メッセージ> — changed these lines →`。まずアンカーの範囲を C のファイルへ写す(`RIGHT` はそのまま、`LEFT` は merge-base(C) → C の差分で写す。C で消された行は幅 0 の範囲になる。merge-base(C)..C のコミットは、コメントが指している変更そのものなので挟まない)。どのコミットが変えたかは、C..T のコミットを古い順にたどり、コミットごとの差分(親 → そのコミット、同じ呼び出し)でアンカーの範囲を写しながら、範囲に重なる変更があるかで決める(段 4b の行の写しを使う)。
+  - スレッドの下に印:挟んだコミットがあれば `Lines changed`、無ければ `Untouched`。「直った」とは言わない(機械には分からない)。
+  - T が C の先祖のとき(古い T を表示して、あとの版で書いたスレッドを開く)は、コミットを挟まず印は `Check by comparing`(C で足した行は T に無いので、比べると変わったように見えるため)。
+  - T が C の子孫でも先祖でもないとき(rebase の前に書いたコメントを、rebase のあとの T で開くなど)と、C..T に年表に無いコミットがあるときは、コミットを挟まず、印は C に写した範囲の行の並びが T のファイルにそのまま残っているかで決める。T の中で、元の行の位置に一番近いところから上下に広げて同じ並びを探し(同じ距離なら上を先に)、見つかれば `Untouched`、無ければ `Lines changed`。上に行が入っただけでは `Lines changed` にしない。行の終わり(`\n`・`\r\n`)の違いは比べない。C に写した範囲が幅 0 のとき(消した行への `LEFT` のコメント)は、前後の 2 行の並び(ファイルの頭や終わりではある分だけ)で探し、T が空なら `Check by comparing`。
+- **書いた版が取れないとき**(Idea 3 fallback):左はコメントの `diffHunk` の断片だけを出し、断片の上下は斜線の地、帯は `Commented version unavailable`、行ごとの差分は出さない、印は `Check by comparing`。右は T の全文。断片の行を右のどこに並べるかは、断片の最後の行(コメントの付いた行)と同じ中身の行を、T のファイルで `originalLine` に一番近いところから探し、見つからなければ `originalLine`(ファイルの長さで頭打ち)に合わせる。`LEFT` のコメントでは、断片の最後の行は消した行で `originalLine` も旧側の番号なので、代わりに断片の新側の行(文脈か足した行)と、その新側の行番号で合わせる。スレッドの中には、C が PR から外れて取れないと分かるとき(`original_missing`)だけ `Later commits were force-pushed · compare with the nearest lines on the right` の 1 行を挟む(fetch の失敗などほかの理由では帯だけ)。
+
+### 5. 書く:行を選んで下書きに置き、まとめて送る
+
+- **付け先**:差分の行の範囲(`path`、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写す(`path` は名前を変えたファイルでも PR の差分の新しい名前。旧い名前で送るとレビューごと 422 になる。1 行だけ(始まりと終わりの側と番号がどちらも同じ)のときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる。`LEFT` n → `RIGHT` n は 2 行の範囲として送り、GitHub が受けるかを ④ で確かめる)。
+- **付けられる行**:表示中の T の PR の差分(merge-base(T)..T)の hunk の中の行だけ(GitHub は差分の外の行を受け付けず、レビューごと 422 で断る)。
+  - `RIGHT`:T の側の行(1列では文脈の行と足した行、左右では右の欄、比べでは右の欄)で、hunk の中のもの。
+  - `LEFT`:左の欄が merge-base(T) のときだけ(1列の消した行、左右の左の欄、`Compare from` が `main` のときの左の欄。1列・左右とも、比べの中では差し替えた範囲の外の、merge-base(T) の行だけ)。`Last viewed`・`Pinned`・断面の左の欄(T の差分の旧側でない版)からは付けられない。
+  - どの hunk かは、比べ(`Last viewed`・`Pinned`)の中でも、いつも PR の差分(merge-base(T)..T)の hunk で決める。範囲の判定、溝の `+` を出す行、`a` の既定の行のどれもそう。比べの中の溝の `+`(段 4 の溝と同じく hunk の帯の上端に 1 つ)は、比べの hunk が重なる PR の hunk がちょうど 1 つのときだけ出し、その PR の hunk の付けられる最初の変えた行(比べでは `RIGHT`)に開く。付けられる変えた行が無い PR の hunk(比べの中の削除だけの hunk)には `+` を出さず、`a` は `Can't comment here`。比べの中でキャレットが無いときの `a` も同じ。
+  - 範囲は 1 つの hunk の中に収める(GitHub は hunk をまたぐ範囲も断るため)。範囲の始まりと終わりの側は、同じか `LEFT` → `RIGHT`(1列で消した行から足した行まで、など)だけにする。`RIGHT` で始まり `LEFT` で終わる範囲(1列で文脈の行から下の消した行まで)は GitHub が断るはずなので、始まりの文脈の行を `LEFT` の行番号へ写して `LEFT` → `LEFT` にする。始まりが足した行(`LEFT` の番号が無い)とき、または写すと間の足した行が範囲から落ちるときは `Can't comment here` で断る(選んだ行と違う範囲に黙って付けない)。どちらも ④ で API に通して確かめる。
+- **付ける版**:コメントの `commit_id` は表示中の T。T が head でなくても付けられる(GitHub は T の差分の行として受け、head までに行が変わっていれば outdated として出す)。`Gone`(PR から外れた版)では付けられない(GitHub が受けないため)。T を移っても、下書きは書いたときの T に付いたまま残る。
+- **始め方**:差分の行を選び(ドラッグ・Shift+クリック。いまの選択の口)、溝の `+` を押すか、キー `a` を押す。`a` では、選択が無ければキャレットの行、キャレットも無ければいまの hunk の最初の変えた行。キャレットが削除だけの hunk の文脈の行にあるときは、その hunk の消した行の全部(`LEFT` の始まりから終わり)にする(段 4 のキャレットは head 側の行だけを渡るため)。いまの hunk も無ければ `Can't comment here`。`+` では、選択かキャレットが押した hunk の中にあるときだけそれを使い、そうでなければ押した hunk の最初の変えた行にする(残っているキャレットで別の hunk に開かない)。キーだけで消した行の途中を選ぶ手は段 5 には無い(マウスで選ぶ)。選択が付けられない行を含むときは、付けられる行だけに縮めず、帯 `Can't comment here` を出して何もしない。
+- **書く欄**は 1 つの窓に 1 つだけ。書きかけがあるあいだに別の欄を開く(別の行の `+`・`a`・`Reply`)、T を替える、再読込する、タブやファイルを替えるときは、先に `Discard?` を挟む(取り消せば元の操作をやめる)。コメントの読み直し(送ったあと・`Resolve` のあと)で段を組み直すときは、欄と書きかけを保つ。
+- **書く欄の形**:選んだ範囲の終わりの行の下に、スレッドと同じ段として lievre の Textarea(IME を受ける。下の「lievre に足すもの」)を差し込む。ボタンは `Add to draft`(`⌘Enter`。linux は `Ctrl+Enter`)と `Cancel`(`Esc`)。`Cancel` で書きかけを捨てる前に、空でなければ `Discard?` の確かめを挟む(もう一度 `Esc` か `Discard` で捨てる)。
+  - 欄にフォーカスがあるあいだは、画面のキー(`j`・`k`・`Space`・`c`・`v` など)は効かない(段 4 の決めのとおり)。
+- **下書き**:`Add to draft` で、手元の下書きのファイルに書く(下の「下書きの保存」)。下書きの行番号は書いた T のものなので、差分に描くのは書いた T を表示しているときだけ(比べの中では、`LEFT` の下書きは差し替えた範囲の外にだけ描く)。force-push で外れた T でも、年表に印の `Kept` の行として残っていれば、その T を表示したときに `Gone` の印で描き `Delete` だけを出す。ほかの T では年表(書いた T の行)と一覧だけに出す。下書きは差分の中に、スレッドと同じ段に `Draft` の印を付けて描き、`Edit`・`Delete` を出す。年表には書いた T の行に、一覧には `Threads` の群に `Draft` として出す。上のヘッダーに `Draft N`(N は全部の T の下書きの数)と `Send`。
+- **返信**:スレッドの `Reply` で、スレッドの下に同じ欄を出す。返信も下書きに置き、`Send` でまとめて送る(下書きに貯めて `Send` で出す流れは GitHub の「Start a review」に近いが、返信は 1 件ずつ届く)。
+- **送る**:`Send` を押すと確かめの段に替わる(外に出る操作なので 1 回挟む。信頼の `許す`・`やめる` と同じ形)。確かめの段には、レビューの種類の切り替え(lievre の Button の並び:`Comment`・`Approve`・`Request changes`。選んだものを強調する。Segmented には項目ごとの押せない形とツールチップの口が無いので使わない。既定は `Comment`)、まとめの本文の欄(Textarea。空でよい。placeholder `Summary`)、`Send N` と `Cancel` を出す。`Send N` の N は送る下書き(コメントと返信)の数(0 件で `Approve`・`Request changes`・本文だけの `Comment` を送るときは `Send review`)。GitHub に自分の `PENDING` のレビューがあるあいだは(下の「読む」)、帯 `Pending review on GitHub` を出したまま `Send` を押せない(返信が PENDING のレビューに吸い込まれて届かないおそれがあるため)。`Gone`(force-push で消えた T)の下書きと、行き場の無い返信の下書き(根のコメントが読んだスレッドに無い。消された、など)は、送れないので N に数えず送る列から外し、確かめの段に `{count} can't be sent` とそれらの下書きの一覧(`Delete` つき)を出す。差分や年表に描く場所が無いことがあるので、`Delete` はここでも出す。
+  - ヘッダーの `Send` は、PR を開いていて、自分の `PENDING` のレビューが無ければいつも押せる。最後のコメントの読みが失敗しているあいだは、自分の PR か・`PENDING` があるかが分からないので押せない(`Approve`・`Request changes`・本文だけの `COMMENT` は下書き無しでも出せるため)。既定の種類はいつも `Comment`(承認は取り消せないので、選ばない限り出さない)。確かめの段の `Send N`/`Send review` は、`Comment` では送れる下書きが 0 件でまとめの本文が空のあいだ押せない(自分の PR で下書きが 0 件なら、まとめを書くまで押せない)。
+  - `Request changes` は GitHub がまとめの本文を求めるので、本文が空のあいだ `Send N` を押せず、欄の下に `Request changes needs a summary`。
+  - **自分の PR**(PR の author が `viewer.login` と同じ)では、GitHub が `Approve`・`Request changes` を受けない(422)ので、切り替えの 2 つを `disabled` にし、ツールチップ(アプリで付ける) `Not available on your own pull request`。
+  - `Approve`・`Request changes` は、PR のいまの head に付ける(古い T を承認しても GitHub では古い版への承認になるため)。head が動いていたときの扱いは下の「送る直前」。下書きのうち、head の T のものはこのレビューに入れ、ほかの T の下書きは先に `COMMENT` のレビューで送る。
+  - 表示中の T が head でないとき(年表で head でない行を選んだとき)に `Approve`・`Request changes` を選ぶと、確かめの段に `Reviews <head の短い sha> (latest)` の 1 行を出す(見ている版でなく head に付くことを知らせる)。
+  - 送る直前に、PR の `headRefOid` と `reviews(states: PENDING)` を読み直す。`PENDING` のレビューができていれば何も送らず帯 `Pending review on GitHub` を出す(返信を先に送るので、読んだあとに GitHub の画面で始めたレビューに吸い込まれないように)。head が読み込んだときから動いていたら、`Approve`・`Request changes` では何も送らず帯 `New commits were pushed · reload` を出す(読み込み直してから選び直す)。`Comment` では、読み直した head が読み込んだときの head の子孫なら送り(各レビューは書いた T に付くので、付け先は変わらない)、子孫でない(force-push で T が外れうる)なら何も送らず同じ帯を出す。本文だけのレビューの `commit_id` は、送る直前に読み直した head。
+  - 送る順は、返信(2)を先に、レビュー(1)を古い T から、まとめの本文を載せるレビューを最後にする。
+  1. 新しいコメントを、`commit_id`(T)ごとに 1 つのレビューにまとめて送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。本文(`commit_id`・`event`・`body`・`comments`)は標準入力で渡し、引数に載せない。`event` を必ず入れる(省くとレビューは `PENDING` のまま残り、届かない)。`COMMENT` のレビューを古い T から送り、選んだのが `Approve`(`APPROVE`)・`Request changes`(`REQUEST_CHANGES`)なら、最後に head の T のレビューをその `event` とまとめの本文で送る(head の下書きが無ければ `comments` は空)。`Comment` を選んだときは、まとめの本文を最後の(head に近い)レビューの `body` に入れる。送れるコメントの下書きが無い(返信だけか 0 件か `Gone` だけの)ときにまとめが空でなければ、head に `comments` が空の `COMMENT` のレビューを作って本文を載せる。途中のレビューか返信が失敗したら、そこで止め、残り(`Approve`・`Request changes` のレビューを含む)は送らない(送れていないコメントを残したまま承認しない。二重送りの説明とも揃う)。まとめの本文は下書きのファイル(`review`)に持ち、まとめを載せたレビューが通った直後に消す(失敗しても書き直さずに済み、通ったまとめを二重に送らない)。種類は残さず、次の `Send` でもいつも `Comment` から選び直す(承認を知らずに出さないため)。何も送らずに止めたとき(送る直前の確かめ)は `review` を書かない。古い T の `COMMENT` のレビューは `body` が空で `comments` だけを持つ。`Comment` でまとめが空なら、最後のものを含めてどのレビューも `body` が空になる。GitHub が空の `body` の `COMMENT` を受けることは ④ で確かめる(受けないときは、まとめは最後のレビューにだけ載せ、`body` が空になるレビュー(まとめが空なら最後のものも)には決まった短い本文 `Comments on {sha}` を入れる。GitHub に送る文なので訳さず英語で固定する)。
+  2. 返信は 1 件ずつ(レビューより先に送る):`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/comments/<最初のコメントの fullDatabaseId>/replies --input -`(本文は `{"body": …}` を標準入力で)。
+  3. 送れたものから下書きのファイルから消す(レビュー 1 つ・返信 1 件ごとに、送れた直後に消して書き戻す)。失敗したものは残し、帯 `Send failed` を出し、伏せ字を通したエラーの文を標準エラーに出す。送れたかどうかが分からない失敗(時間切れなど)も残すので、もう一度送ると二重になりうる。失敗のあとも、送れていたかを画面で確かめられるようコメントを読み直す。その旨は README に書く。
+  4. 1 が 422 で断られたら、`reviews(states: PENDING)` を読み直し、あれば帯 `Pending review on GitHub`(GitHub の画面で送るか消してもらう)、無ければ `Send failed` と断られたレビューの T(`Reviews {sha}`)を出す(下書きの行が差分の外になった、など)。送る前に下書きを merge-base(T)..T の hunk に当て直し、外れたものを `{count} can't be sent` に回すかは ③ で詰める。ほかに ③ で詰めるもの:最初の読みが終わるまで `Send` を押せなくするか、`Comment` で head が動いたときの子孫の確かめ方(clone に無い head を fetch するか compare の API か、確かめの失敗の扱い)、`Discard?` の対象(書きかけのまま `Send`、確かめの段のまとめ)とまとめの欄の `⌘Enter`、`Tab` で別の hunk の溝に渡ったらその hunk をいまの hunk にするか、`LEFT` の下書きに merge-base を控えて base の付け替えで当て直すか、`Discard?` の対象に窓を閉じる・断面を開く・`Compare from` を替えるを足すか、`Send` と確かめの段にキーで届く道、`APPROVE`・`REQUEST_CHANGES` を送る直前にも `headRefOid` を読み直すか、`Comments on {sha}` をコードの定数に置き(en.json・ja.json に入れない)短い sha にするか、`submit`・`reply` の失敗の種類(断られた・送れたか分からない・ほか)、行の無い `Gone` の T の下書きは一覧と確かめの段だけに出すこと、年表に無い C が読み込んだときの head の子孫(開いたあとに push されたコミット)なら外れたと扱わず `New commits were pushed · reload` を出すこと、`viewerCanReply` を読んで `Reply` を出し分けるか、側の違う範囲(`LEFT` a → `RIGHT` b)で a > b を GitHub が受けるか(④)、削除だけの hunk で `+` も `a` と同じく消した行に開くか、下書きを年表の行の数と `Threads (N)` に数えるか、下書きの JSON に `kind` の札を足すか、`fullDatabaseId` の無い GitHub Enterprise Server で `databaseId` に戻す道、名前を変えたファイルの `LEFT` は `Can't comment here` にするか(読む側が merge-base(C)..C の名前の変更を追えるようになるまで。送った直後に `buried` になるため)。
+  5. 送ったあとは、コメントを読み直す(下の「読む」)。
+- **`Resolve`**:`Resolve`・`Unresolve` は、読んだスレッドの `viewerCanResolve`・`viewerCanUnresolve` が真のときだけ出す(書き込み権の無い PR では出さない)。スレッドの `Resolve` は、下書きにせず、押したときに `gh api --hostname <host> graphql -f query=… -f threadId=<id>` で `resolveReviewThread(input: {threadId})` を送る(`Unresolve` は `unresolveReviewThread`)。返った `isResolved` で画面を直し、`can_resolve`・`can_unresolve` も入れ替える(解決できた人は戻せる、と見なす。正しい値は読み直しで取る。④ で確かめる)。失敗は帯 `Resolve failed`(`Unresolve` は `Unresolve failed`)で、GitHub 側では通っていることがあるので、失敗でもコメントを読み直す。
+
+### 6. 書いた版を手元に残す(非公開の ref)
+
+- 印と同じく、スレッドのアンカーの版のもとになる C を `refs/hunk-review/comments/pr-<番号>/<C>` で gc から守る。自分のコメントに限らず、読んだすべてのスレッドの C を守る(他の人のコメントも年表に出すので。ref は C ごとに 1 つで、数はコミットの数で頭打ち)。
+- 作る時:コメントを読んだとき、clone の中に C があれば作る。無ければ、印の「取れない場合」と同じ fetch(`+<C>:refs/hunk-review/comments/pr-<番号>/<C>`、1 つの窓の中で C ごとに 1 回だけ)で取る。`Send` で送るときは、T を先に ref にする(送ったあとで force-push されても、自分のコメントの版が残る)。lock は `Repo::try_cache_lock_for` で 2 秒まで待ち、取れなければ警告して ref なしで進む。
+- 消す時:閉じた PR の掃除(30 日。印と同じ条件と `[cleanup] closed`)で、`refs/hunk-review/comments/pr-<番号>/` をまとめて消す。開いている PR の ref は消さない(コメントが消されても、次に閉じたときの掃除で消える)。
+- 下書きの T は、送るまでは ref にしない(PR から外れた T には送れないので、守っても使えない。下書きが残っているあいだに force-push で消えた T の下書きは、送れないので `Gone` の印を付けて残し、`Send` の確かめの段の一覧に `Delete` だけを出す)。
+
+### 7. 読む
+
+- `gh api --hostname <host> graphql -f query=… -f owner=… -f name=… -F number=… -f cursor=…` で、`repository.pullRequest.reviewThreads(first: 50, after: $cursor)` をページごとに読む(最初のページは `cursor` を渡さない。`$cursor: String` は null を許す。owner・name・cursor は `-f` で文字列のまま渡す。`-F` は値を数や真偽に変えるので、`2048` や `true` という名前のリポジトリで断られる)。PR の `author.login` も同じ問い合わせで取る(自分の PR の見分け)。スレッドの中のコメントは `comments(first: 100)` まで(100 を超えるスレッドは先頭の 100 件だけ出し、標準エラーに出す)。`viewer.login` も同じ問い合わせで取る(自分のコメントの見分け)。
+- `reviewThreads` には、閲覧者自身の送っていない(`PENDING` のレビューの)コメントも入る。コメントの `state` が `PENDING` のものは送り済みと分け、年表・一覧・数・`Resolve` に出さない。根が `PENDING` のスレッドはまるごと外す(返信だけが `PENDING` なら、その返信だけを外す)。コメントの無い `PENDING` のレビュー(GitHub の画面で始めてコメントを消したもの)は `reviewThreads` に出ないので、同じ問い合わせで `pullRequest.reviews(states: PENDING, first: 1)`(閲覧者自身のものだけが返る)も読む。どちらかがあれば帯 `Pending review on GitHub` を出す(送る前から知らせ、`Send` を止める)。① ② の問い合わせにはまだ `state`・`reviews(states: PENDING)`・PR の `author.login` が無いので、③ で足す。
+- 読む時:PR を開いたとき・読み込み直したとき・送ったあと・`Resolve` のあと。背景のスレッドで読み、画面を止めない。失敗したら、帯 `Comments unavailable` を出してコメントなしで進む(読み直しの失敗では、前に読んだスレッドを保つ)(印や差分は使える)。
+- アプリは読んだコメントを保存しない(毎回読む)。下書きだけを保存する。
+
+### 8. 下書きの保存
+
+- `$XDG_STATE_HOME/hunk-review/drafts/<host>/<owner>/<repo>/pr-<番号>.json`。一時ファイルに書いて名前を替える(印と同じ)。
+- 中身:
+
+```json
+{
+  "version": 1,
+  "pr": { "host": "github.com", "owner": "o", "repo": "r", "number": 58 },
+  "drafts": [
+    { "id": "d-…", "commit": "3f9c2e1…", "path": "app/models/a.rb",
+      "side": "RIGHT", "line": 22, "startSide": "RIGHT", "startLine": 20,
+      "body": "日本語のコメント", "createdAt": "2026-12-04T10:00:00Z" },
+    { "id": "d-…", "replyTo": 123456789, "body": "返信", "createdAt": "…" }
+  ],
+  "review": { "body": "まとめ" }
 }
 ```
 
-- 送ったあとの push で行がずれたときの扱い(GitHub の outdated の扱いに任せる)と、他の人のコメントを読んで出すのは、そのあとの段。
+- 返信は `replyTo`(スレッドの最初のコメントの `fullDatabaseId`)と `body` だけを持つ。`review` は送る途中で止まったときのまとめ(無ければ省く)。`id` はアプリが作る(時刻と乱数)。印と同じく、読み手が知らない項目は `#[serde(flatten)]` で保ち、書き戻しでも落とさない。
+- 下書きは同じ PR を開いている 1 つの窓だけが書く(段 4 の `pr-<番号>.lock` を握っているあいだ)。
+- 閉じた PR の掃除(30 日)で、下書きのファイルも消す。
+
+### 9. core の口
+
+段 4b で置いた比べの部品(`Review::diff_from`)と、ここで足すもの(② の PR で `Review::diff_from_paths(from_path, to_path, from, attempted)` を足す)。`ReviewSink` は試験で偽の gh に替えるための口。
+
+```rust
+pub enum Side { Left, Right }
+// start は 1 行だけのとき None
+pub struct CommentAnchor { pub path: String, pub start: Option<(Side, u32)>, pub side: Side, pub end: u32 }
+pub enum ReviewEvent { Comment, Approve, RequestChanges }
+pub enum Draft {
+    Comment { id: String, commit: String, anchor: CommentAnchor, body: String, created_at: String },
+    Reply { id: String, reply_to: u64, body: String, created_at: String },
+}
+pub struct Thread {
+    pub id: String,               // GraphQL の node id(resolve に使う)
+    pub path: String,
+    pub anchor: Option<CommentAnchor>, // FILE のスレッドは None
+    pub commit: Option<String>,   // C(originalCommit)。取れなければ None
+    pub resolved: bool,
+    pub can_resolve: bool,        // viewerCanResolve
+    pub can_unresolve: bool,      // viewerCanUnresolve
+    pub comments: Vec<Comment>,   // 最初が根、あとは返信(時刻の順)
+}
+pub trait ReviewSink {
+    fn threads(&self, pr: &PrRef) -> anyhow::Result<Threads>; // viewer と Vec<Thread>(PR の author と自分の PENDING の有無は ③ で足す)
+    fn preflight(&self, pr: &PrRef) -> anyhow::Result<Preflight>; // 送る直前の headRefOid と自分の PENDING のレビューの有無(③)
+    fn submit(&self, pr: &PrRef, commit: &str, event: ReviewEvent, body: &str, comments: &[NewComment]) -> anyhow::Result<()>; // Draft::Comment の中身だけ
+    fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> anyhow::Result<()>;
+    fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> anyhow::Result<bool>;
+}
+```
+
+- `Preflight`・`NewComment` の形と、下書きの JSON のばらの付け先(`side`・`line`・`startSide`・`startLine`)と `CommentAnchor` の写し方は ③ で決める。
+- `comments::read(sink, pr, review, attempted)`・`parse_page`:読む(偽の gh に替えられる)。`retain_commits`:C を ref に残す(9 の 6)。
+- `comments::place(threads, timeline, review, base, columns)`:スレッドごとに、年表の行(C の行・`Kept`・`Commented version unavailable`)と、表示中の欄ごとに描けるか(blob の比べ)を返す。
+- `comments::place_with_anchors`:置き場所を比べの欄と分けて控える形で、`AnchorBlobs`(`column_matches` で比べの欄に合うかを引く)も返す(② の PR で足す)。
+- `comments::since(thread, timeline, review, base)`:書いた版 → T の断面に要るもの(`Since` の `anchor_version`・`target_path`・`commits`・`status`(`LinesChanged`・`Untouched`・`CheckByComparing`)・`fallback`・`original_missing`)。
+- `comments::fallback_rows(thread, t_text)`:`diffHunk` の断片と、右に並べる位置。
+- `drafts::Drafts`:下書きのファイルの読み書きと、`commit` ごとのまとめ。
+
+### 10. キーと文言
+
+- キー:`a` で選んだ行(またはキャレットの行)にコメントを書き始める。`o` で `buried` の断面を開く(いまのファイルの解決していない `buried` を、断面を閉じて押し直すたびに順に巡る。9 の 4)。`⌘Enter`(linux は `Ctrl+Enter`)で `Add to draft`、`Esc` で `Cancel`。`Tab`・`Shift+Tab` で、見えている hunk の溝のチェックボックスと `+` と、差分の中のスレッドのボタンを順に渡る(段 4 で空けておいた `Tab` をここで効かせる)。渡ったボタンは `Enter` で押す。`Space` はいつも段 4 の「見た」のまま(ボタンにフォーカスがあっても渡さない。`Resolve` のあとの `Space` で `Unresolve` を書き込まないため)。`c` は段 4b の `Compare from` のまま。
+- 文言(英語の元。`en.json` に足し、`ja.json` に訳す。数で形の変わるものは `.one`・`.other` に分け、その数の引数は `{n}`(分けないものは `{count}`)。実装のキーが正):`Comment`・`Discard`・`Draft`・`Kept`(段 4b のキー `review.version_kept`)・`+N`(決まった形でキーにしない)・`Later commits were force-pushed · compare with the nearest lines on the right`・`{count} can't be sent`・`New commits were pushed · reload`・`Reply`・`Resolve`・`Unresolve`・`Resolved`・`Add to draft`・`Cancel`・`Discard?`・`Draft {count}`・`Send`・`Send {count}`・`Edit`・`Delete`・`buried`・`{count} buried · open`・`Thread(s) ({n})`・`{count} resolved · hidden`・`{resolved}/{n} thread(s) resolved`・`{n} thread(s)`(年表の列)・`Since comment`・`Back to timeline`・`{sha} {message} — changed these lines →`・`Lines changed`・`Untouched`・`Commented version unavailable`・`Check by comparing`・`Can't comment here`・`file`(一覧の `FILE` のスレッド)・`Send review`・`Send failed`・`Resolve failed`・`Unresolve failed`・`Pending review on GitHub`・`Comments unavailable`・`Approve`・`Request changes`・`Summary`・`Request changes needs a summary`・`Not available on your own pull request`・`Reviews {sha} (latest)`・`Reviews {sha}`。日本語の例:`コメント`・`返信`・`解決`・`解決を外す`・`下書きへ`・`取消`・`下書き 1`・`送る`・`埋もれ`・`行が変わった`・`手つかず`・`書いた版なし`・`比べて確かめる`。訳は ja.json の決まり(短く、カタカナ語は訳さない)で、PR で決める。
+
+### 11. lievre に足すもの(段 5)
+
+lievre の GPUI 版に足して、hunk-review の固定(`rev`)を上げる。
+
+| # | 部品 | 中身 |
+|---|---|---|
+| L12 | 文を書く欄(Textarea) | 複数行の入力。gpui の `EntityInputHandler` で IME を受ける(変換中の下線・確定・候補の窓の位置)。折り返し、キャレット・選択・コピー・貼り付け・取り消し(⌘Z)、`⌘Enter`(linux は `Ctrl+Enter`)・`Esc` のイベント、空のときの薄い字(placeholder)、読み上げの名前。高さは中身に合わせて伸び、上限で中をスクロールする |
+| L13 | 差分の段(DiffBlock) | UnifiedDiff・SplitDiff の行のあとに、高さを持つ段を差し込む口。段は行の並びの一部としてスクロールし、中身はアプリが渡す要素。左右では、どちらの欄の下に置くか(反対の欄は地だけ)を選べる。段の高さはアプリが測って渡す(中身が変わったら渡し直す) |
+| L2 の直し | 溝の `+` | `+` を押したときのイベント(`Comment { hunk }`)を足す。読み上げの名前を、いまの決め打ちの `コメント` から、アプリが渡す文言に替える(文言の機構に合わせる) |
+
+- 段は lievre #100 で、`uniform_list` に「行の高さの倍数の空の行」として並べ、中身を `UniformListDecoration` の層(`BlockLayer`)に重ねて描く形で入った。高さは行の倍数に切り上げる(段の下に少し余白が出る)。
+
+### 12. 段 5 で決めないこと
+
+- 送ったコメントの編集・削除(GitHub の画面で行う)。
+- 絵文字の反応、提案(` ```suggestion `)の当て方。本文は字のまま送り、描くときは MarkdownText の範囲で出す。
+- コメントの通知や、他の人の新しいコメントを自動で読み直すこと(読み直すのは開く・再読込・送ったあと・`Resolve` のあと)。
+
+### 段 5 の PR の分け方
+
+同じファイルを触らない単位に分ける。順番は ① ∥ ⓛ → docs → ② → ③ → ④(① は #23、ⓛ は lievre #99・#100 で入った)。
+
+- **docs**:この節と、段 4b の未決の行を答えで置き換える(この PR)。
+- **ⓛ lievre**(別のリポジトリ):L12 Textarea・L13 段・L2 の `+` のイベントと読み上げの名前。lievre の側で PR にし、マージしたら hunk-review の固定を上げる(固定の上げは ② に入れる)。
+- **① core:読む・置く・残す**:`comments.rs`(gh の GraphQL の読み、スレッドの形、`place`・`since`・`fallback_rows`)、`refs/hunk-review/comments/` の ref と取得(`repo.rs`)、閉じた PR の掃除に足す(`cleanup.rs`)。偽の gh と本物の git(push・`push -f`・rebase で外れた C、取れない C、LEFT のスレッド、ファイルのコメント)で試す。
+- **② app:見せる**:年表のコメント列・`Threads` の群・差分の中のスレッド(L13)・`buried` のピル・書いた版 → T の断面と fallback・`Resolve`(core の `ReviewSink::resolve` を含む)・`o`。lievre の固定の上げもここ。`--capture` で before/after。
+- **③ core+app:書いて送る**:`drafts.rs`(下書きの保存)と閉じた PR の掃除の候補に下書きのファイルを足す(`cleanup.rs`)、`ReviewSink` の送る・返信の gh の呼び出しと、問い合わせの `databaseId` → `fullDatabaseId`(`replyTo` も)・`state`・`reviews(states: PENDING)`・PR の `author.login` と、送る前の `headRefOid` の読み直し(core)、`+`・`a`・選択の範囲・Textarea・`Draft N`・`Send`(`Comment`・`Approve`・`Request changes` の切り替えとまとめの本文)・`Reply`・`Tab` の渡り(app)。② と同じ app のファイルを触るので、② のマージのあとの main から切る。
+- **④ 確かめ**:自分のリポジトリの PR に、日本語のコメントを送り、`Resolve` まで流す(外向きの操作なので、流す前に束ね役の OK を取る)。`Approve`・`Request changes` は自分の PR では GitHub が受けないので、自分の PR では押せないことを確かめ、本物に流すのは別のアカウントの PR を使えるときだけ(これも流す前に OK を取る)。直しが要れば PR にする。
 
 ## 10. nix(flake の案)
 
@@ -826,7 +1007,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 | 3 | LSP:TypeScript と Ruby の定義へのジャンプ、PR の外のタブ(L7)、戻る。信頼の設定 | TS のリポジトリと、信頼した Ruby のリポジトリで、PR のファイルからリポジトリの中の定義へ飛べて、戻れる。信頼していないリポジトリと、信頼したリポジトリへのフォークの PR・依存の定義を変える PR(push で変えたときも)で、`bundle install` が流れず、worktree の Ruby のファイルが読み込まれない |
 | 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
 | 4b | 付けたときの版との差分と年表:文言の機構(英語が元・日本語は JSON)、印を任意の T に付けられること、PR の年表と `Hunks at <T>`、`Compare from`(`Last viewed`・`Pinned`・`main`)の左右比較、`Space` と `Not marked`、`変更` の判定(行の写し)、印の非公開の ref とその掃除、取れないときの出し方(「段 4b の画面と印のかたち」) | 印を付けた hunk が push で変わったとき、`Last viewed` から見た版との差分だけが見える。どの版にも印を付けられ、`push -f` で消えた版は印があれば年表に点線で出て比べられ、取れなければ `前回の版なし`。`Space` で PR の差分に無い変化には `Not marked` が出る。画面の文言は `en.json` が元で `ja.json` で日本語になる |
-| 5 | コメント:Textarea(IME)、行の範囲を選んで下書きに置き、まとめて送る | 自分のリポジトリの PR に、日本語のコメントが付く |
+| 5 | コメント:スレッドを読んで年表・一覧・差分に置く、`buried` と書いた版 → T の断面、`Resolve`、Textarea(IME)で行の範囲に書いて下書きに置き、`Comment`・`Approve`・`Request changes` でまとめて送る(9) | 自分のリポジトリの PR に、日本語のコメントが付き、`Resolve` まで流れる(9 の ④) |
 
 段 0 のいまの進み(lievre の正式化の段 ① crate と flake、② tokens から Rust、③ Linux の CI、④ 配置の検査、⑤ 字間と `chws`、⑥ hunk-review の段 0 の部品 との対応):
 
