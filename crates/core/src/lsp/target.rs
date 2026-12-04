@@ -12,6 +12,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
+use crate::i18n::{t, t_args};
+
 /// Paths are relative to the worktree. Line and character are zero-based, in LSP units.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -40,7 +42,7 @@ pub fn file_uri(path: &Path) -> Result<Uri> {
     Url::from_file_path(path)
         .ok()
         .and_then(|url| url.as_str().parse().ok())
-        .with_context(|| format!("{} の file URI を作れない", path.display()))
+        .with_context(|| t_args("lsp_target.file_uri", &[("path", &path.display())]))
 }
 
 // Keep the URI as sent so even a malformed URI can be reported as Outside.
@@ -68,7 +70,7 @@ enum Response {
 
 pub fn classify(result: Value, worktree: &Path, changed_paths: &[String]) -> Result<Vec<Target>> {
     let response: Option<Response> =
-        serde_json::from_value(result).context("definition の答えが読めない")?;
+        serde_json::from_value(result).with_context(|| t("lsp_target.invalid_definition"))?;
     let definitions = match response {
         None => return Ok(Vec::new()),
         Some(Response::One(location)) => vec![location],
@@ -164,11 +166,13 @@ fn dependency(path: &Path) -> bool {
 pub fn read_worktree_text(root: &Path, path: &Path, limit: u64) -> Result<String> {
     ensure!(
         path.components().all(|c| matches!(c, Component::Normal(_))),
-        "作業ツリーの外"
+        t("lsp_target.outside_worktree")
     );
     let root = root.canonicalize()?;
     let real = root.join(path).canonicalize()?;
-    let relative = real.strip_prefix(&root).context("作業ツリーの外")?;
+    let relative = real
+        .strip_prefix(&root)
+        .with_context(|| t("lsp_target.outside_worktree"))?;
     let mut components = relative.components().peekable();
     let mut dir = open(
         &root,
@@ -186,14 +190,14 @@ pub fn read_worktree_text(root: &Path, path: &Path, limit: u64) -> Result<String
         let metadata = file.metadata()?;
         ensure!(
             metadata.is_file() && metadata.len() <= limit,
-            "通常のファイルでないか、上限を超える"
+            t("lsp_target.not_file_or_large")
         );
         let mut bytes = Vec::new();
         file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= limit, "上限を超える");
+        ensure!(bytes.len() as u64 <= limit, t("lsp_target.too_large"));
         return Ok(String::from_utf8(bytes)?);
     }
-    anyhow::bail!("ファイルがない")
+    anyhow::bail!(t("lsp_target.missing_file"))
 }
 
 #[cfg(test)]
@@ -235,7 +239,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("pr");
         create_dir_all(root.join("lib/vendor/bundle")).unwrap();
-        for path in ["a #あ.ts", "b.ts", "lib/vendor/bundle/c.rb"] {
+        for path in ["a #\u{3042}.ts", "b.ts", "lib/vendor/bundle/c.rb"] {
             write(root.join(path), "").unwrap();
         }
         let outside = dir.path().join("outside.ts");
@@ -256,18 +260,18 @@ mod tests {
         });
         let result = classify(
             json!([
-                loc(&root.join("a #あ.ts")), link, loc(&root.join("lib/vendor/bundle/c.rb")),
+                loc(&root.join("a #\u{3042}.ts")), link, loc(&root.join("lib/vendor/bundle/c.rb")),
                 loc(&outside), loc(&root.join("link.ts")), loc(&root.join("missing.ts")),
                 { "uri": "untitled:abc", "range": range }
             ]),
             &root,
-            &["a #あ.ts".into(), "lib/vendor/bundle/c.rb".into()],
+            &["a #\u{3042}.ts".into(), "lib/vendor/bundle/c.rb".into()],
         )
         .unwrap();
         assert_eq!(
             result[0],
             Target::InPr {
-                path: "a #あ.ts".into(),
+                path: "a #\u{3042}.ts".into(),
                 line: 3,
                 character: 8
             }

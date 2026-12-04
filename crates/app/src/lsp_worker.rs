@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use hunk_review_core::config::Config;
 use hunk_review_core::hunk::Status as Change;
+use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::lsp::trust_store::{Source, TrustStore, trusted_repos};
 use hunk_review_core::lsp::{
     FileChangeType, FileEvent, HoverInfo, HoverPosition, Language, LspManager, Reason, Status,
@@ -19,6 +20,10 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 const JOIN_LIMIT: Duration = Duration::from_secs(10);
+
+fn warn(key: &str, error: &anyhow::Error) {
+    eprintln!("{}", t_args(key, &[("error", &format_args!("{error:#}"))]));
+}
 
 pub struct Definition {
     pub request_id: u64,
@@ -214,7 +219,7 @@ fn spawn(
     run: impl FnOnce(mpsc::Receiver<Request>, Arc<AtomicBool>, Arc<Mutex<HoverSlot>>) + Send + 'static,
 ) -> Result<Arc<Thread>> {
     let mut registry = REGISTRY.lock().unwrap();
-    anyhow::ensure!(!registry.stopping, "LSP は終了中");
+    anyhow::ensure!(!registry.stopping, t("proc.lsp_stopping"));
     let (tx, rx) = mpsc::channel();
     let stopping = Arc::new(AtomicBool::new(false));
     let worker_stopping = stopping.clone();
@@ -578,7 +583,7 @@ impl Backend {
                     Err(error) => Err(anyhow::anyhow!("{error:#}")),
                 };
                 if let Err(error) = &targets {
-                    eprintln!("定義へのジャンプ失敗: {error:#}");
+                    warn("lsp_worker.definition_failed", error);
                 }
                 let _ = reply.try_send(Definition {
                     request_id,
@@ -607,7 +612,7 @@ impl Backend {
                     Err(error) => Err(anyhow::anyhow!("{error:#}")),
                 };
                 if let Err(error) = &outcome {
-                    eprintln!("hover 失敗: {error:#}");
+                    warn("lsp_worker.hover_failed", error);
                 }
                 let _ = request.reply.try_send(HoverReply {
                     request_id: request.request_id,
@@ -619,7 +624,7 @@ impl Backend {
                 if let Ok(manager) = &mut self.manager
                     && let Err(error) = manager.did_close(path)
                 {
-                    eprintln!("LSP のファイルを閉じられない: {error:#}");
+                    warn("lsp_worker.close_failed", &error);
                 }
             }
             Request::Retrust { next, reply } => {
@@ -656,7 +661,7 @@ impl Backend {
         if allow {
             anyhow::ensure!(
                 self.checkout_trust.restriction().is_none(),
-                "この PR には信頼を設定できない"
+                t("lsp_worker.cannot_trust")
             );
             // 待機中に head が変わった場合も、現在の PR で許せるものだけ控える。
             let can_trust = with_pr_input(
@@ -671,7 +676,7 @@ impl Backend {
                     }) == Trust::Trusted
                 },
             );
-            anyhow::ensure!(can_trust, "この PR には信頼を設定できない");
+            anyhow::ensure!(can_trust, t("lsp_worker.cannot_trust"));
             store.add(&repo)?;
         } else {
             store.remove(&repo)?;
@@ -701,7 +706,7 @@ impl Backend {
         if let Ok(manager) = &mut self.manager
             && let Err(error) = manager.did_open(path)
         {
-            eprintln!("LSP のファイルを開けない: {error:#}");
+            warn("lsp_worker.open_failed", &error);
         }
     }
 
@@ -709,7 +714,7 @@ impl Backend {
         let (changes, reopen) = match watched_changes(&self.session, &self.opened, &next) {
             Ok(changes) => (changes, false),
             Err(error) => {
-                eprintln!("LSP のファイル変更を取得できない: {error:#}");
+                warn("lsp_worker.read_change_failed", &error);
                 (Vec::new(), true)
             }
         };
@@ -736,7 +741,7 @@ impl Backend {
                             && !head_paths.contains(file.raw.path())
                             && let Err(error) = manager.did_close(file.path())
                         {
-                            eprintln!("LSP のファイルを閉じられない: {error:#}");
+                            warn("lsp_worker.close_failed", &error);
                         }
                     }
                 }
@@ -765,7 +770,7 @@ impl Backend {
             Ok(())
         };
         if let Err(error) = result {
-            eprintln!("LSP のファイル変更を送れない: {error:#}");
+            warn("lsp_worker.send_change_failed", &error);
         }
     }
 }
@@ -787,7 +792,7 @@ fn make_manager(
         )
     });
     if let Err(error) = &result {
-        eprintln!("LSP の準備失敗: {error:#}");
+        warn("lsp_worker.prepare_failed", error);
     }
     result
 }
@@ -830,7 +835,7 @@ fn watched_changes(session: &Context, old: &Opened, next: &Opened) -> Result<Vec
         let path = root.join(OsStr::from_bytes(path));
         match file_uri(&path) {
             Ok(uri) => events.push(FileEvent { uri, typ }),
-            Err(error) => eprintln!("LSP のファイル変更を送れない: {error:#}"),
+            Err(error) => warn("lsp_worker.send_change_failed", &error),
         }
     };
     for file in diff {
@@ -890,7 +895,7 @@ impl ReloadHandle {
             .threads
             .retain(|worker| !Arc::ptr_eq(worker, &self.0));
         self.0.detach();
-        anyhow::bail!("LSP を停止できない")
+        anyhow::bail!(t("lsp_worker.stop_failed"))
     }
 }
 
@@ -1193,7 +1198,7 @@ mod tests {
         assert_eq!(recreate().trust(), &Trust::Trusted);
         assert!(
             trust
-                .checkout::<()>(&next, || anyhow::bail!("checkout 失敗"))
+                .checkout::<()>(&next, || anyhow::bail!("Checkout failed"))
                 .is_err()
         );
         let downgraded = Trust::Untrusted(Reason::DependencyDefinition("Gemfile".into()));
@@ -1204,7 +1209,7 @@ mod tests {
         // 次の候補が信頼できても、checkout の成功までは戻さない。
         assert!(
             trust
-                .checkout::<()>(&old, || anyhow::bail!("checkout 失敗"))
+                .checkout::<()>(&old, || anyhow::bail!("Checkout failed"))
                 .is_err()
         );
         assert_eq!(recreate().trust(), &downgraded);
@@ -1227,7 +1232,7 @@ mod tests {
             trusted_repos: &repos,
             ..unconfigured.clone()
         };
-        let failed = || anyhow::bail!("checkout 失敗");
+        let failed = || anyhow::bail!("Checkout failed");
 
         assert_eq!(
             decide(&unconfigured),

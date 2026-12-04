@@ -503,7 +503,7 @@ key = sha256( path + "\0" + 消した行を並べたもの + "\0" + 足した行
 - 段 4b の比較の部品は、`(from の版, to の版, path)` を受けて任意の 2 版の差分を返す(印・最後に見た版・Pinned・main は、from を決める呼び方の違いだけ)。コメントは段 5 で、`original_commit_id`・`original_line` の版から T への断面を同じ部品で出す。
 - 埋もれたコメントを押すと書いた版→T の断面を開く(`Back to timeline` で戻る。「`<sha> <メッセージ> — changed these lines →`」で挟まれたコミットを出し、`Lines changed`・`Untouched` の印を付け、「直った」とは言わない)。書いた版が取れないときは `diff_hunk` の断片だけを左に出す(`Commented version unavailable`・印は `Check by comparing`)。自分のコメントの版は印と同じく ref に残す。これらは段 5。
 - 未決(段 5 の前に決める。段 4b では出さない):他人のコメントを年表・一覧に含めるか、`Resolve` を GitHub に返すか、返信の出し方。
-- 未決(段 4b の ⑥ の前に決める。年表で head より前のコミットを T に選べるので、T を切り替えたときの作業ツリー・LSP・定義へのジャンプの扱いが要る):選択肢と手間・見え方の違いをユーザーに上げて決める。決まるまで ⑥ は始めない(④・⑤ は進めてよい)。
+- **head より前の T を選んだとき(ユーザー確定 2026-12-04)**:T では言語サーバーを切り、読むだけにする。定義へのジャンプ・hover は head の版のときだけ有効で、T のあいだは下の帯に `LSP off at <sha>` を出す(head に戻せば元どおり)。作業ツリーは動かさず、T の全文と差分は git から取る。T 用の worktree を別に作る形と、1 つの worktree を T にチェックアウトし直す形は採らない。T で定義を追いたい要望が出たら、読んでいる行から head の同じ場所を開く形(`Open at head`)を足す。
 
 **PR の分け方(残り)**
 
@@ -513,7 +513,7 @@ PR①(#16)・②(#17)は上の形のうち、印・ref・掃除・取得・`変�
 - **PR⑤ 印を任意の T へ・比較の部品(core)**:印を付けるときの T(いまは head 固定)を引数にする(`mergeBase(T)` を計算、非公開の ref は T で作る)。`detect` の行き先を「今の head」から「表示中の T」に一般化する(T までの行の写し。最後に見た版=重なる印のいちばん新しい T)。年表のデータ(PR のコミット、rebase の見分け、消えたが ref に残るコミット)。`(from, to, path)` の差分を返す部品、`Space` の重なり判定と `Not marked` の理由(入れたコミット・消したコミット)。本物の git で、push・`push -f`・ref の消失・途中で入れて戻した履歴を作って試す。
 - **PR⑥ 画面(app)**:年表・`Hunks at <T>`・左右比較・`Compare from`・`Space`・`Not marked`。大きければ ⑥a(年表と T の切り替え、`Hunks at <T>`)と ⑥b(`Compare from`・`Space`・`Not marked`)に分ける。`--capture` で before/after。
 
-順番は docs の PR → ④ → ⑤ → ⑥(⑥ の前に上の「T を切り替えたときの作業ツリーと LSP」を決める)。④ と ⑤ は `interdiff.rs`・`marks.rs`・`repo.rs` の文言が重なるので並行せず、順に流す(⑤ は ④ のマージのあとの main から切る)。
+順番は docs の PR → ④ → ⑤ → ⑥。④ と ⑤ は `interdiff.rs`・`marks.rs`・`repo.rs` の文言が重なるので並行せず、順に流す(⑤ は ④ のマージのあとの main から切る)。
 
 ## 7. gh の呼び出し
 

@@ -21,6 +21,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::config::Dirs;
 use crate::hunk::{self, FileChange, Mode};
+use crate::i18n::{t, t_args};
 use crate::pr::{Gh, PrInfo, PrRef};
 use crate::proc::{Command, CommandFailure, Env, Runner, redact};
 
@@ -56,12 +57,14 @@ impl Git {
         let version = String::from_utf8_lossy(&out);
         match parse_version(&version) {
             Some(v) if v >= MIN_GIT => Ok(git),
-            _ => bail!(
-                "git {}.{} 以上が要る({})",
-                MIN_GIT.0,
-                MIN_GIT.1,
-                version.trim()
-            ),
+            _ => bail!(t_args(
+                "repo.git_version",
+                &[
+                    ("major", &MIN_GIT.0),
+                    ("minor", &MIN_GIT.1),
+                    ("version", &version.trim()),
+                ],
+            )),
         }
     }
 
@@ -170,8 +173,10 @@ pub fn remote_matches(url: &str, host: &str, owner: &str, repo: &str) -> bool {
 }
 
 fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<PathBuf> {
-    ensure!(path.is_absolute(), "相対の path は使えない");
-    let path = path.canonicalize().context("ディレクトリを開けない")?;
+    ensure!(path.is_absolute(), t("repo.relative_path"));
+    let path = path
+        .canonicalize()
+        .with_context(|| t("repo.open_directory"))?;
     let mut discover = git.local("git rev-parse", None).cwd(&path);
     if let Some(parent) = path.parent() {
         // Git に path の親のリポジトリを拾わせない。
@@ -184,7 +189,7 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
         } else {
             ensure!(
                 path.join(".git").exists() || path.join("HEAD").is_file(),
-                "clone のルートが要る"
+                t("repo.clone_root")
             );
         }
     }
@@ -194,11 +199,11 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
                 .clone()
                 .args(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
         )
-        .map_err(|_| anyhow::anyhow!("git のリポジトリを開けない"))?;
+        .map_err(|_| anyhow::anyhow!(t("repo.open_git")))?;
     let common = common.strip_suffix(b"\n").unwrap_or(&common);
-    ensure!(!common.contains(&0), "git-common-dir が読めない");
+    ensure!(!common.contains(&0), t("repo.invalid_common_dir"));
     let common = Path::new(OsStr::from_bytes(common));
-    ensure!(common.is_absolute(), "git-common-dir が絶対 path でない");
+    ensure!(common.is_absolute(), t("repo.relative_common_dir"));
     ensure_complete_clone(runner, git, common)?;
     let origin = runner
         .run(
@@ -206,7 +211,7 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
                 .cwd(&path)
                 .args(["remote", "get-url", "origin"]),
         )
-        .map_err(|_| anyhow::anyhow!("origin の URL が読めない"))?;
+        .map_err(|_| anyhow::anyhow!(t("repo.invalid_origin")))?;
     // URL は userinfo を含む場合があるので表示しない。
     ensure!(
         remote_matches(
@@ -215,21 +220,20 @@ fn clone_objects(runner: &Runner, git: &Git, path: &Path, pr: &PrRef) -> Result<
             &pr.owner,
             &pr.repo
         ),
-        "origin が {} と一致しない (ssh の別名は展開しない)",
-        pr.repo_arg()
+        t_args("repo.origin_mismatch", &[("repo", &pr.repo_arg())])
     );
     let objects = common
         .join("objects")
         .canonicalize()
-        .context("objects を開けない")?;
-    ensure!(objects.is_dir(), "objects がディレクトリでない");
+        .with_context(|| t("repo.open_objects"))?;
+    ensure!(objects.is_dir(), t("repo.objects_not_directory"));
     ensure!(
         !objects
             .as_os_str()
             .as_bytes()
             .iter()
             .any(|&byte| matches!(byte, 0 | b'\n' | b'\r')),
-        "objects の path に改行か NUL がある"
+        t("repo.invalid_objects_path")
     );
     Ok(objects)
 }
@@ -238,8 +242,8 @@ fn ensure_complete_clone(runner: &Runner, git: &Git, common: &Path) -> Result<()
     let command = |label| git.local(label, None).arg("--git-dir").arg(common);
     let shallow = runner
         .run(&command("git rev-parse").args(["rev-parse", "--is-shallow-repository"]))
-        .map_err(|_| anyhow::anyhow!("浅い clone か確かめられない"))?;
-    ensure!(shallow == b"false\n", "浅い clone は使えない");
+        .map_err(|_| anyhow::anyhow!(t("repo.check_shallow")))?;
+    ensure!(shallow == b"false\n", t("repo.shallow"));
     for args in [
         ["config", "--get", "extensions.partialclone"],
         [
@@ -249,12 +253,12 @@ fn ensure_complete_clone(runner: &Runner, git: &Git, common: &Path) -> Result<()
         ],
     ] {
         match runner.run(&command("git config").args(args)) {
-            Ok(_) => bail!("部分 clone は使えない"),
+            Ok(_) => bail!(t("repo.partial")),
             Err(error)
                 if error
                     .downcast_ref::<CommandFailure>()
                     .is_some_and(|e| e.code == Some(1)) => {}
-            Err(_) => bail!("部分 clone か確かめられない"),
+            Err(_) => bail!(t("repo.check_partial")),
         }
     }
     Ok(())
@@ -269,7 +273,9 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().context("一時ファイルの場所が無い")?;
+    let parent = path
+        .parent()
+        .with_context(|| t("repo.missing_temp_parent"))?;
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
@@ -285,7 +291,7 @@ pub(crate) fn lock_file(path: &Path, create_new: bool) -> io::Result<File> {
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
         .open(path)?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("lock が通常のファイルでない"));
+        return Err(io::Error::other(t("repo.lock_not_file")));
     }
     Ok(file)
 }
@@ -338,12 +344,12 @@ pub(crate) fn missing_objects(error: &anyhow::Error) -> bool {
 pub struct MissingAlternate;
 
 impl MissingAlternate {
-    pub const MESSAGE: &str = "手元の clone の object が無い";
+    pub const MESSAGE_KEY: &str = "repo.missing_alternate";
 }
 
 impl std::fmt::Display for MissingAlternate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(Self::MESSAGE)
+        f.write_str(t(Self::MESSAGE_KEY))
     }
 }
 
@@ -404,10 +410,12 @@ impl Repo {
     }
 
     pub(crate) fn cache_lock_path(path: &Path) -> Result<PathBuf> {
-        let parent = path.parent().context("cache clone の親が無い")?;
+        let parent = path
+            .parent()
+            .with_context(|| t("repo.missing_cache_parent"))?;
         let mut name = path
             .file_name()
-            .context("cache clone の名前が無い")?
+            .with_context(|| t("repo.missing_cache_name"))?
             .to_os_string();
         name.push(".lock");
         Ok(parent.join(name))
@@ -427,10 +435,7 @@ impl Repo {
         for part in git_dir.strip_prefix(&path)?.iter() {
             path.push(part);
             match fs::symlink_metadata(&path) {
-                Ok(meta) => ensure!(
-                    meta.is_dir(),
-                    "キャッシュの clone の場所がディレクトリでない"
-                ),
+                Ok(meta) => ensure!(meta.is_dir(), t("repo.cache_not_directory")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
                 Err(error) => return Err(error.into()),
             }
@@ -449,15 +454,26 @@ impl Repo {
     }
 
     fn alternate_repair(&self, worktree: &Path) -> String {
-        format!(
-            "窓を閉じ、キャッシュの clone ({:?}) と worktrees のリポジトリ ({:?}) を両方消す。次に開くとき取り直す",
-            self.git_dir,
-            worktree.parent().unwrap_or(worktree),
+        t_args(
+            "repo.alternate_repair",
+            &[
+                ("cache", &format_args!("{:?}", self.git_dir)),
+                (
+                    "worktrees",
+                    &format_args!("{:?}", worktree.parent().unwrap_or(worktree)),
+                ),
+            ],
         )
     }
 
     fn reject_alternate(&self, runner: &Runner, worktree: &Path, reason: &str) -> anyhow::Error {
-        let message = format!("{reason}。{}", self.alternate_repair(worktree));
+        let message = t_args(
+            "repo.with_repair",
+            &[
+                ("reason", &reason),
+                ("repair", &self.alternate_repair(worktree)),
+            ],
+        );
         runner.warn(&message);
         anyhow::anyhow!("{message}")
     }
@@ -469,10 +485,12 @@ impl Repo {
         error: anyhow::Error,
     ) -> anyhow::Error {
         if missing_objects(&error) && self.has_alternates() {
-            runner.warn(&format!(
-                "{}。{}",
-                MissingAlternate::MESSAGE,
-                self.alternate_repair(worktree),
+            runner.warn(&t_args(
+                "repo.with_repair",
+                &[
+                    ("reason", &t(MissingAlternate::MESSAGE_KEY)),
+                    ("repair", &self.alternate_repair(worktree)),
+                ],
             ));
             return MissingAlternate.into();
         }
@@ -500,16 +518,21 @@ impl Repo {
             let checked = (|| {
                 let objects = objects
                     .canonicalize()
-                    .context("借り先の objects を開けない")?;
+                    .with_context(|| t("repo.open_alternate_objects"))?;
                 ensure!(
                     objects.file_name() == Some(OsStr::new("objects")) && objects.is_dir(),
-                    "借り先の objects を開けない"
+                    t("repo.open_alternate_objects")
                 );
-                let common = objects.parent().context("借り先の git-common-dir が無い")?;
+                let common = objects
+                    .parent()
+                    .with_context(|| t("repo.missing_alternate_common_dir"))?;
                 ensure_complete_clone(runner, git, common)
             })();
             if let Err(error) = checked {
-                let reason = format!("手元の clone を使えない ({objects:?}) {error}");
+                let reason = t_args(
+                    "repo.alternate_unusable",
+                    &[("path", &format_args!("{objects:?}")), ("error", &error)],
+                );
                 return Err(self.reject_alternate(runner, worktree, &reason));
             }
         }
@@ -517,14 +540,17 @@ impl Repo {
         let result = clone_objects(runner, git, path, pr).and_then(|objects| {
             ensure!(
                 !objects.starts_with(self.git_dir.canonicalize()?),
-                "cache clone 自身は使えない"
+                t("repo.alternate_is_cache")
             );
             Ok(objects)
         });
         let objects = match result {
             Ok(objects) => objects,
             Err(error) => {
-                let reason = format!("手元の clone を使えない ({path:?}) {error}");
+                let reason = t_args(
+                    "repo.alternate_unusable",
+                    &[("path", &format_args!("{path:?}")), ("error", &error)],
+                );
                 if existing.clone().next().is_some() {
                     return Err(self.reject_alternate(runner, worktree, &reason));
                 }
@@ -552,7 +578,7 @@ impl Repo {
     pub fn ensure(runner: &Runner, git: &Git, git_dir: &Path) -> Result<Self> {
         if !git_dir.join("HEAD").is_file() {
             std::fs::create_dir_all(git_dir)
-                .with_context(|| format!("{} を作れない", git_dir.display()))?;
+                .with_context(|| t_args("repo.create_dir", &[("path", &git_dir.display())]))?;
             runner.run(
                 &git.local("git init", None)
                     .args(["init", "--bare", "--quiet", "--template="])
@@ -578,7 +604,7 @@ impl Repo {
     ) -> Result<()> {
         ensure!(
             crate::pr::is_branch(base),
-            "base のブランチの名前が読めない: {base}"
+            t_args("repo.invalid_base", &[("base", &base)])
         );
         self.fetch_refs(
             runner,
@@ -607,10 +633,7 @@ impl Repo {
             FetchVia::Anonymous => Vec::new(),
             FetchVia::Gh(gh) => {
                 let program = gh.program.to_string_lossy();
-                ensure!(
-                    !program.contains('\''),
-                    "gh の path に ' があるので credential に渡せない"
-                );
+                ensure!(!program.contains('\''), t("repo.invalid_gh_path"));
                 cmd = cmd.arg("-c").arg(format!(
                     "credential.helper=!'{program}' auth git-credential"
                 ));
@@ -659,7 +682,7 @@ impl Repo {
         attempted: &mut HashSet<String>,
     ) -> bool {
         if !crate::pr::is_oid(head) {
-            runner.warn("見た印の head が読めない");
+            runner.warn(t("repo.invalid_mark_head"));
             return false;
         }
         let probe =
@@ -668,8 +691,9 @@ impl Repo {
         let _cache = match Self::cache_lock(&self.git_dir) {
             Ok(lock) => lock,
             Err(error) => {
-                runner.warn(&redact(&format!(
-                    "見た印の head をキャッシュに保持できない: {error:#}"
+                runner.warn(&redact(&t_args(
+                    "repo.retain_mark_head",
+                    &[("error", &format_args!("{error:#}"))],
                 )));
                 return runner.run(&probe).is_ok();
             }
@@ -685,8 +709,9 @@ impl Repo {
                     head,
                 ]))
             {
-                runner.warn(&redact(&format!(
-                    "見た印の head をキャッシュに保持できない: {error:#}"
+                runner.warn(&redact(&t_args(
+                    "repo.retain_mark_head",
+                    &[("error", &format_args!("{error:#}"))],
                 )));
             }
             return true;
@@ -700,7 +725,10 @@ impl Repo {
         match fetched {
             Ok(_) => true,
             Err(error) => {
-                runner.warn(&redact(&format!("見た印の head を取れない: {error:#}")));
+                runner.warn(&redact(&t_args(
+                    "repo.fetch_mark_head",
+                    &[("error", &format_args!("{error:#}"))],
+                )));
                 false
             }
         }
@@ -772,8 +800,7 @@ impl Repo {
             self.rev_parse(runner, git, &head_ref(info.number))
                 .as_deref()
                 == Some(&info.head_ref_oid[..]),
-            "取った head が {} でない(push された?)",
-            &info.head_ref_oid[..7]
+            t_args("repo.unexpected_head", &[("sha", &&info.head_ref_oid[..7])])
         );
         ensure!(
             self.contains(
@@ -782,8 +809,7 @@ impl Repo {
                 &info.base_ref_oid,
                 &base_ref(&info.base_ref_name)
             ),
-            "取った base に {} が無い",
-            &info.base_ref_oid[..7]
+            t_args("repo.missing_base", &[("sha", &&info.base_ref_oid[..7])])
         );
         Ok(())
     }
@@ -791,7 +817,7 @@ impl Repo {
     pub fn merge_base(&self, runner: &Runner, git: &Git, a: &str, b: &str) -> Result<String> {
         let out = runner.run(&self.git(git, "git merge-base").args(["merge-base", a, b]))?;
         let oid = String::from_utf8_lossy(&out).trim().to_string();
-        ensure!(crate::pr::is_oid(&oid), "merge-base が読めない");
+        ensure!(crate::pr::is_oid(&oid), t("repo.invalid_merge_base"));
         Ok(oid)
     }
 
@@ -840,7 +866,10 @@ impl Repo {
         if mode.is_gitlink() {
             return Ok(format!("Subproject commit {oid}\n").into_bytes());
         }
-        ensure!(crate::pr::is_oid(oid), "blob が読めない: {oid}");
+        ensure!(
+            crate::pr::is_oid(oid),
+            t_args("repo.invalid_blob", &[("sha", &oid)])
+        );
         runner.run(
             &self
                 .git(git, "git cat-file")
@@ -858,7 +887,7 @@ impl Repo {
         path: &Path,
         head: &str,
     ) -> Result<()> {
-        ensure!(path.starts_with(root), "worktree の場所がキャッシュの外");
+        ensure!(path.starts_with(root), t("repo.worktree_outside_cache"));
         // A worktree whose clone is gone (the cache cleared in part) is made again.
         if path.join(".git").exists() {
             let checkout = runner.run(
@@ -879,7 +908,7 @@ impl Repo {
         // checkout that was cut off) and `worktree add` is not refused.
         if path.exists() {
             std::fs::remove_dir_all(path)
-                .with_context(|| format!("古い worktree を消せない: {}", path.display()))?;
+                .with_context(|| t_args("repo.remove_worktree", &[("path", &path.display())]))?;
         }
         runner.run(&self.git(git, "git worktree").args(["worktree", "prune"]))?;
         if let Some(parent) = path.parent() {
@@ -940,7 +969,7 @@ mod tests {
 
     #[test]
     fn base_refs_never_nest_and_stay_short() {
-        let long = "日本語".repeat(30);
+        let long = "\u{65e5}\u{672c}\u{8a9e}".repeat(30);
         assert_eq!(base_ref(&long).len(), base_ref("main").len());
         assert!(!base_ref("release/1.2").starts_with(&base_ref("release")));
     }

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Dirs;
 use crate::hunk::HunkSpan;
+use crate::i18n::{t, t_args};
 use crate::pr::{PrRef, is_oid};
 use crate::proc::Runner;
 use crate::repo::{Git, Repo, lock_file, lock_matches, mark_ref};
@@ -188,20 +189,19 @@ impl Marks {
             let doc: Document<Vec<Mark>> = serde_json::from_slice(&bytes)?;
             ensure!(
                 doc.version == VERSION,
-                "見た印の版が読めない: {}",
-                doc.version
+                t_args("marks.invalid_version", &[("version", &doc.version)])
             );
-            ensure!(doc.pr == self.pr, "別の PR の見た印");
+            ensure!(doc.pr == self.pr, t("marks.wrong_pr"));
             let mut entries = BTreeMap::new();
             for mark in doc.marks {
                 ensure!(
                     entries.insert(mark.id.clone(), mark).is_none(),
-                    "見た印が重複している"
+                    t("marks.duplicate")
                 );
             }
             Ok(entries)
         };
-        read().with_context(|| format!("{} を読めない", self.path.display()))
+        read().with_context(|| t_args("marks.read", &[("path", &self.path.display())]))
     }
 
     pub fn set(
@@ -226,7 +226,7 @@ impl Marks {
             match lock {
                 Ok(Some(lock)) => {
                     let saved = Repo::cache_exists(&self.dirs, &git_dir).and_then(|exists| {
-                        ensure!(exists && is_oid(head), "印の head を保持できない");
+                        ensure!(exists && is_oid(head), t("marks.retain_head"));
                         let reference = mark_ref(self.pr.number, head);
                         if fs::read_to_string(git_dir.join(&reference))
                             .is_ok_and(|contents| contents.trim_end() == head)
@@ -242,12 +242,12 @@ impl Marks {
                         Ok(())
                     });
                     if saved.is_err() {
-                        runner.warn("見た印の head をキャッシュに保持できない");
+                        runner.warn(t("marks.retain_cached_head"));
                     }
                     Some(lock)
                 }
                 Ok(None) | Err(_) => {
-                    runner.warn("見た印の head をキャッシュに保持できない");
+                    runner.warn(t("marks.retain_cached_head"));
                     None
                 }
             }
@@ -255,7 +255,7 @@ impl Marks {
             None
         };
         self.update(target, viewed, head, merge_base)
-            .with_context(|| format!("{} を保存できない", self.path.display()))
+            .with_context(|| t_args("marks.save", &[("path", &self.path.display())]))
     }
 
     fn update(
@@ -335,7 +335,7 @@ fn timestamp(time: SystemTime) -> Result<String> {
         day -= 365 + u64::from(leap(year));
         year += 1;
     }
-    ensure!(year <= 9999, "見た印の時刻が範囲外");
+    ensure!(year <= 9999, t("marks.time_range"));
     let mut month = 1;
     for length in [
         31,

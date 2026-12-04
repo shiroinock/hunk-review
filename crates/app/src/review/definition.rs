@@ -6,6 +6,7 @@ use gpui::{
     AnyElement, AppContext, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
     StatefulInteractiveElement, Styled, Subscription, div,
 };
+use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::lsp::target::read_worktree_text;
 use hunk_review_core::lsp::trust_store::Source;
 use hunk_review_core::lsp::{
@@ -57,11 +58,15 @@ fn status_hints(
     let outside = matches!(tab, Some(TabId::Outside(_)));
     [
         (pr, Hint::Hunk, "hunk"),
-        (pr, Hint::Mark, "見た"),
-        (tab.is_some() && has_worker, Hint::Definition, "定義"),
+        (pr, Hint::Mark, t("definition.viewed")),
+        (
+            tab.is_some() && has_worker,
+            Hint::Definition,
+            t("definition.hint"),
+        ),
         (tab.is_some() && has_worker, Hint::Hover, "hover"),
-        (has_back, Hint::Back, "戻る"),
-        (outside, Hint::Close, "閉じる"),
+        (has_back, Hint::Back, t("definition.back")),
+        (outside, Hint::Close, t("definition.close")),
     ]
     .into_iter()
     .filter_map(|(available, key, label)| available.then_some((key, label)))
@@ -212,7 +217,13 @@ impl Review {
                 })
                 .detach();
             }
-            Err(error) => eprintln!("LSP の作業スレッドを作れない: {error:#}"),
+            Err(error) => eprintln!(
+                "{}",
+                t_args(
+                    "definition.worker_failed",
+                    &[("error", &format_args!("{error:#}"))],
+                )
+            ),
         }
     }
 
@@ -301,7 +312,7 @@ impl Review {
                         }
                     }
                     Err(_) => {
-                        this.note = Some(BannerSpec::note("LSP が停止"));
+                        this.note = Some(BannerSpec::note(t("definition.lsp_stopped")));
                         cx.notify();
                     }
                     _ => {}
@@ -426,8 +437,17 @@ impl Review {
                         this.show_outside_jump(path, line, source, cx);
                     }
                     Err(error) => {
-                        eprintln!("{} を読めない: {error:#}", path.display());
-                        this.note = Some(BannerSpec::note("読めない"));
+                        eprintln!(
+                            "{}",
+                            t_args(
+                                "definition.read_failed",
+                                &[
+                                    ("path", &path.display()),
+                                    ("error", &format_args!("{error:#}")),
+                                ],
+                            )
+                        );
+                        this.note = Some(BannerSpec::note(t("definition.unreadable")));
                         cx.notify();
                     }
                 }
@@ -570,15 +590,15 @@ impl Review {
 
     pub(super) fn banner_element(&self, spec: &BannerSpec, cx: &Context<Self>) -> AnyElement {
         let mut banner = Banner::new("definition-banner", spec.label.clone());
-        if spec.label.as_ref() == "失敗" {
+        if spec.failed {
             banner = banner.tone(Tone::Danger);
         }
         if let Some(source) = &spec.text {
-            banner = banner.text(format!("{source} から"));
+            banner = banner.text(t_args("definition.from", &[("source", source)]));
         }
         if spec.back && !self.history.is_empty() {
             let view = cx.entity();
-            banner = banner.action("戻る", move |_, _, cx| {
+            banner = banner.action(t("definition.back"), move |_, _, cx| {
                 view.update(cx, |this, cx| this.go_back(cx));
             });
         }
@@ -587,7 +607,7 @@ impl Review {
 
     pub(super) fn outside_close_button(&self, path: PathBuf, cx: &Context<Self>) -> Button {
         let view = cx.entity();
-        Button::new("outside-close", "閉じる")
+        Button::new("outside-close", t("definition.close"))
             .size(Size::Sm)
             .on_click(move |_, _, cx| {
                 view.update(cx, |this, cx| this.close_outside(path.clone(), cx))
@@ -613,15 +633,15 @@ impl Review {
                 {
                     if self.confirm_trust {
                         bar = bar
-                            .start(StatusItem::text("PR のコードを動かす"))
+                            .start(StatusItem::text(t("definition.run_pr_code")))
                             .start(StatusItem::button(
                                 "trust-allow",
-                                "許す",
+                                t("definition.allow"),
                                 cx.listener(|this, _, _, cx| this.set_trust(true, cx)),
                             ))
                             .start(StatusItem::button(
                                 "trust-cancel",
-                                "やめる",
+                                t("definition.cancel"),
                                 cx.listener(|this, _, _, cx| {
                                     this.confirm_trust = false;
                                     cx.notify();
@@ -630,7 +650,7 @@ impl Review {
                     } else {
                         bar = bar.start(StatusItem::button(
                             "trust-confirm",
-                            "信頼する",
+                            t("definition.trust"),
                             cx.listener(|this, _, _, cx| {
                                 this.confirm_trust = true;
                                 cx.notify();
@@ -639,18 +659,18 @@ impl Review {
                     }
                 }
                 Trust::Untrusted(Reason::CrossRepository) => {
-                    bar = bar.start(StatusItem::text("フォーク"));
+                    bar = bar.start(StatusItem::text(t("definition.fork")));
                 }
                 Trust::Untrusted(Reason::DependencyDefinition(_)) => {
-                    bar = bar.start(StatusItem::text("依存を変更"));
+                    bar = bar.start(StatusItem::text(t("definition.dependencies_changed")));
                 }
                 Trust::Trusted if status.source == Some(Source::Config) => {
-                    bar = bar.start(StatusItem::text("設定"));
+                    bar = bar.start(StatusItem::text(t("definition.settings")));
                 }
                 Trust::Trusted if status.source == Some(Source::Store) => {
                     bar = bar.start(StatusItem::button(
                         "trust-remove",
-                        "信頼を外す",
+                        t("definition.revoke_trust"),
                         cx.listener(|this, _, _, cx| this.set_trust(false, cx)),
                     ));
                 }
@@ -666,7 +686,10 @@ impl Review {
             bar = bar.start(StatusItem::text("…"));
         }
         if self.trust_save_failed {
-            bar = bar.start(StatusItem::badge("信頼の保存失敗", Tone::Danger));
+            bar = bar.start(StatusItem::badge(
+                t("definition.trust_save_failed"),
+                Tone::Danger,
+            ));
         }
         for (key, label) in status_hints(
             ready.active_tab().as_ref(),
@@ -728,7 +751,13 @@ impl Review {
             let failed = match result.recv().await {
                 Ok(Ok(())) => false,
                 Ok(Err(error)) => {
-                    eprintln!("信頼の保存失敗: {error:#}");
+                    eprintln!(
+                        "{}",
+                        t_args(
+                            "definition.trust_save_error",
+                            &[("error", &format_args!("{error:#}"))],
+                        )
+                    );
                     true
                 }
                 Err(_) => true,
@@ -772,9 +801,9 @@ impl Review {
                         }
                     };
                     if !same_document {
-                        self.note = Some(BannerSpec::note("位置を再指定"));
+                        self.note = Some(BannerSpec::note(t("definition.select_again")));
                     } else if self.worker.is_none() {
-                        self.note = Some(BannerSpec::note("LSP が停止"));
+                        self.note = Some(BannerSpec::note(t("definition.lsp_stopped")));
                     } else {
                         self.send_definition(request, cx);
                     }
@@ -1201,6 +1230,7 @@ mod tests {
 
     #[gpui::test]
     fn stage4_keys_review_in_both_views(cx: &mut TestAppContext) {
+        hunk_review_core::i18n::set_test_locale("ja");
         use gpui::Focusable;
         use hunk_review_core::hunk::{Hunk, LineKind::*};
         use hunk_review_core::lsp::Target;
@@ -1237,7 +1267,7 @@ mod tests {
             .unwrap();
             std::fs::write(
                 temp.0.join("head.txt"),
-                format!("\tあ_x()\nkept\n\n{context}new_tail\n{tail}"),
+                format!("\t\u{3042}_x()\nkept\n\n{context}new_tail\n{tail}"),
             )
             .unwrap();
             std::fs::write(temp.0.join("definition.ts"), "export function value() {}\n").unwrap();
@@ -1429,8 +1459,8 @@ mod tests {
             cx.simulate_keystrokes("escape");
             assert!(cx.read(|cx| review.read(cx).hover_element(cx).is_none()));
             for (outcome, label) in [
-                (Ok(None), "なし"),
-                (Err(anyhow::anyhow!("timeout")), "失敗"),
+                (Ok(None), "\u{306a}\u{3057}"),
+                (Err(anyhow::anyhow!("timeout")), "\u{5931}\u{6557}"),
             ] {
                 cx.simulate_keystrokes("K");
                 let request = requests
@@ -1760,9 +1790,9 @@ mod tests {
 
     #[test]
     fn press_uses_the_byte_column_to_find_the_utf16_column() {
-        let press = Press::new(3, "aあ😀".len(), "aあ😀z").unwrap();
+        let press = Press::new(3, "a\u{3042}😀".len(), "a\u{3042}😀z").unwrap();
         assert_eq!((press.line, press.col), (3, 4));
-        assert!(Press::new(3, 2, "aあ").is_none());
+        assert!(Press::new(3, 2, "a\u{3042}").is_none());
     }
 
     /// Stage 3's completion condition, without a window: a press (line and byte column) becomes
@@ -1798,7 +1828,7 @@ mod tests {
             })
         {
             println!(
-                "skip: typescript-language-server・node か HUNK_REVIEW_TSSERVER(絶対の path)が無い"
+                "skip: typescript-language-server, node, or absolute HUNK_REVIEW_TSSERVER missing"
             );
             return;
         }
@@ -1808,7 +1838,7 @@ mod tests {
         )
         .unwrap();
         // 'あ' is 3 UTF-8 bytes and 1 UTF-16 unit: the byte column must be converted.
-        let line = "const あ = value();";
+        let line = "const \u{3042} = value();";
         std::fs::write(
             worktree.join("a.ts"),
             format!("import {{ value }} from './b';\n{line}\n"),
@@ -1821,7 +1851,7 @@ mod tests {
         .unwrap();
         let byte = line.find("value").unwrap() + 2;
         let press = Press::new(1, byte, line).unwrap();
-        assert_eq!(press.col, "const あ = va".chars().count() as u32);
+        assert_eq!(press.col, "const \u{3042} = va".chars().count() as u32);
 
         let changed = ["a.ts".to_string()];
         let input = TrustInput {
@@ -1848,7 +1878,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let targets = last.unwrap_or_else(|e| panic!("定義が返らない: {e:#}"));
+        let targets = last.unwrap_or_else(|e| panic!("Definition missing: {e:#}"));
         assert_eq!(targets.first(), Some(&expected));
 
         // b.ts is not in the PR: a tab outside it. (The way back is the history's own unit test;
@@ -1880,7 +1910,7 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
         }
-        let targets = last.unwrap_or_else(|e| panic!("push のあとの定義が返らない: {e:#}"));
+        let targets = last.unwrap_or_else(|e| panic!("Definition missing after push: {e:#}"));
         assert_eq!(targets.first(), Some(&in_pr));
         assert_eq!(
             jump::route_reply(Ok(&targets), &["a.ts", "b.ts"]),

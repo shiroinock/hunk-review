@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 
 use hunk_review_core::hunk::{FileChange, HunkSpan};
+use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::marks::{self, MarkTarget, Marks, Progress};
 
 pub enum Hunks {
@@ -89,13 +90,16 @@ pub fn pending_order(files: &[FileProgress]) -> Vec<usize> {
 pub fn progress_label(progress: Progress) -> Option<String> {
     match (progress.viewed, progress.total) {
         (_, 0) => None,
-        (viewed, total) if viewed == total => Some("済".into()),
+        (viewed, total) if viewed == total => Some(t("review_progress.done").into()),
         (viewed, total) => Some(format!("{viewed}/{total}")),
     }
 }
 
 pub fn total_label(progress: Progress) -> String {
-    format!("見た {}/{}", progress.viewed, progress.total)
+    t_args(
+        "review_progress.total",
+        &[("viewed", &progress.viewed), ("total", &progress.total)],
+    )
 }
 
 pub fn mark_target(path: &str, hunks: &[HunkSpan], hunk: usize) -> Option<MarkTarget> {
@@ -148,6 +152,7 @@ mod tests {
 
     #[test]
     fn progress_uses_short_labels() {
+        hunk_review_core::i18n::set_test_locale("ja");
         assert_eq!(progress_label(Progress::default()), None);
         assert_eq!(
             progress_label(Progress {
@@ -171,14 +176,14 @@ mod tests {
                 total: 3
             })
             .as_deref(),
-            Some("済")
+            Some("\u{6e08}")
         );
         assert_eq!(
             total_label(Progress {
                 viewed: 3,
                 total: 11
             }),
-            "見た 3/11"
+            "\u{898b}\u{305f} 3/11"
         );
     }
 

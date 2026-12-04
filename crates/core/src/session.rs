@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result};
 use crate::cleanup::WorktreeLease;
 use crate::config::{Config, Dirs, FetchAuth};
 use crate::hunk::{FileChange, Layout, Text};
+use crate::i18n::t_args;
 use crate::pr::{self, Gh, PrInfo, PrRef};
 use crate::proc::{Command, Runner};
 use crate::repo::{FetchVia, Git, Repo, missing_objects};
@@ -232,9 +233,9 @@ pub fn load_file(runner: &Runner, git: &Git, repo: &Repo, change: &FileChange) -
         }))
     };
     let old = read(raw.has_old(), &raw.old_oid, raw.old_mode)
-        .with_context(|| format!("{} の base を読めない", change.old_path()))?;
+        .with_context(|| t_args("session.read_base", &[("path", &change.old_path())]))?;
     let new = read(raw.has_new(), &raw.new_oid, raw.new_mode)
-        .with_context(|| format!("{} の head を読めない", change.path()))?;
+        .with_context(|| t_args("session.read_head", &[("path", &change.path())]))?;
     if change.binary || old.is_binary() || new.is_binary() {
         return Ok(FileView::Binary);
     }
@@ -242,7 +243,7 @@ pub fn load_file(runner: &Runner, git: &Git, repo: &Repo, change: &FileChange) -
         Layout::whole(raw.path(), &old, &new)
     } else {
         Layout::build(raw.path(), &old, &new, &change.hunks)
-            .with_context(|| format!("{} の差分を組めない", change.path()))?
+            .with_context(|| t_args("session.layout", &[("path", &change.path())]))?
     };
     let long_lines = old.longest_line().max(new.longest_line()) > LONG_LINE;
     Ok(FileView::Text {

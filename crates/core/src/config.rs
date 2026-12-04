@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
+use crate::i18n::t_args;
+
 /// Where hunk-review keeps its files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dirs {
@@ -33,7 +35,7 @@ impl Dirs {
                 Some(p) => Ok(p.join("hunk-review")),
                 None => match &home {
                     Some(h) => Ok(h.join(fallback).join("hunk-review")),
-                    None => bail!("HOME も {name} も無い"),
+                    None => bail!(t_args("config.no_home_or_xdg", &[("name", &name)])),
                 },
             }
         };
@@ -97,10 +99,20 @@ pub enum FetchAuth {
     None,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Ui {
     pub theme: Theme,
+    pub locale: String,
+}
+
+impl Default for Ui {
+    fn default() -> Self {
+        Self {
+            theme: Theme::default(),
+            locale: "auto".into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -182,10 +194,10 @@ impl Config {
         for (key, path) in std::mem::take(&mut config.clones) {
             let parts: Vec<_> = key.split('/').collect();
             let [host, owner, repo] = parts.as_slice() else {
-                bail!("[clones] {key}: host/owner/repo が要る");
+                bail!(t_args("config.clone_key", &[("key", &key)]));
             };
             let pr = crate::pr::PrRef::checked(host, owner, repo, "1")
-                .with_context(|| format!("[clones] {key}: host/owner/repo が要る"))?;
+                .with_context(|| t_args("config.clone_key", &[("key", &key)]))?;
             let text = path.to_string_lossy();
             let expanded = ["~", "$HOME"].iter().find_map(|prefix| {
                 let rest = text.strip_prefix(prefix)?;
@@ -197,29 +209,65 @@ impl Config {
             });
             let path = match expanded {
                 Some(rest) => {
-                    let home = home.with_context(|| format!("[clones] {key}: HOME が無い"))?;
+                    let home =
+                        home.with_context(|| t_args("config.clone_home", &[("key", &key)]))?;
                     home.join(rest.trim_start_matches('/'))
                 }
                 None => path,
             };
             if !path.is_absolute() {
-                bail!("[clones] {key}: 相対の path は使えない");
+                bail!(t_args("config.clone_relative", &[("key", &key)]));
             }
             if config.clones.insert(pr.repo_arg(), path).is_some() {
-                bail!("[clones] {key}: 同じリポジトリの設定がある");
+                bail!(t_args("config.clone_duplicate", &[("key", &key)]));
             }
         }
         Ok(config)
     }
 
+    /// The `[ui] locale` of `path`, read leniently so that diagnostics about an unreadable
+    /// config can still be localized. Anything unreadable is `auto`.
+    pub fn locale_hint(path: &Path) -> String {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return "auto".into();
+        };
+        let parsed = text
+            .parse::<toml::Table>()
+            .ok()
+            .and_then(|table| table.get("ui")?.get("locale")?.as_str().map(str::to_owned));
+        // A syntax error is the commonest config mistake: fall back to scanning the `[ui]` lines.
+        parsed
+            .or_else(|| {
+                let mut in_ui = false;
+                text.lines().find_map(|line| {
+                    let line = line.trim();
+                    if line.starts_with('[') {
+                        in_ui = line == "[ui]";
+                        return None;
+                    }
+                    let value = line
+                        .strip_prefix("locale")?
+                        .trim_start()
+                        .strip_prefix('=')?;
+                    let value = value.split('#').next()?.trim();
+                    (in_ui && value.len() >= 2).then(|| {
+                        value
+                            .strip_prefix('"')?
+                            .strip_suffix('"')
+                            .map(str::to_owned)
+                    })?
+                })
+            })
+            .unwrap_or_else(|| "auto".into())
+    }
+
     /// Reads `path`; a missing file is the defaults.
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => {
-                Self::parse(&text).with_context(|| format!("{} を読めない", path.display()))
-            }
+            Ok(text) => Self::parse(&text)
+                .with_context(|| t_args("config.read", &[("path", &path.display())])),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("{} を読めない", path.display())),
+            Err(e) => Err(e).with_context(|| t_args("config.read", &[("path", &path.display())])),
         }
     }
 }
@@ -227,6 +275,29 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locale_hint_reads_the_locale_even_when_the_rest_is_invalid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert_eq!(Config::locale_hint(&path), "auto");
+        std::fs::write(&path, "[ui]\nlocale = \"ja\"\n").unwrap();
+        assert_eq!(Config::locale_hint(&path), "ja");
+        // Valid TOML with a wrong value elsewhere still gives the locale.
+        std::fs::write(&path, "[ui]\nlocale = \"ja\"\ntheme = \"dark\"\n").unwrap();
+        assert_eq!(Config::locale_hint(&path), "ja");
+        std::fs::write(&path, "not toml [").unwrap();
+        assert_eq!(Config::locale_hint(&path), "auto");
+        // A syntax error elsewhere keeps the locale.
+        std::fs::write(
+            &path,
+            "[ui]\nlocale = \"ja\" # comment\n[gh]\nbroken = = 1\n",
+        )
+        .unwrap();
+        assert_eq!(Config::locale_hint(&path), "ja");
+        std::fs::write(&path, "[gh]\nlocale = \"ja\"\nbroken = = 1\n").unwrap();
+        assert_eq!(Config::locale_hint(&path), "auto");
+    }
 
     #[test]
     fn xdg_places_and_their_fallbacks() {
@@ -252,6 +323,7 @@ mod tests {
             r#"
             [ui]
             theme = "ink"
+            locale = "ja"
             [gh]
             wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:app", "--"]
             [git]
@@ -262,10 +334,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.ui.theme, Theme::Ink);
+        assert_eq!(config.ui.locale, "ja");
         assert_eq!(config.gh.wrapper[0], "ghtkn");
         assert_eq!(config.git.fetch_auth, FetchAuth::Gh);
         assert_eq!(config.trust.repos, ["github.com/o/r"]);
         assert_eq!(Config::parse("").unwrap(), Config::default());
+        assert_eq!(
+            Config::parse("[ui]\ntheme = \"paper\"").unwrap().ui.locale,
+            "auto"
+        );
+        assert!(Config::parse("[ui]\nlocale = 1").is_err());
         assert!(Config::parse("[ui]\ntheme = \"dark\"").is_err());
     }
 

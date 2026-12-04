@@ -17,6 +17,7 @@ use super::hover::{HoverInfo, HoverPosition};
 use super::target::{Target, classify, file_uri};
 use super::trust::{Reason, Transition, Trust, TrustInput, decide, transition};
 use crate::config::{Config, Dirs, Lsp};
+use crate::i18n::{t, t_args};
 use crate::proc::{Command, Runner, redact};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -137,11 +138,13 @@ impl LspManager {
     ) -> Result<Self> {
         let worktree = worktree
             .canonicalize()
-            .with_context(|| format!("{} の実体の path が分からない", worktree.display()))?;
+            .with_context(|| t_args("lsp_manager.real_path", &[("path", &worktree.display())]))?;
         ensure!(
             worktree.is_dir(),
-            "{} はディレクトリではない",
-            worktree.display()
+            t_args(
+                "lsp_manager.not_directory",
+                &[("path", &worktree.display())]
+            )
         );
         let runner = runner.excluding(&[worktree.clone(), dirs.cache.clone()]);
         Ok(Self {
@@ -160,7 +163,7 @@ impl LspManager {
         match self.slot(language) {
             Slot::Idle => Status::Off,
             Slot::Running(server) if server.client.is_connected() => Status::Ready,
-            Slot::Running(_) => Status::Failed("言語サーバーが終了した".into()),
+            Slot::Running(_) => Status::Failed(t("lsp_client.exited").into()),
             Slot::Retry { message, .. } | Slot::Failed(message) => Status::Failed(message.clone()),
         }
     }
@@ -375,7 +378,7 @@ impl LspManager {
             Slot::Running(server) => {
                 if !server.client.is_running() {
                     if server.restarted {
-                        let message = "言語サーバーが再起動後に終了した";
+                        let message = t("lsp_manager.exited_after_restart");
                         *self.slot_mut(language) = Slot::Failed(message.into());
                         bail!("{message}");
                     }
@@ -510,11 +513,14 @@ impl LspManager {
 
         let mut options = json!({ "disableAutomaticTypingAcquisition": !trusted });
         if let Some(path) = candidate {
-            ensure!(path.is_absolute(), "tsserver: 相対の path は使えない");
+            ensure!(path.is_absolute(), t("lsp_manager.ts_relative"));
             let real = path
                 .canonicalize()
-                .with_context(|| format!("{} の実体の path が分からない", path.display()))?;
-            ensure!(real.is_file(), "{} はファイルではない", real.display());
+                .with_context(|| t_args("lsp_manager.real_path", &[("path", &path.display())]))?;
+            ensure!(
+                real.is_file(),
+                t_args("lsp_manager.not_file", &[("path", &real.display())])
+            );
             if !trusted {
                 let cache = crate::proc::canonical(&self.dirs.cache);
                 ensure!(
@@ -522,18 +528,21 @@ impl LspManager {
                         && !real.starts_with(&self.worktree)
                         && !path.starts_with(&cache)
                         && !real.starts_with(&cache),
-                    "tsserver: worktree とキャッシュの外のものが必要",
+                    t("lsp_manager.ts_external"),
                 );
                 if has_workspace_typescript(&self.worktree) {
-                    ensure!(valid_typescript(&real), "外の有効な tsserver.js が必要");
+                    ensure!(
+                        valid_typescript(&real),
+                        t("lsp_manager.ts_invalid_external")
+                    );
                 }
             }
             let name = real
                 .to_str()
-                .context("tsserver の path が UTF-8 ではない")?;
+                .with_context(|| t("lsp_manager.ts_path_encoding"))?;
             options["tsserver"] = json!({ "path": name });
         } else if !trusted && has_workspace_typescript(&self.worktree) {
-            bail!("worktree の外の tsserver.js を設定してください");
+            bail!(t("lsp_manager.ts_configure_external"));
         }
         Ok(options)
     }
@@ -572,20 +581,18 @@ fn read_document(worktree: &Path, path: &Path) -> Result<Document> {
     ensure!(
         path.components()
             .all(|part| matches!(part, Component::Normal(_))),
-        "{} は worktree の相対 path ではない",
-        path.display(),
+        t_args("lsp_manager.not_relative", &[("path", &path.display())]),
     );
     let absolute = worktree.join(path);
     let real = absolute
         .canonicalize()
-        .with_context(|| format!("{} の実体の path が分からない", path.display()))?;
+        .with_context(|| t_args("lsp_manager.real_path", &[("path", &path.display())]))?;
     ensure!(
         real.starts_with(worktree) && real.is_file(),
-        "{} は開けない",
-        path.display()
+        t_args("lsp_manager.open", &[("path", &path.display())])
     );
-    let text =
-        fs::read_to_string(&real).with_context(|| format!("{} を読めない", path.display()))?;
+    let text = fs::read_to_string(&real)
+        .with_context(|| t_args("lsp_manager.read", &[("path", &path.display())]))?;
     Ok(Document {
         uri: file_uri(&absolute)?,
         text,
@@ -675,16 +682,18 @@ mod tests {
                 crate::lsp::FileChangeType::DELETED,
             ),
         ];
+        crate::i18n::set_test_locale("ja");
         let error = server
             .watched_files_changed(&root, changes, false)
             .unwrap_err();
-        assert_eq!(error.to_string(), "言語サーバーが終了した");
+        assert_eq!(error.to_string(), crate::i18n::test_messages::LSP_EXITED);
         // Each attempted close removes its document, even when the notification fails.
         assert!(server.documents.is_empty());
     }
 
     #[test]
     fn watched_changes_reach_typescript_when_the_ruby_send_fails() {
+        crate::i18n::set_test_locale("ja");
         let dir = tempfile::tempdir().unwrap();
         let dirs = Dirs {
             cache: dir.path().join("cache"),
@@ -727,7 +736,7 @@ mod tests {
         let error = manager
             .did_change_watched_files(vec![change.clone()])
             .unwrap_err();
-        assert_eq!(error.to_string(), "言語サーバーが終了した");
+        assert_eq!(error.to_string(), crate::i18n::test_messages::LSP_EXITED);
         assert_eq!(
             typescript_messages.try_recv().unwrap(),
             json!({

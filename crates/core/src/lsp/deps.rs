@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 
 use crate::config::Dirs;
+use crate::i18n::{t, t_args};
 use crate::proc::{Command, Env, Runner};
 
 // Each entry pairs a dependency root with the SDK directory below it.
@@ -57,7 +58,8 @@ pub(super) fn ensure_node_modules_with(
     else {
         return Ok(());
     };
-    let lock_bytes = fs::read(&lock).with_context(|| format!("{} を読めない", lock.display()))?;
+    let lock_bytes = fs::read(&lock)
+        .with_context(|| t_args("lsp_deps.read_lock", &[("path", &lock.display())]))?;
     let mut hash = String::with_capacity(64);
     for byte in Sha256::digest(&lock_bytes) {
         write!(hash, "{byte:02x}").expect("write to a string");
@@ -65,7 +67,7 @@ pub(super) fn ensure_node_modules_with(
     let modules = worktree.join("node_modules");
     let stamp = modules.join(".hunk-review-lock");
     if let Ok(metadata) = modules.symlink_metadata() {
-        ensure!(metadata.is_dir(), "node_modules は実体のディレクトリが必要");
+        ensure!(metadata.is_dir(), t("lsp_deps.node_modules_not_directory"));
         if stamp.symlink_metadata().is_ok_and(|m| m.is_file())
             && fs::read_to_string(&stamp).is_ok_and(|value| value.trim_end() == hash)
         {
@@ -91,7 +93,7 @@ pub(super) fn ensure_node_modules_with(
     let _ = fs::create_dir(&modules);
     ensure!(
         modules.symlink_metadata().is_ok_and(|m| m.is_dir()),
-        "node_modules が無い"
+        t("lsp_deps.node_modules_missing")
     );
     // A successful npm ci clears node_modules. Remove any stamp left by a test runner or
     // dependency, and use create_new so a symlink can never become the destination.
@@ -100,8 +102,9 @@ pub(super) fn ensure_node_modules_with(
         .write(true)
         .create_new(true)
         .open(&stamp)
-        .with_context(|| format!("{} を作れない", stamp.display()))?;
-    writeln!(file, "{hash}").with_context(|| format!("{} に書けない", stamp.display()))?;
+        .with_context(|| t_args("lsp_deps.create_stamp", &[("path", &stamp.display())]))?;
+    writeln!(file, "{hash}")
+        .with_context(|| t_args("lsp_deps.write_stamp", &[("path", &stamp.display())]))?;
     Ok(())
 }
 
@@ -109,7 +112,8 @@ fn remove_stamp(stamp: &Path) -> Result<()> {
     match fs::remove_file(stamp) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("{} を消せない", stamp.display())),
+        Err(error) => Err(error)
+            .with_context(|| t_args("lsp_deps.remove_stamp", &[("path", &stamp.display())])),
     }
 }
 

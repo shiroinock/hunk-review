@@ -6,6 +6,7 @@ use gpui::{
     AnyElement, App, Context, DispatchPhase, IntoElement, MouseMoveEvent, MouseUpEvent,
     ParentElement, Pixels, Point, ScrollEvent, Styled, Task, canvas,
 };
+use hunk_review_core::i18n::t;
 use hunk_review_core::lsp::{HoverInfo, HoverPosition, Language};
 use lievre_gpui::core::code::Position;
 use lievre_gpui::ui::{markdown::MarkdownText, popover::Popover};
@@ -162,7 +163,7 @@ impl Review {
             return;
         }
         let Some(worker) = &self.worker else {
-            self.note = Some(BannerSpec::note("失敗"));
+            self.note = Some(BannerSpec::failed());
             cx.notify();
             return;
         };
@@ -198,10 +199,10 @@ impl Review {
                 match reply {
                     Ok(reply) if reply.request_id == generation => match reply.outcome {
                         Ok(Some(info)) => this.key_hover.shown = Some((tab, at, info)),
-                        Ok(None) => this.note = Some(BannerSpec::note("なし")),
-                        Err(_) => this.note = Some(BannerSpec::note("失敗")),
+                        Ok(None) => this.note = Some(BannerSpec::note(t("jump.none"))),
+                        Err(_) => this.note = Some(BannerSpec::failed()),
                     },
-                    Err(_) => this.note = Some(BannerSpec::note("失敗")),
+                    Err(_) => this.note = Some(BannerSpec::failed()),
                     _ => {}
                 }
                 cx.notify();

@@ -127,6 +127,7 @@ fn fixture() -> Fixture {
         cache: tmp.path().join("cache"),
         state: tmp.path().join("state"),
     };
+    hunk_review_core::i18n::init("ja", &dirs);
     let info = PrInfo {
         number: 1,
         title: "t".into(),
@@ -644,6 +645,7 @@ fn stage4_rejects_partial_clone_on_a_different_alternates_row() {
 
 #[test]
 fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
+    use hunk_review_core::i18n::t;
     use hunk_review_core::repo::MissingAlternate;
     use hunk_review_core::session::open;
 
@@ -668,9 +670,10 @@ fn stage4_reports_missing_borrowed_objects_without_resetting_cache() {
     std::fs::remove_dir_all(local.join(".git/objects")).unwrap();
     let error = opened.load_file(&context, change).unwrap_err();
     assert!(error.is::<MissingAlternate>(), "{error:#}");
-    assert_eq!(error.to_string(), MissingAlternate::MESSAGE);
+    let message = t(MissingAlternate::MESSAGE_KEY);
+    assert_eq!(error.to_string(), message);
     let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
-    assert!(log.contains(MissingAlternate::MESSAGE));
+    assert!(log.contains(message));
     assert!(log.contains(opened.repo.git_dir.to_str().unwrap()));
     assert!(log.contains(opened.worktree.parent().unwrap().to_str().unwrap()));
     assert_eq!(std::fs::read(&alternates).unwrap(), rows);
@@ -861,23 +864,56 @@ fn setting_the_same_viewed_mark_reuses_the_loose_ref_without_git() {
     let base = &f.info.base_ref_oid;
     let mut marks = Marks::load(&f.dirs, &review_pr(1)).unwrap();
     let log = f.dirs.log().join("hunk-review.log");
-    let before = std::fs::read_to_string(&log).unwrap();
+    let read = || std::fs::read_to_string(&log).unwrap();
+    let git_calls = |text: &str| {
+        text.lines()
+            .filter(|line| {
+                line.split_once(' ')
+                    .is_some_and(|(_, rest)| rest.starts_with("git "))
+            })
+            .count()
+    };
+    let before = read();
 
-    marks
-        .set(&runner, &git, mark_target(), true, head, base)
-        .unwrap();
-    assert!(repo.git_dir.join(viewed_ref(1, head)).is_file());
-    let after = std::fs::read_to_string(&log).unwrap();
-    let commands: Vec<_> = after[before.len()..]
-        .lines()
-        .map(|line| line.split_once(' ').unwrap().1)
-        .collect();
-    assert_eq!(commands, ["git update-ref 0"]);
+    // Another test thread forking at the moment a call released the cache lock can keep it held
+    // for an instant (the child shares the file description until it execs). The call then only
+    // warns and skips the ref, so retry until the ref exists, then until a call logs nothing.
+    let mut attempts = 0;
+    while !repo.git_dir.join(viewed_ref(1, head)).is_file() {
+        attempts += 1;
+        assert!(attempts < 50, "the viewed ref was never written");
+        marks
+            .set(&runner, &git, mark_target(), true, head, base)
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let after = read();
+    assert_eq!(
+        git_calls(&after) - git_calls(&before),
+        1,
+        "one git update-ref"
+    );
+    let last = after.lines().rfind(|line| line.contains(" git "));
+    assert!(
+        last.is_some_and(|line| line.ends_with("git update-ref 0")),
+        "{last:?}"
+    );
 
-    marks
-        .set(&runner, &git, mark_target(), true, head, base)
-        .unwrap();
-    assert_eq!(std::fs::read_to_string(&log).unwrap(), after);
+    let mut reused = false;
+    for _ in 0..50 {
+        let seen = read();
+        marks
+            .set(&runner, &git, mark_target(), true, head, base)
+            .unwrap();
+        let now = read();
+        assert_eq!(git_calls(&now), git_calls(&after), "no further git call");
+        if now == seen {
+            reused = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(reused, "the loose ref was never reused without logging");
     assert!(marks.is_viewed(&mark_target()));
 }
 
@@ -1801,6 +1837,7 @@ impl InterdiffFixture {
             cache: tmp.path().join("cache"),
             state: tmp.path().join("state"),
         };
+        hunk_review_core::i18n::init("ja", &dirs);
         let runner = Runner::new(&dirs).unwrap();
         let git = Git::new(&runner).unwrap();
         let repo = Repo::ensure(&runner, &git, &Repo::path(&dirs, &review_pr(1))).unwrap();

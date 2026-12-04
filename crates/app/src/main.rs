@@ -1,13 +1,4 @@
 //! hunk-review: a GitHub PR, every file in full, in tabs.
-//!
-//!   hunk-review <PR> [--theme system|paper|ink]
-//!       <PR>: owner/repo#123, https://github.com/owner/repo/pull/123, or 123 inside a clone
-//!   hunk-review --clean [--dry-run]    古い worktree・印・ref の掃除
-//!   hunk-review <PR> --capture <dir>   PNGs of the window (feature capture), then quits
-//!       --capture-mark <file>:<hunk>   mark a hunk before capture (zero-based, repeatable)
-//!
-//! Settings: $XDG_CONFIG_HOME/hunk-review/config.toml. Clones and worktrees:
-//! $XDG_CACHE_HOME/hunk-review. Log and marks: $XDG_STATE_HOME/hunk-review.
 mod capture;
 mod diff_mode;
 mod history;
@@ -23,6 +14,7 @@ use std::time::SystemTime;
 use gpui::{App, AppContext, Bounds, WindowAppearance, WindowBounds, WindowOptions, px, size};
 use hunk_review_core::cleanup::{self, RunOptions};
 use hunk_review_core::config::{self, Config, Dirs};
+use hunk_review_core::i18n::{self, t, t_args};
 use hunk_review_core::pr::{Gh, PrRef};
 use hunk_review_core::proc::Runner;
 use hunk_review_core::repo::Git;
@@ -42,12 +34,7 @@ struct Args {
 }
 
 fn usage() -> String {
-    include_str!("main.rs")
-        .lines()
-        .take_while(|l| l.starts_with("//!"))
-        .map(|l| l.trim_start_matches("//!").strip_prefix(' ').unwrap_or(""))
-        .collect::<Vec<_>>()
-        .join("\n")
+    t("main.usage").into()
 }
 
 fn args() -> Result<Args, String> {
@@ -60,7 +47,10 @@ fn args() -> Result<Args, String> {
     let mut marks = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
-        let mut value = || it.next().ok_or(format!("{arg} に値が要る"));
+        let mut value = || {
+            it.next()
+                .ok_or_else(|| t_args("main.value_required", &[("arg", &arg)]))
+        };
         match arg.as_str() {
             "-h" | "--help" => {
                 println!("{}", usage());
@@ -70,7 +60,7 @@ fn args() -> Result<Args, String> {
                 let v = value()?;
                 theme = Some(
                     ThemeSetting::parse(&v)
-                        .ok_or(format!("--theme {v} は system・paper・ink のどれか"))?,
+                        .ok_or_else(|| t_args("main.invalid_theme", &[("theme", &v)]))?,
                 );
             }
             "--capture" => capture = Some(value()?.into()),
@@ -79,23 +69,23 @@ fn args() -> Result<Args, String> {
             #[cfg(feature = "capture")]
             "--capture-mark" => marks.push(capture::parse_mark(&value()?)?),
             _ if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("-#") => {
-                return Err(format!("知らない引数 {arg}"));
+                return Err(t_args("main.unknown_arg", &[("arg", &arg)]));
             }
             _ if target.is_none() => target = Some(arg),
-            _ => return Err(format!("PR は1つだけ: {arg}")),
+            _ => return Err(t_args("main.one_pr", &[("arg", &arg)])),
         }
     }
     #[cfg(feature = "capture")]
     let capture = match capture {
         Some(dir) => Some(capture::Options { dir, marks }),
         None if marks.is_empty() => None,
-        None => return Err("--capture-mark には --capture が要る".into()),
+        None => return Err(t("main.capture_required").into()),
     };
     if clean && (target.is_some() || theme.is_some() || capture.is_some()) {
-        return Err("--clean に指定できるのは --dry-run だけ".into());
+        return Err(t("main.clean_options").into());
     }
     if !clean && dry_run {
-        return Err("--dry-run には --clean が要る".into());
+        return Err(t("main.clean_required").into());
     }
     if !clean && target.is_none() {
         return Err(usage());
@@ -137,8 +127,15 @@ struct Launch {
 }
 
 fn setup() -> Result<Option<Launch>, String> {
+    // Localize argument diagnostics while keeping help available if settings cannot be read.
+    let dirs = Dirs::from_env();
+    // Initialize before reading the config so that its own error is localized too.
+    match &dirs {
+        Ok(dirs) => i18n::init(&Config::locale_hint(&dirs.config_file()), dirs),
+        Err(_) => i18n::init_without_overrides(),
+    }
     let args = args()?;
-    let dirs = Dirs::from_env().map_err(|e| format!("{e:#}"))?;
+    let dirs = dirs.map_err(|e| format!("{e:#}"))?;
     let config = Config::load(&dirs.config_file()).map_err(|e| format!("{e:#}"))?;
     if args.clean {
         clean(&dirs, &config, args.dry_run).map_err(|e| format!("{e:#}"))?;
@@ -169,7 +166,10 @@ fn clean(dirs: &Dirs, config: &Config, dry_run: bool) -> anyhow::Result<()> {
         match Gh::new(&runner, &config.gh.wrapper) {
             Ok(gh) => Some(gh),
             Err(error) => {
-                runner.warn(&format!("閉じた PR の掃除を飛ばす ({error:#})"));
+                runner.warn(&t_args(
+                    "main.skip_closed_cleanup",
+                    &[("error", &format_args!("{error:#}"))],
+                ));
                 None
             }
         }
@@ -208,7 +208,13 @@ fn main() {
         }
     };
     if let Err(error) = lsp_worker::install_signals() {
-        eprintln!("シグナルの準備失敗: {error:#}");
+        eprintln!(
+            "{}",
+            t_args(
+                "main.signal_failed",
+                &[("error", &format_args!("{error:#}"))]
+            )
+        );
         std::process::exit(2);
     }
     gpui_platform::application().run(move |cx: &mut App| {
@@ -240,7 +246,7 @@ fn main() {
                 cx.new(|cx| Review::new(context, pr, true, cx))
             },
         )
-        .expect("窓を開けない");
+        .unwrap_or_else(|error| panic!("{}: {error}", t("main.open_window")));
         cx.activate(true);
     });
 }

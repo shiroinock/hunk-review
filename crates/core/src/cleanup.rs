@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::config::{Cleanup, Dirs};
+use crate::i18n::{t, t_args, t_plural};
 use crate::marks::Marks;
 use crate::pr::{Gh, PrRef, is_oid};
 use crate::proc::Runner;
@@ -56,7 +57,7 @@ pub(crate) struct WorktreeLease {
 impl WorktreeLease {
     pub(crate) fn open(worktree: &Path) -> Result<Self> {
         let path = lock_path(worktree);
-        fs::create_dir_all(path.parent().context("worktree の親が無い")?)?;
+        fs::create_dir_all(path.parent().with_context(|| t("cleanup.missing_parent"))?)?;
         let deadline = Instant::now() + OPEN_WAIT;
         let file = loop {
             match open_lock(&path) {
@@ -67,7 +68,7 @@ impl WorktreeLease {
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                bail!("別の窓で開いている(または掃除中)");
+                bail!(t("cleanup.worktree_busy"));
             }
             thread::sleep(remaining.min(OPEN_INTERVAL));
         };
@@ -99,7 +100,7 @@ impl WorktreeLease {
                 }) {
                 Ok(thread) => Some((stop, thread)),
                 Err(error) => {
-                    runner.warn(&format!("worktree の使用時刻を定期更新できない ({error})"));
+                    runner.warn(&t_args("cleanup.heartbeat", &[("error", &error)]));
                     None
                 }
             }
@@ -118,7 +119,7 @@ impl Drop for WorktreeLease {
 
 fn touch(file: &File, runner: &Runner) {
     if let Err(error) = file.set_modified(SystemTime::now()) {
-        runner.warn(&format!("worktree の使用時刻を更新できない ({error})"));
+        runner.warn(&t_args("cleanup.touch", &[("error", &error)]));
     }
 }
 
@@ -234,7 +235,7 @@ fn mark_files(root: &Path, repo: &Path) -> Result<Vec<(PathBuf, PrRef)>> {
     match directory_state(root, repo)? {
         DirectoryState::Present => (),
         DirectoryState::Missing => return Ok(Vec::new()),
-        DirectoryState::NotDirectory => bail!("掃除の対象がディレクトリでない"),
+        DirectoryState::NotDirectory => bail!(t("cleanup.not_directory")),
     }
     let mut files = Vec::new();
     for entry in fs::read_dir(repo)? {
@@ -257,14 +258,14 @@ fn present(path: &Path) -> Result<bool> {
 fn modified(path: &Path) -> Result<Option<SystemTime>> {
     match path.symlink_metadata() {
         Ok(meta) if meta.is_file() => Ok(Some(meta.modified()?)),
-        Ok(_) => bail!("通常のファイルでない"),
+        Ok(_) => bail!(t("cleanup.not_file")),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error.into()),
     }
 }
 
 struct Closed {
-    reason: &'static str,
+    reason_key: &'static str,
     at: Option<SystemTime>,
 }
 
@@ -285,16 +286,16 @@ fn closed_state(runner: &Runner, gh: &Gh, pr: &PrRef) -> Result<Option<Closed>> 
         "state,closedAt",
     ]))?;
     let state: State = serde_json::from_slice(&output)?;
-    let reason = match state.state.as_str() {
-        "CLOSED" => "終了",
-        "MERGED" => "マージ済み",
+    let reason_key = match state.state.as_str() {
+        "CLOSED" => "cleanup.closed",
+        "MERGED" => "cleanup.merged",
         _ => return Ok(None),
     };
     let at = state
         .closed_at
         .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
         .map(SystemTime::from);
-    Ok(Some(Closed { reason, at }))
+    Ok(Some(Closed { reason_key, at }))
 }
 
 /// 候補の path と理由を通知する。dry-run では候補の確認だけ行う。
@@ -426,9 +427,13 @@ pub fn run(
         }
     }
     if !options.dry_run {
-        runner.note(&format!(
-            "掃除 worktree {} 件、印 {} 件、ref {} 件",
-            cleaner.removed_worktrees, cleaner.removed_marks, cleaner.removed_refs
+        runner.note(&t_plural(
+            "cleanup.summary",
+            cleaner.removed_worktrees as u64,
+            &[
+                ("marks", &cleaner.removed_marks),
+                ("refs", &cleaner.removed_refs),
+            ],
         ));
     }
     error.map_or(Ok(()), Err)
@@ -555,10 +560,10 @@ impl Cleaner<'_> {
         } else {
             None
         };
-        let reason = if unused {
-            Some("長期間未使用")
+        let reason_key = if unused {
+            Some("cleanup.unused")
         } else if worktree.is_some() && age >= DAY {
-            closed.as_ref().map(|state| state.reason)
+            closed.as_ref().map(|state| state.reason_key)
         } else {
             None
         };
@@ -568,7 +573,7 @@ impl Cleaner<'_> {
                     .duration_since(at)
                     .is_ok_and(|age| age >= MARK_RETENTION)
             });
-        if reason.is_none() && !expired {
+        if reason_key.is_none() && !expired {
             return Ok(());
         }
         let new_lock = if lock.is_some() {
@@ -596,9 +601,9 @@ impl Cleaner<'_> {
         };
         if matches!(cache, CleanupLock::Busy) {
             if let Some(worktree) = worktree {
-                self.runner.note(&format!(
-                    "キャッシュの clone は使用中。worktree の掃除は次回に回す {}",
-                    worktree.strip_prefix(root)?.display()
+                self.runner.note(&t_args(
+                    "cleanup.cache_busy",
+                    &[("path", &worktree.strip_prefix(root)?.display())],
                 ));
             }
             return Ok(());
@@ -619,7 +624,7 @@ impl Cleaner<'_> {
         } else {
             None
         };
-        if let (Some(reason), Some(real)) = (reason, real) {
+        if let (Some(reason_key), Some(real)) = (reason_key, real) {
             if !self.dry_run {
                 if has_clone {
                     Repo {
@@ -630,12 +635,12 @@ impl Cleaner<'_> {
                     fs::remove_dir_all(&real)?;
                 }
                 self.removed_worktrees += 1;
-                self.runner.note(&format!(
-                    "worktree を削除 {}",
-                    path.strip_prefix(root)?.display()
+                self.runner.note(&t_args(
+                    "cleanup.removed_worktree",
+                    &[("path", &path.strip_prefix(root)?.display())],
                 ));
             }
-            report(&real, reason);
+            report(&real, t(reason_key));
             if has_clone {
                 self.remove_head_ref(pr, &git_dir, report)?;
             }
@@ -694,8 +699,7 @@ impl Cleaner<'_> {
         let heads = match self.marked_heads(pr) {
             Ok(heads) => heads,
             Err(_) => {
-                self.runner
-                    .warn("見た印を読めないため ref の掃除を次回に回す");
+                self.runner.warn(t("cleanup.defer_refs"));
                 return Ok(());
             }
         };
@@ -724,12 +728,10 @@ impl Cleaner<'_> {
         has_clone: bool,
         report: &mut impl FnMut(&Path, &str),
     ) -> Result<()> {
-        const REASON: &str = "閉じて 30 日以上";
         let pr = &candidate.pr;
         let mark = Marks::path(self.dirs, pr);
         if self.marked_heads(pr).is_err() {
-            self.runner
-                .warn("見た印を読めないため閉じた PR の印と ref の掃除を次回に回す");
+            self.runner.warn(t("cleanup.defer_closed"));
             return Ok(());
         }
         // worktree の lock とは置き場所が違う。
@@ -767,7 +769,7 @@ impl Cleaner<'_> {
                         self.removed_marks += 1;
                     }
                 }
-                report(path, REASON);
+                report(path, t("cleanup.expired"));
             }
         }
         Ok(())
@@ -802,7 +804,7 @@ impl Cleaner<'_> {
                 ]))?;
             self.removed_refs += 1;
         }
-        report(&git_dir.join(reference), "ref の掃除");
+        report(&git_dir.join(reference), t("cleanup.remove_ref"));
         Ok(())
     }
 }
@@ -825,10 +827,13 @@ pub fn start(cx: std::sync::Arc<crate::session::Context>) {
                 },
                 |_, _| {},
             ) {
-                cx.runner.warn(&format!("掃除に失敗 ({error:#})"));
+                cx.runner.warn(&t_args(
+                    "cleanup.failed",
+                    &[("error", &format_args!("{error:#}"))],
+                ));
             }
         });
     if let Err(error) = thread {
-        runner.warn(&format!("掃除を開始できない ({error})"));
+        runner.warn(&t_args("cleanup.start_failed", &[("error", &error)]));
     }
 }

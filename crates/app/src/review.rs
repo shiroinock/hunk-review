@@ -13,6 +13,7 @@ use gpui::{
     Render, SharedString, Styled, Subscription, UniformListScrollHandle, Window, div, px,
 };
 use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
+use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::marks::{MarkTarget, Marks, Progress};
 use hunk_review_core::pr::PrRef;
 use hunk_review_core::repo::MissingAlternate;
@@ -46,6 +47,10 @@ mod keys;
 use definition::{OutsideTab, PrJump, PrScroll, QueuedLsp, invalidate_on_tab_change};
 use hover::{KeyHover, PointerHover, diff_hover_position};
 use keys::{Cursor, Key, Navigation};
+
+fn warn(key: &str, error: &anyhow::Error) {
+    eprintln!("{}", t_args(key, &[("error", &format_args!("{error:#}"))]));
+}
 
 #[derive(Clone)]
 pub enum DiffView {
@@ -474,7 +479,8 @@ impl Review {
                 (result, _) => (result, false),
             };
             this.update(cx, |this, cx| {
-                this.timings.push(("PR を開く".into(), start.elapsed()));
+                this.timings
+                    .push((t("review.open_pr").into(), start.elapsed()));
                 this.reloading = false;
                 if restart_worker {
                     this.worker = None;
@@ -547,11 +553,11 @@ impl Review {
                         let marks = match Marks::load(&this.session.dirs, &this.pr) {
                             Ok(marks) => Some(marks),
                             Err(e) => {
-                                eprintln!("見た印の読込失敗: {e:#}");
+                                warn("review.marks_load_error", &e);
                                 None
                             }
                         };
-                        let marks_error = marks.is_none().then_some("見た印の読込失敗");
+                        let marks_error = marks.is_none().then(|| t("review.marks_load_failed"));
                         let progress: Vec<_> = opened
                             .files
                             .iter()
@@ -584,11 +590,11 @@ impl Review {
                         }
                     }
                     Err(e) if matches!(this.state, State::Ready(_)) => {
-                        eprintln!("再読込失敗: {e:#}");
+                        warn("review.reload_error", &e);
                         this.reload_error = Some(if e.is::<MissingAlternate>() {
-                            MissingAlternate::MESSAGE
+                            t(MissingAlternate::MESSAGE_KEY)
                         } else {
-                            "再読込失敗"
+                            t("review.reload_failed")
                         });
                         if restart_worker {
                             this.start_lsp(cx);
@@ -639,7 +645,16 @@ impl Review {
                     Ok(FileView::Text { layout, .. }) => Hunks::Known(layout.hunks),
                     Ok(FileView::Binary) => Hunks::Binary,
                     Err(e) => {
-                        eprintln!("{} の進みを読めない: {e:#}", opened.files[index].path());
+                        eprintln!(
+                            "{}",
+                            t_args(
+                                "review.progress_error",
+                                &[
+                                    ("path", &opened.files[index].path()),
+                                    ("error", &format_args!("{e:#}")),
+                                ],
+                            )
+                        );
                         continue;
                     }
                 };
@@ -690,7 +705,13 @@ impl Review {
         self.view_generation += 1;
         let path = self.session.dirs.state.join("diff-mode");
         if let Err(e) = diff_mode::save(&path, mode) {
-            eprintln!("見せ方の保存失敗 ({}): {e}", path.display());
+            eprintln!(
+                "{}",
+                t_args(
+                    "review.mode_save_error",
+                    &[("path", &path.display()), ("error", &e)],
+                )
+            );
         }
         if let State::Ready(ready) = &mut self.state {
             let opened = ready.opened.clone();
@@ -1006,11 +1027,11 @@ impl Review {
             ) {
                 Ok(()) => None,
                 Err(e) => {
-                    eprintln!("見た印の保存失敗: {e:#}");
+                    warn("review.marks_save_error", &e);
                     if let Err(e) = marks.reload() {
-                        eprintln!("見た印の読込失敗: {e:#}");
+                        warn("review.marks_load_error", &e);
                     }
-                    Some("見た印の保存失敗")
+                    Some(t("review.marks_save_failed"))
                 }
             };
             // The merged snapshot may also have edits saved by the other window.
@@ -1121,8 +1142,8 @@ impl Review {
                             .child(
                                 SegmentedControl::new(
                                     "diff-mode",
-                                    "見せ方",
-                                    ["1列", "左右"],
+                                    t("review.diff_mode"),
+                                    [t("review.unified"), t("review.split")],
                                     self.mode.selected(),
                                 )
                                 .size(Size::Sm)
@@ -1133,7 +1154,7 @@ impl Review {
                                 }),
                             )
                             .child(
-                                Button::new("reload", "再読込")
+                                Button::new("reload", t("review.reload"))
                                     .disabled(self.reloading)
                                     .on_click(move |_, _, cx| {
                                         view.update(cx, |this, cx| this.reload(cx))
@@ -1183,7 +1204,7 @@ impl Review {
         }));
         if !ready.outside.is_empty() {
             rows.push(
-                FileListGroup::new("PR 外")
+                FileListGroup::new(t("jump.outside_pr"))
                     .count(ready.outside.len())
                     .into(),
             );
@@ -1263,7 +1284,7 @@ impl Review {
             })
             .collect();
         tabs.extend(ready.outside.iter().enumerate().map(|(i, tab)| {
-            let item = Tab::new(ready.outside_tab_name(&tab.path)).badge("PR 外");
+            let item = Tab::new(ready.outside_tab_name(&tab.path)).badge(t("jump.outside_pr"));
             if i == 0 { item.group_start() } else { item }
         }));
         let order = ready.tab_order();
@@ -1311,9 +1332,9 @@ impl Review {
                 .into_any_element()
         };
         match ready.selected.and_then(|i| ready.files.get(&i)) {
-            None if ready.opened.files.is_empty() => note("変更なし".into()),
+            None if ready.opened.files.is_empty() => note(t("review.no_changes").into()),
             None | Some(FileState::Loading) => note("…".into()),
-            Some(FileState::Binary) => note("2 進".into()),
+            Some(FileState::Binary) => note(t("review.binary").into()),
             Some(FileState::Failed(e)) => note(e.clone()),
             Some(FileState::Shown { view, .. }) => view.element(),
         }
@@ -1405,7 +1426,7 @@ impl Render for Review {
                 )
         };
         match &self.state {
-            State::Loading => root.child(message("読み込み中 …".into())),
+            State::Loading => root.child(message(t("review.loading").into())),
             State::Failed(e) => root.child(message(e.clone())),
             State::Ready(ready) => {
                 let list = self.file_list(ready, cx);

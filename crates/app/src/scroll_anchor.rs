@@ -240,7 +240,8 @@ mod tests {
 
     #[test]
     fn a_unique_unicode_alphanumeric_line_can_anchor_without_context() {
-        assert_eq!(restore(&["[", "猫", "]"], 1, &["(", ")", "猫", "}"]), 2);
+        let cat = "\u{732b}";
+        assert_eq!(restore(&["[", cat, "]"], 1, &["(", ")", cat, "}"]), 2);
     }
 
     #[test]
