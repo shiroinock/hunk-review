@@ -876,6 +876,12 @@ printf '{"data":{"%s":{"thread":{"isResolved":%s}}}}\n' "$field" "$value"
     }));
 
     click(cx, &review, "comment-expand-visible");
+    assert!(cx.debug_bounds("comment-resolve-visible").is_some());
+    click(cx, &review, "comment-collapse-visible");
+    assert!(cx.debug_bounds("comment-expand-visible").is_some());
+    assert!(cx.debug_bounds("comment-collapse-visible").is_none());
+    assert!(cx.debug_bounds("comment-resolve-visible").is_none());
+    click(cx, &review, "comment-expand-visible");
     fs::write(root.join("deny"), "").unwrap();
     click(cx, &review, "comment-resolve-visible");
     assert!(cx.debug_bounds("comment-resolve-failed").is_some());
@@ -1128,7 +1134,7 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
 }
 
 #[gpui::test]
-fn historical_reveal_survives_a_mode_switch_and_pinned_reload(cx: &mut TestAppContext) {
+fn historical_reveal_survives_diff_and_placement_rebuilds(cx: &mut TestAppContext) {
     use super::super::ColumnSide;
     use crate::diff_mode::DiffMode;
 
@@ -1202,6 +1208,25 @@ fn historical_reveal_survives_a_mode_switch_and_pinned_reload(cx: &mut TestAppCo
         assert!(!review.in_comment_section());
     });
     assert!(cx.debug_bounds("comment-inline-buried").is_some());
+
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert!(!review.historical_reveal_is_loading(0));
+            review.invalidate_comment_placement();
+            assert!(review.comments.placed.is_none());
+            assert!(review.comment_comparison().is_some());
+            assert!(review.historical_reveal_is_loading(0));
+            review.finish_comment_reveal(cx);
+            assert!(!review.in_comment_section());
+            let reveal = review.comments.reveal.as_ref().unwrap();
+            assert_eq!(reveal.thread.id, "buried");
+            assert!(!reveal.pending);
+            assert!(review.revealed_thread(cx).is_none());
+        })
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("comment-inline-buried").is_some());
+    assert!(cx.debug_bounds("since-comment").is_none());
 }
 
 #[gpui::test]

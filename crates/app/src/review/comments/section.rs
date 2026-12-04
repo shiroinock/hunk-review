@@ -828,24 +828,28 @@ pub(super) fn thread_panel(
         .border_color(hsla(p.border));
     let id = thread.id.clone();
     let review = controls.review;
+    let toggle = |action: &'static str, label: gpui::SharedString| {
+        let selector = format!("comment-{action}-{id}");
+        let id = id.clone();
+        let review = review.clone();
+        div()
+            .id(action)
+            .debug_selector(move || selector.clone())
+            .flex_none()
+            .child(
+                Button::new(action, label)
+                    .size(Size::Sm)
+                    .on_click(move |_, _, cx| {
+                        let _ =
+                            review.update(cx, |review, cx| review.toggle_resolved_thread(&id, cx));
+                    }),
+            )
+    };
     if controls.collapsed {
         let label = format!("{} · {}", t("comments.resolved"), author(thread));
-        let selector = format!("comment-expand-{id}");
         return panel
             .flex()
-            .child(
-                div()
-                    .id("comment-expand")
-                    .debug_selector(move || selector.clone())
-                    .flex_none()
-                    .child(Button::new("expand", label).size(Size::Sm).on_click(
-                        move |_, _, cx| {
-                            let _ = review.update(cx, |review, cx| {
-                                review.toggle_resolved_thread(&id, cx);
-                            });
-                        },
-                    )),
-            )
+            .child(toggle("expand", label.into()))
             .into_any_element();
     }
     let label = if thread.resolved {
@@ -858,6 +862,7 @@ pub(super) fn thread_panel(
         .disabled(controls.pending)
         .on_click({
             let id = id.clone();
+            let review = review.clone();
             move |_, _, cx| {
                 let _ = review.update(cx, |review, cx| review.resolve_thread(&id, cx));
             }
@@ -962,6 +967,11 @@ pub(super) fn thread_panel(
     panel
         .text_size(px(text::SM))
         .line_height(px(lievre_gpui::core::line::body(text::SM)))
+        .children(
+            thread
+                .resolved
+                .then(|| toggle("collapse", t("comments.resolved").into()).self_start()),
+        )
         .child(body)
         .child(
             div()

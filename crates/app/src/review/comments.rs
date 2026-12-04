@@ -779,11 +779,12 @@ impl Review {
             if target.side == ColumnSide::Historical
                 && !destination.is_some_and(|destination| destination.target == target)
             {
-                // A mode switch or a pinned reload can temporarily hide the historical column.
+                // The column or its comment placement can be rebuilt independently.
                 if matches!(
                     ready.files.get(&target.file),
                     None | Some(FileState::Loading)
-                ) || self.has_comparison_request()
+                ) || self.historical_reveal_is_loading(target.file)
+                    || self.has_comparison_request()
                 {
                     return;
                 }
@@ -859,6 +860,21 @@ impl Review {
         }
     }
 
+    fn historical_reveal_is_loading(&self, file: usize) -> bool {
+        self.comment_comparison().is_some_and(|(compared, sha)| {
+            compared == file
+                && (self.comments.placed.is_none()
+                    || self.comments.placement_stale
+                    || self.comments.placement_task.is_some()
+                    || self.comments.historical_task.is_some()
+                    || !self
+                        .comments
+                        .historical_matches
+                        .get(&file)
+                        .is_some_and(|versions| versions.contains_key(sha)))
+        })
+    }
+
     pub(super) fn revealed_thread(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let reveal = self
             .comments
@@ -868,7 +884,9 @@ impl Review {
         if let State::Ready(ready) = &self.state
             && let Some(target) = reveal.target
             && let Some(FileState::Shown { view, .. }) = ready.files.get(&target.file)
-            && self.thread_block_rows(view, &reveal.thread).is_some()
+            && (self.thread_block_rows(view, &reveal.thread).is_some()
+                || (target.side == ColumnSide::Historical
+                    && self.historical_reveal_is_loading(target.file)))
         {
             return None;
         }
