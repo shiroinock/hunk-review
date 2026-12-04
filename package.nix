@@ -52,6 +52,8 @@ rustPlatform.buildRustPackage {
     };
   };
   cargoBuildFlags = [ "--workspace" ];
+  # GPUI records the selectors used by the window tests only with debug assertions enabled.
+  checkType = "debug";
   cargoTestFlags = [ "--workspace" ];
   nativeBuildInputs = [
     pkg-config

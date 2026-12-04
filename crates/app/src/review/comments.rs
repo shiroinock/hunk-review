@@ -90,7 +90,7 @@ struct Target {
     side: ColumnSide,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ColumnSide {
     Old,
     New,
@@ -603,10 +603,14 @@ impl Review {
         });
         let resolve = |target: Target| {
             let (row, after) = match (ready.files.get(&target.file), anchor) {
-                (Some(FileState::Shown { view, .. }), Some(anchor)) => (
-                    self.anchor_row(view, target, anchor.range().start + 1, cx),
-                    self.block_anchor_row(view, target, anchor.end, cx),
-                ),
+                (Some(FileState::Shown { view, .. }), Some(anchor)) => {
+                    let row = self.anchor_row(view, target, anchor.range().start + 1, cx);
+                    let after = self.block_anchor_row(view, target, anchor.end, cx);
+                    if row.is_none() && after.is_none() {
+                        return None;
+                    }
+                    (row, after)
+                }
                 _ => (None, None),
             };
             if target.side == ColumnSide::Historical && row.is_none() && after.is_none() {
@@ -637,11 +641,7 @@ impl Review {
             .min_by_key(|resolved| (resolved.after.is_none(), resolved.target.side != preferred));
         let historical = historical.and_then(resolve);
         CommentTarget {
-            destination: normal
-                .filter(|target| target.after.is_some())
-                .or(historical.filter(|target| target.after.is_some()))
-                .or(normal)
-                .or(historical),
+            destination: normal.or(historical),
             buried: normal.is_none(),
         }
     }
@@ -733,63 +733,63 @@ impl Review {
         if self.in_comment_section() {
             return;
         }
-        let Some(reveal) = self
-            .comments
-            .reveal
-            .as_ref()
-            .filter(|reveal| reveal.pending)
-        else {
+        let Some(reveal) = self.comments.reveal.as_ref() else {
             return;
         };
+        if !reveal.pending
+            && !reveal
+                .target
+                .is_some_and(|target| target.side == ColumnSide::Historical)
+        {
+            return;
+        }
         let State::Ready(ready) = &self.state else {
             return;
         };
+        let index = self
+            .threads()
+            .iter()
+            .position(|thread| thread.id == reveal.thread.id);
         let Some(target) = reveal.target else {
             if self.comments.placed.is_some()
-                && let Some(index) = self
-                    .threads()
-                    .iter()
-                    .position(|thread| thread.id == reveal.thread.id)
+                && let Some(index) = index
             {
                 self.comments.reveal = None;
                 self.open_thread(index, cx);
             }
             return;
         };
+        let destination = index
+            .and_then(|index| self.comment_targets(cx).threads.get(index)?.destination)
+            .filter(|destination| destination.target == target);
         let thread = &reveal.thread;
+        if !reveal.pending {
+            if target.side == ColumnSide::Historical && destination.is_none() {
+                if self.timeline.is_some() {
+                    self.open_comment_section(thread.clone(), cx);
+                } else {
+                    self.comments.reveal = None;
+                }
+            }
+            return;
+        }
         let revealed = match ready.files.get(&target.file) {
             None | Some(FileState::Loading) => return,
-            Some(FileState::Shown { view, .. }) => thread.anchor.as_ref().is_none_or(|anchor| {
-                if let Some(row) = self.thread_block_row(view, thread) {
-                    view.scroll(cx)
-                        .scroll_to_item_strict(row, gpui::ScrollStrategy::Top);
-                    return true;
-                }
-                let cached = self
-                    .threads()
-                    .iter()
-                    .position(|item| item.id == thread.id)
-                    .and_then(|index| {
-                        self.comment_targets(cx)
-                            .threads
-                            .get(index)
-                            .and_then(|location| location.destination)
-                    })
-                    .filter(|resolved| resolved.target == target)
-                    .and_then(|resolved| resolved.row);
-                let Some(row) =
-                    cached.or_else(|| self.anchor_row(view, target, anchor.range().start + 1, cx))
-                else {
-                    // The blob still matches. Keep its fixed panel when the line is absent.
-                    return true;
+            Some(FileState::Shown { view, .. }) => destination.is_some_and(|destination| {
+                let row = if self.thread_block_row(view, thread).is_some() {
+                    destination.after.or(destination.row)
+                } else {
+                    destination.row.or(destination.after)
                 };
-                let rows = view.diff(cx).rows.len();
-                let drawn = view.drawn_row(row.min(rows.saturating_sub(1)), cx);
-                if let Some(drawn) = drawn {
-                    view.scroll(cx)
-                        .scroll_to_item_strict(drawn, gpui::ScrollStrategy::Top);
+                if let Some(row) = row {
+                    let rows = view.diff(cx).rows.len();
+                    if let Some(drawn) = view.drawn_row(row.min(rows.saturating_sub(1)), cx) {
+                        view.scroll(cx)
+                            .scroll_to_item_strict(drawn, gpui::ScrollStrategy::Top);
+                        return true;
+                    }
                 }
-                drawn.is_some() || rows == 0
+                target.side != ColumnSide::Historical
             }),
             _ => false,
         };

@@ -149,9 +149,12 @@ impl Review {
     }
 
     pub(super) fn thread_block_row(&self, view: &DiffView, thread: &Thread) -> Option<usize> {
+        let blocks = view.blocks().borrow();
+        if blocks.revision != Some(self.comments.block_revision) {
+            return None;
+        }
         let id = block_id(thread);
-        view.blocks()
-            .borrow()
+        blocks
             .slots
             .iter()
             .find(|slot| slot.id == id)
