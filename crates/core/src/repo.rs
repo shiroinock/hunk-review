@@ -16,6 +16,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 
@@ -402,11 +403,26 @@ impl Repo {
     }
 
     pub(crate) fn try_cache_lock(path: &Path) -> Result<Option<File>> {
+        Self::try_cache_lock_for(path, Duration::ZERO)
+    }
+
+    pub(crate) fn try_cache_lock_for(path: &Path, timeout: Duration) -> Result<Option<File>> {
+        const RETRY_INTERVAL: Duration = Duration::from_millis(100);
+
+        let deadline = Instant::now() + timeout;
         let file = Self::open_cache_lock(path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
-            Err(TryLockError::WouldBlock) => Ok(None),
-            Err(TryLockError::Error(error)) => Err(error.into()),
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Some(file)),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+                Err(TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(remaining.min(RETRY_INTERVAL));
+                }
+            }
         }
     }
 

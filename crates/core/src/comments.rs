@@ -1,6 +1,7 @@
 //! GitHub review threads and their locations in local PR versions.
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -10,6 +11,7 @@ use crate::i18n::{t, t_args};
 use crate::interdiff::{Review, map_range, map_range_with_deletions, overlaps};
 use crate::pr::{Gh, PrRef, is_oid};
 use crate::proc::{Command, Runner, command_failure, redact};
+use crate::repo::Repo;
 use crate::session::{FileView, load_file};
 use crate::space::Commit;
 use crate::timeline::{Timeline, TimelineEntry};
@@ -385,6 +387,7 @@ pub fn read(
 }
 
 /// Keep the set of attempted fetches for the life of the window.
+/// Call in the background: short cache contention is retried for up to two seconds.
 pub fn retain_commits(threads: &Threads, review: &Review<'_>, attempted: &mut HashSet<String>) {
     let mut commits = threads
         .threads
@@ -394,7 +397,7 @@ pub fn retain_commits(threads: &Threads, review: &Review<'_>, attempted: &mut Ha
     if commits.peek().is_none() {
         return;
     }
-    let _cache = match crate::repo::Repo::try_cache_lock(&review.repo.git_dir) {
+    let _cache = match Repo::try_cache_lock_for(&review.repo.git_dir, Duration::from_secs(2)) {
         Ok(Some(lock)) => lock,
         Ok(None) => {
             review.runner.warn(t("comments.cache_busy"));
@@ -518,27 +521,59 @@ pub fn place(
             })
             .chain(columns.iter().copied()),
     )?;
-    let visibility: Vec<_> = placed
+    // For a FILE thread on a deletion, its original version has no blob. The
+    // pre-deletion blob can still match the old side of the displayed diff.
+    let fallback_versions: Vec<_> = placed
         .iter()
         .zip(&threads.threads)
         .map(|(placed, thread)| {
-            let anchor = placed.anchor_version.as_deref().and_then(|version| {
-                let path = thread.anchor_path();
-                blobs.get(&(version, path)).map(|oid| (path, oid))
-            });
-            columns
-                .iter()
-                .map(|column| {
-                    anchor.is_some_and(|(path, oid)| {
-                        column.1 == path && blobs.get(column) == Some(oid)
-                    })
-                })
-                .collect()
+            let version = placed.anchor_version.as_deref()?;
+            if thread.anchor.is_some() || blobs.contains_key(&(version, thread.anchor_path())) {
+                return None;
+            }
+            bases
+                .entry(thread.commit.as_deref()?)
+                .or_insert_with(|| merge_base(review, base, version))
+                .clone()
+                .filter(|base| base != version)
         })
         .collect();
-    for (placed, columns) in placed.iter_mut().zip(visibility) {
+    let fallback_blobs = blob_ids(
+        review,
+        fallback_versions
+            .iter()
+            .zip(&threads.threads)
+            .filter_map(|(version, thread)| Some((version.as_deref()?, thread.anchor_path()))),
+    )?;
+    let visibility: Vec<_> = placed
+        .iter()
+        .zip(&threads.threads)
+        .zip(&fallback_versions)
+        .map(|((placed, thread), fallback)| {
+            let path = thread.anchor_path();
+            let fallback = fallback.as_deref().and_then(|version| {
+                fallback_blobs
+                    .get(&(version, path))
+                    .map(|oid| (version, oid))
+            });
+            let anchor = fallback
+                .map(|(_, oid)| oid)
+                .or_else(|| blobs.get(&(placed.anchor_version.as_deref()?, path)));
+            let columns = columns
+                .iter()
+                .map(|column| {
+                    column.1 == path && anchor.is_some_and(|oid| blobs.get(column) == Some(oid))
+                })
+                .collect();
+            (columns, fallback.map(|(version, _)| version.to_owned()))
+        })
+        .collect();
+    for (placed, (columns, fallback)) in placed.iter_mut().zip(visibility) {
         placed.columns = columns;
         placed.buried = !placed.columns.contains(&true);
+        if let Some(fallback) = fallback {
+            placed.anchor_version = Some(fallback);
+        }
     }
     let resolved = threads
         .threads
@@ -715,7 +750,7 @@ pub fn since(
     let original_blob = original_column.and_then(|column| blobs.get(&column));
     let history = history(review, timeline, original)?;
     let Some(anchor) = &thread.anchor else {
-        if new_blob.is_none() || original_blob != new_blob {
+        if original_blob != new_blob {
             result.status = SinceStatus::LinesChanged;
         }
         for (commit, parent) in history.into_iter().flatten() {

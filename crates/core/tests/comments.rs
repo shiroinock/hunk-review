@@ -688,6 +688,55 @@ fn file_threads_are_visible_at_matching_blobs() {
 }
 
 #[test]
+fn file_thread_on_a_deleted_path_uses_the_old_side() {
+    let mut fixture = Fixture::new();
+    git(&fixture.source, &["switch", "main"]);
+    fixture.base = Fixture::commit(&fixture.source, "old.rs", "fn old() {}\n", "add old.rs");
+    git(&fixture.source, &["push", fixture.url.as_str(), "main"]);
+    git(&fixture.source, &["switch", "-c", "delete-old"]);
+    git(&fixture.source, &["rm", "old.rs"]);
+    git(&fixture.source, &["commit", "-m", "remove old.rs"]);
+    let deleted = git(&fixture.source, &["rev-parse", "HEAD"]);
+    fixture.publish_head();
+
+    let file = Thread {
+        path: "old.rs".into(),
+        anchor: None,
+        ..thread(&deleted, Side::Right)
+    };
+    let later = fixture.advance("other.rs", "fn other() {}\n", "unrelated");
+    let review = fixture.review(&later);
+    let timeline = fixture.timeline(&later);
+    let placed = place(
+        &threads(vec![file.clone()]),
+        &timeline,
+        &review,
+        &fixture.base,
+        &[(&fixture.base, b"old.rs"), (&later, b"old.rs")],
+    )
+    .unwrap();
+    assert_eq!(placed.threads[0].columns, [true, false]);
+    assert!(!placed.threads[0].buried);
+    assert_eq!(
+        placed.threads[0].anchor_version.as_deref(),
+        Some(fixture.base.as_str())
+    );
+    let result = since(&file, &timeline, &review, &fixture.base).unwrap();
+    assert_eq!(result.status, SinceStatus::Untouched);
+    assert!(result.commits.is_empty());
+
+    let restored = fixture.advance("old.rs", "fn old() {}\n", "restore old.rs");
+    let result = since(
+        &file,
+        &fixture.timeline(&restored),
+        &fixture.review(&restored),
+        &fixture.base,
+    )
+    .unwrap();
+    assert_eq!(result.status, SinceStatus::LinesChanged);
+}
+
+#[test]
 fn file_threads_compare_blobs_and_list_commits_touching_the_path() {
     let fixture = Fixture::new();
     let mut thread = thread(&fixture.head, Side::Right);
@@ -805,6 +854,44 @@ fn keeps_force_pushed_commits_and_falls_back_for_unavailable_ones() {
     .unwrap();
     assert_eq!(result.status, SinceStatus::Untouched);
     assert!(result.commits.is_empty());
+}
+
+#[test]
+fn comment_commit_is_retained_after_a_short_cache_lock() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let fixture = Fixture::new();
+    let lock_path = fixture.repo.git_dir.with_extension("git.lock");
+    let threads = threads(vec![thread(&fixture.head, Side::Right)]);
+    let review = fixture.review(&fixture.head);
+    let (ready, locked) = mpsc::channel();
+    let (start, waiting) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let lock = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(lock_path)
+                .unwrap();
+            lock.lock().unwrap();
+            ready.send(()).unwrap();
+            waiting.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+            lock.unlock().unwrap();
+        });
+        locked.recv().unwrap();
+        start.send(()).unwrap();
+        retain_commits(&threads, &review, &mut HashSet::new());
+        assert_eq!(
+            fixture
+                .repo
+                .rev_parse(&fixture.runner, &fixture.git, &comment_ref(&fixture.head)),
+            Some(fixture.head.clone())
+        );
+    });
+    let log = fs::read_to_string(dirs(fixture._tmp.path()).log().join("hunk-review.log")).unwrap();
+    assert!(!log.contains("Cache busy. Comment version could not be kept"));
 }
 
 #[test]
