@@ -34,7 +34,7 @@ pub(super) struct Section {
     thread: Thread,
     now: String,
     content: Option<SectionContent>,
-    _task: Option<Task<()>>,
+    task: Option<Task<()>>,
 }
 
 struct SectionContent {
@@ -45,6 +45,7 @@ struct SectionContent {
 
 enum SectionView {
     Diff(Entity<SplitDiff>),
+    Binary,
     Snippet {
         rows: Rc<Fallback>,
         right: Rc<Text>,
@@ -73,6 +74,13 @@ struct Change {
 enum LoadedView {
     Diff { version: String, diff: FileDiff },
     Snippet { rows: Fallback, right: Text },
+    Binary { version: Option<String> },
+}
+
+enum Blob {
+    Missing,
+    Text(Text),
+    Binary,
 }
 
 fn read_blob(
@@ -80,7 +88,7 @@ fn read_blob(
     opened: &Opened,
     version: &str,
     path: &str,
-) -> anyhow::Result<Text> {
+) -> anyhow::Result<Blob> {
     let output = session.runner.run(
         &session
             .git
@@ -94,6 +102,9 @@ fn read_blob(
                 &format!(":(literal){path}"),
             ]),
     )?;
+    if output.is_empty() {
+        return Ok(Blob::Missing);
+    }
     let entry = String::from_utf8_lossy(&output);
     let mut fields = entry
         .split('\t')
@@ -106,13 +117,13 @@ fn read_blob(
                 .repo
                 .content(&session.runner, &session.git, oid, Mode(0o100644))?
         }
-        _ => Vec::new(),
+        _ => return Ok(Blob::Binary),
     };
     let text = Text::new(bytes);
     Ok(if text.is_binary() {
-        Text::new(Vec::new())
+        Blob::Binary
     } else {
-        text
+        Blob::Text(text)
     })
 }
 
@@ -141,15 +152,32 @@ fn fetch_section(
             PreviousVersion::NoBlob => {
                 let old = read_blob(session, opened, &version, &thread.path)?;
                 let new = read_blob(session, opened, opened.shown_head(), &thread.path)?;
-                // diff_from returns NoBlob for a deletion. Use the whole-file change
-                // only when one side is empty, as a real patch would.
-                (old.is_empty() || new.is_empty()).then(|| {
-                    file_diff(
-                        &Layout::whole(thread.path.as_bytes(), &old, &new),
-                        &old,
-                        &new,
-                    )
-                })
+                let empty = Text::new(Vec::new());
+                let (old, new) = match (&old, &new) {
+                    (Blob::Binary, _) | (_, Blob::Binary) => {
+                        return Ok((
+                            LoadedView::Binary {
+                                version: Some(version),
+                            },
+                            history,
+                        ));
+                    }
+                    (Blob::Text(old), Blob::Missing) => (old, &empty),
+                    (Blob::Missing, Blob::Text(new)) => (&empty, new),
+                    _ => {
+                        return Ok(snippet_fallback(
+                            session,
+                            opened,
+                            thread,
+                            since.original_missing,
+                        ));
+                    }
+                };
+                Some(file_diff(
+                    &Layout::whole(thread.path.as_bytes(), old, new),
+                    old,
+                    new,
+                ))
             }
             PreviousVersion::Unavailable => None,
         };
@@ -201,22 +229,54 @@ fn fetch_section(
             return Ok((LoadedView::Diff { version, diff }, history));
         }
     }
-    let right = read_snippet_context(session, opened, thread);
-    let rows = comments::fallback_rows(thread, &right);
-    history.status = SinceStatus::CheckByComparing;
-    history.fallback = Some(if since.original_missing {
-        FallbackReason::OriginalMissing
-    } else {
-        FallbackReason::ComparisonUnavailable
-    });
-    Ok((LoadedView::Snippet { rows, right }, history))
+    Ok(snippet_fallback(
+        session,
+        opened,
+        thread,
+        since.original_missing,
+    ))
 }
 
-fn read_snippet_context(session: &Session, opened: &Opened, thread: &Thread) -> Text {
-    read_blob(session, opened, opened.shown_head(), &thread.path).unwrap_or_else(|error| {
-        warn_comments(session, "comments.snippet_context_failed", &error);
-        Text::new(Vec::new())
-    })
+fn snippet_fallback(
+    session: &Session,
+    opened: &Opened,
+    thread: &Thread,
+    original_missing: bool,
+) -> (LoadedView, History) {
+    let right =
+        read_blob(session, opened, opened.shown_head(), &thread.path).unwrap_or_else(|error| {
+            warn_comments(session, "comments.snippet_context_failed", &error);
+            Blob::Missing
+        });
+    let history = History {
+        status: SinceStatus::CheckByComparing,
+        commits: Vec::new(),
+        fallback: Some(if original_missing {
+            FallbackReason::OriginalMissing
+        } else {
+            FallbackReason::ComparisonUnavailable
+        }),
+    };
+    let right = match right {
+        Blob::Text(right) => right,
+        Blob::Missing => Text::new(Vec::new()),
+        Blob::Binary => {
+            return (
+                LoadedView::Binary { version: None },
+                History {
+                    fallback: None,
+                    ..history
+                },
+            );
+        }
+    };
+    (
+        LoadedView::Snippet {
+            rows: comments::fallback_rows(thread, &right),
+            right,
+        },
+        history,
+    )
 }
 
 impl Review {
@@ -242,16 +302,7 @@ impl Review {
         let task = cx.background_executor().spawn(async move {
             fetch_section(&session, &opened, &timeline, &request).unwrap_or_else(|error| {
                 warn_comments(&session, "comments.section_failed", &error);
-                let right = read_snippet_context(&session, &opened, &request);
-                let rows = comments::fallback_rows(&request, &right);
-                (
-                    LoadedView::Snippet { rows, right },
-                    History {
-                        status: SinceStatus::CheckByComparing,
-                        commits: Vec::new(),
-                        fallback: Some(FallbackReason::ComparisonUnavailable),
-                    },
-                )
+                snippet_fallback(&session, &opened, &request, false)
             })
         });
         let id = thread.id.clone();
@@ -259,7 +310,7 @@ impl Review {
             thread,
             now,
             content: None,
-            _task: Some(cx.spawn(async move |this, cx| {
+            task: Some(cx.spawn(async move |this, cx| {
                 let (loaded, history) = task.await;
                 let _ =
                     this.update(cx, |this, cx| {
@@ -296,6 +347,8 @@ impl Review {
                     self.open_comment_section(thread.clone(), cx);
                 } else {
                     // The same displayed version can outlive a live-head timeline rebuild.
+                    section.task = None;
+                    section.thread = thread.clone();
                     self.comments.section = Some(section);
                 }
             } else {
@@ -360,6 +413,7 @@ fn same_anchor(previous: &Thread, current: &Thread) -> bool {
 impl Section {
     fn show(&mut self, loaded: LoadedView, history: History, cx: &mut Context<Review>) {
         let (version, view) = match loaded {
+            LoadedView::Binary { version } => (version, SectionView::Binary),
             LoadedView::Diff { version, diff } => {
                 let row = self
                     .thread
@@ -497,6 +551,13 @@ impl Section {
             return root.child("…").into_any_element();
         };
         let diff = match &content.view {
+            SectionView::Binary => div()
+                .id("comment-binary")
+                .debug_selector(|| "comment-binary".into())
+                .px(px(space::S3))
+                .text_color(hsla(p.muted))
+                .child(t("review.binary"))
+                .into_any_element(),
             SectionView::Diff(view) => section_diff(
                 view,
                 self.thread.anchor.as_ref().map(|anchor| anchor.range()),

@@ -638,7 +638,11 @@ impl Review {
             return;
         };
         if self.comments.placed.is_none() {
+            if self.timeline.is_none() {
+                return;
+            }
             self.leave_comment_view(cx);
+            self.deferred_navigation = None;
             self.comments.reveal = Some(Reveal {
                 thread,
                 target: None,
@@ -662,6 +666,18 @@ impl Review {
             cx.notify();
         } else if self.timeline.is_some() {
             self.open_comment_section(thread, cx);
+        }
+    }
+
+    pub(super) fn cancel_pending_comment_reveal(&mut self, cx: &mut Context<Self>) {
+        if self
+            .comments
+            .reveal
+            .as_ref()
+            .is_some_and(|reveal| reveal.pending)
+        {
+            self.comments.reveal = None;
+            cx.notify();
         }
     }
 
@@ -799,12 +815,7 @@ impl Review {
                 .border_color(hsla(p.muted))
                 .hover(move |row| row.bg(hsla(p.frame_hover)))
                 .child(t_args("comments.buried_open", &[("count", &count)]))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(&index) = this.buried_in_file(cx).and_then(|buried| buried.first())
-                    {
-                        this.open_comment_section(this.threads()[index].clone(), cx);
-                    }
-                }))
+                .on_click(cx.listener(|this, _, _, cx| this.open_buried(cx)))
                 .into_any_element()
         })
     }
@@ -1022,9 +1033,7 @@ impl Review {
                             self.thread_button(
                                 "comment-thread",
                                 index,
-                                self.comments.placed.is_none()
-                                    || self.target(index, cx).is_some()
-                                    || self.timeline.is_some(),
+                                self.target(index, cx).is_some() || self.timeline.is_some(),
                                 cx,
                             )
                             .px(px(space::S4))

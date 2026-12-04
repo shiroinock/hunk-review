@@ -296,6 +296,7 @@ impl Review {
             cx.notify();
             return;
         }
+        self.cancel_pending_comment_reveal(cx);
         if let Some(head) = &self.head
             && head.shown_head() == sha
         {

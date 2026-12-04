@@ -1046,8 +1046,12 @@ fn open_buried_cycles_across_back_navigation(cx: &mut TestAppContext) {
     draw(cx);
     cx.run_until_parked();
     draw(cx);
-    for expected in ["buried", "unavailable", "buried"] {
-        cx.simulate_keystrokes("o");
+    for (expected, use_pill) in [("buried", true), ("unavailable", false), ("buried", true)] {
+        if use_pill {
+            click(cx, "comments-buried-pill");
+        } else {
+            cx.simulate_keystrokes("o");
+        }
         cx.run_until_parked();
         draw(cx);
         cx.update(|_, cx| {
@@ -1060,6 +1064,143 @@ fn open_buried_cycles_across_back_navigation(cx: &mut TestAppContext) {
         draw(cx);
         assert!(cx.debug_bounds("since-comment").is_none());
     }
+}
+
+#[gpui::test]
+fn queued_reveal_requires_a_timeline_and_is_cancelled_by_navigation(cx: &mut TestAppContext) {
+    use super::super::super::keys::{Command, Direction};
+
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    let timeline = cx.update(|_, cx| {
+        review.update(cx, |review, _| {
+            review.invalidate_comment_placement();
+            review.timeline.take().unwrap()
+        })
+    });
+    draw(cx);
+    click(cx, "comment-thread-0");
+    assert!(cx.update(|_, cx| review.read(cx).comments.reveal.is_none()));
+
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.timeline = Some(timeline);
+            for command in [
+                Command::Hunk(Direction::Next),
+                Command::Hunk(Direction::Previous),
+                Command::File(Direction::Next),
+                Command::File(Direction::Previous),
+                Command::Unviewed,
+                Command::Tab(Direction::Next),
+            ] {
+                review.open_thread(0, cx);
+                assert!(review.comments.reveal.as_ref().unwrap().pending);
+                review.run_command(command, cx);
+                assert!(review.comments.reveal.is_none(), "{command:?}");
+            }
+            review.open_thread(0, cx);
+            review.view_version(&fixture.commented, cx);
+            assert!(review.comments.reveal.is_none());
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("since-comment").is_none());
+    assert!(cx.debug_bounds("comment-thread-panel").is_none());
+}
+
+#[gpui::test]
+fn section_uses_refreshed_thread_while_waiting_for_a_timeline(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "comments-buried-pill");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let section = review.comments.section.as_ref().unwrap();
+            let SectionView::Diff(view) = &section.content.as_ref().unwrap().view else {
+                unreachable!()
+            };
+            let old_view = view.clone();
+            let mut threads = review.comments.threads.as_deref().unwrap().clone();
+            let updated = &mut threads.threads[0];
+            updated.anchor.as_mut().unwrap().end = 3;
+            updated.comments[0].body = "edited during reload".into();
+            review.timeline = None;
+            review.refresh_comment_view(&threads, cx);
+            let section = review.comments.section.as_ref().unwrap();
+            assert_eq!(section.thread.comments[0].body, "edited during reload");
+            assert_eq!(section.thread.anchor.as_ref().unwrap().end, 3);
+            let SectionView::Diff(view) = &section.content.as_ref().unwrap().view else {
+                unreachable!()
+            };
+            assert_eq!(view.entity_id(), old_view.entity_id());
+        })
+    });
+}
+
+#[test]
+fn binary_and_gitlink_sections_are_not_rendered_as_whole_file_deletions() {
+    use hunk_review_core::comments::{GhSink, ReviewSink};
+
+    let fixture = Fixture::new();
+    let session = &fixture.session;
+    let root = &fixture.temp.0;
+    let sink = GhSink {
+        runner: &session.runner,
+        gh: &session.gh,
+    };
+    let threads = sink.threads(&fixture.opened.pr).unwrap();
+    let thread = &threads.threads[3];
+    let at_index = |message| {
+        let tree = git(root, &["write-tree"]);
+        let oid = git(
+            root,
+            &["commit-tree", &tree, "-p", &fixture.head, "-m", message],
+        );
+        fixture.opened.at_version(session, &oid).unwrap()
+    };
+    let fetch = |opened: &Opened| {
+        let timeline = Timeline::build(
+            &session.runner,
+            &session.git,
+            &opened.repo,
+            &opened.info.base_ref_oid,
+            opened.shown_head(),
+            None,
+        )
+        .unwrap();
+        fetch_section(session, opened, &timeline, thread).unwrap().0
+    };
+
+    fs::write(root.join("file.txt"), b"\0image").unwrap();
+    git(root, &["add", "file.txt"]);
+    let binary = at_index("text becomes binary");
+    assert!(matches!(fetch(&binary), LoadedView::Binary { .. }));
+
+    let index_entry = format!("160000,{},file.txt", fixture.head);
+    git(
+        root,
+        &["update-index", "--add", "--cacheinfo", &index_entry],
+    );
+    let gitlink = at_index("text becomes a submodule");
+    assert!(matches!(fetch(&gitlink), LoadedView::Binary { .. }));
+
+    git(root, &["update-index", "--force-remove", "file.txt"]);
+    let removed = at_index("path deleted");
+    let LoadedView::Diff { diff, .. } = fetch(&removed) else {
+        panic!("expected a deletion diff")
+    };
+    assert_eq!(diff.rows.len(), 4);
+    assert!(diff.rows.iter().all(|row| row.kind == Kind::Del));
 }
 
 #[test]

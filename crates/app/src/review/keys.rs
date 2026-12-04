@@ -557,6 +557,16 @@ impl Review {
     }
 
     pub(super) fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        if matches!(
+            command,
+            Command::Hunk(_)
+                | Command::File(_)
+                | Command::Unviewed
+                | Command::Tab(_)
+                | Command::Version(_)
+        ) {
+            self.cancel_pending_comment_reveal(cx);
+        }
         if self.in_comment_section() {
             match command {
                 Command::Back => self.back_from_comment(cx),
