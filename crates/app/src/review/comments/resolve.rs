@@ -30,7 +30,7 @@ impl Review {
         let Some(thread) = self.threads().iter().find(|thread| thread.id == id) else {
             return;
         };
-        if self.comments.resolving.contains_key(id) {
+        if !thread.can_toggle_resolution() || self.comments.resolving.contains_key(id) {
             return;
         }
         let pr = ready.opened.pr.clone();

@@ -48,9 +48,14 @@ fn block_height(thread: &Thread, history: Option<&History>, controls: &ThreadCon
         .sum();
     let history = history.map_or(0, History::line_count);
     let header = if thread.resolved { ACTION_HEIGHT } else { 0.0 };
+    let action = if thread.can_toggle_resolution() {
+        ACTION_HEIGHT
+    } else {
+        0.0
+    };
     (1.0 + 2.0 * space::S3
         + header
-        + ACTION_HEIGHT
+        + action
         + messages
         + history as f32 * (line_height + space::S2))
         .min(2.0 * PANEL_MAX_HEIGHT)

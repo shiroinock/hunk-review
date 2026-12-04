@@ -68,11 +68,21 @@ pub struct Thread {
     pub anchor: Option<CommentAnchor>,
     pub commit: Option<String>,
     pub resolved: bool,
+    pub can_resolve: bool,
+    pub can_unresolve: bool,
     /// Root first, then replies in timestamp order.
     pub comments: Vec<Comment>,
 }
 
 impl Thread {
+    pub fn can_toggle_resolution(&self) -> bool {
+        if self.resolved {
+            self.can_unresolve
+        } else {
+            self.can_resolve
+        }
+    }
+
     fn anchor_path(&self) -> &[u8] {
         self.anchor
             .as_ref()
@@ -106,6 +116,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id path diffSide startDiffSide originalLine originalStartLine isResolved subjectType
+          viewerCanResolve viewerCanUnresolve
           comments(first: 100) {
             pageInfo { hasNextPage }
             nodes {
@@ -305,6 +316,8 @@ struct WireThread {
     original_line: Option<u32>,
     original_start_line: Option<u32>,
     is_resolved: bool,
+    viewer_can_resolve: Option<bool>,
+    viewer_can_unresolve: Option<bool>,
     subject_type: SubjectType,
     comments: Option<Connection<WireComment>>,
 }
@@ -416,6 +429,8 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 anchor,
                 commit,
                 resolved: thread.is_resolved,
+                can_resolve: thread.viewer_can_resolve.unwrap_or_default(),
+                can_unresolve: thread.viewer_can_unresolve.unwrap_or_default(),
                 comments: comments.into_iter().map(Comment::from).collect(),
             })
         })
@@ -1260,6 +1275,8 @@ mod tests {
             }),
             commit: None,
             resolved: false,
+            can_resolve: false,
+            can_unresolve: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,
@@ -1285,6 +1302,8 @@ mod tests {
             anchor: None,
             commit: None,
             resolved: false,
+            can_resolve: false,
+            can_unresolve: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,
@@ -1321,6 +1340,8 @@ mod tests {
             }),
             commit: None,
             resolved: false,
+            can_resolve: false,
+            can_unresolve: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,

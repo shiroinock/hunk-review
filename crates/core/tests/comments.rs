@@ -148,7 +148,7 @@ exit "$status"
 fn reads_graphql_pages_and_keeps_root_first() {
     let fixture = Fixture::new();
     let root = fixture._tmp.path();
-    let first = wire_thread(
+    let mut first = wire_thread(
         "LINE",
         "LINE",
         json!(2),
@@ -164,12 +164,16 @@ fn reads_graphql_pages_and_keeps_root_first() {
             ),
         ],
     );
-    let second = wire_thread(
+    first["viewerCanResolve"] = json!(true);
+    first["viewerCanUnresolve"] = json!(false);
+    let mut second = wire_thread(
         "FILE",
         "FILE",
         json!(4),
         &[wire_comment(&fixture.base, 3, Value::Null, Value::Null)],
     );
+    second["viewerCanResolve"] = json!(false);
+    second["viewerCanUnresolve"] = json!(true);
     let third = wire_thread("NO-LINE", "LINE", Value::Null, &[]);
     let unknown = wire_thread("UNKNOWN", "NEW_SUBJECT_TYPE", json!(3), &[]);
     let cursor = "opaque==";
@@ -193,7 +197,7 @@ set -eu
 test -z "${GH_REPO+x}${GH_HOST+x}"
 test "$1 $2 $3 $4 $5" = "api --hostname example.test graphql -f"
 case "$6" in
-  *'reviewThreads(first: 50, after: $cursor)'*'comments(first: 100)'*'replyTo { databaseId }'*) ;;
+  *'reviewThreads(first: 50, after: $cursor)'*'viewerCanResolve viewerCanUnresolve'*'comments(first: 100)'*'replyTo { databaseId }'*) ;;
   *) exit 2 ;;
 esac
 shift 6
@@ -244,6 +248,8 @@ exit "$status"
     let threads = read(&sink, &pr(), &review, &mut HashSet::new()).unwrap();
     assert_eq!(threads.viewer, "viewer");
     let line = &threads.threads[0];
+    assert!(line.can_resolve);
+    assert!(!line.can_unresolve);
     assert_eq!(line.anchor.as_ref().unwrap().start, Some((Side::Left, 1)));
     assert_eq!(line.commit.as_deref(), Some(fixture.head.as_str()));
     assert_eq!(
@@ -256,8 +262,12 @@ exit "$status"
     assert_eq!(line.comments[2].author, None);
     assert_eq!(line.comments[2].reply_to, Some(2));
     assert!(threads.threads[1].resolved);
+    assert!(!threads.threads[1].can_resolve);
+    assert!(threads.threads[1].can_unresolve);
     assert_eq!(threads.threads[1].anchor, None);
     assert_eq!(threads.threads[2].anchor, None);
+    assert!(!threads.threads[2].can_resolve);
+    assert!(!threads.threads[2].can_unresolve);
     assert_eq!(threads.threads[3].id, "UNKNOWN");
     assert_eq!(threads.threads[3].anchor, None);
     let log = fs::read_to_string(log).unwrap();
@@ -462,6 +472,8 @@ fn thread(commit: &str, side: Side) -> Thread {
         }),
         commit: Some(commit.into()),
         resolved: false,
+        can_resolve: false,
+        can_unresolve: false,
         comments: vec![Comment {
             database_id: Some(10),
             author: Some("author".into()),

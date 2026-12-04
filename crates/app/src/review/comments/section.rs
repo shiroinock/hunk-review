@@ -852,21 +852,23 @@ pub(super) fn thread_panel(
             .child(toggle("expand", label.into()))
             .into_any_element();
     }
-    let label = if thread.resolved {
-        t("comments.unresolve")
-    } else {
-        t("comments.resolve")
-    };
-    let action = Button::new("resolve", label)
-        .size(Size::Sm)
-        .disabled(controls.pending)
-        .on_click({
-            let id = id.clone();
-            let review = review.clone();
-            move |_, _, cx| {
-                let _ = review.update(cx, |review, cx| review.resolve_thread(&id, cx));
-            }
-        });
+    let action = thread.can_toggle_resolution().then(|| {
+        let label = if thread.resolved {
+            t("comments.unresolve")
+        } else {
+            t("comments.resolve")
+        };
+        Button::new("resolve", label)
+            .size(Size::Sm)
+            .disabled(controls.pending)
+            .on_click({
+                let id = id.clone();
+                let review = review.clone();
+                move |_, _, cx| {
+                    let _ = review.update(cx, |review, cx| review.resolve_thread(&id, cx));
+                }
+            })
+    });
     let change = |(index, item): (usize, &Change)| {
         div()
             .id(("comment-change", index))
@@ -973,13 +975,13 @@ pub(super) fn thread_panel(
                 .then(|| toggle("collapse", t("comments.resolved").into()).self_start()),
         )
         .child(body)
-        .child(
+        .children(action.map(|action| {
             div()
                 .id("comment-resolve-control")
                 .debug_selector(move || selector.clone())
                 .flex_none()
                 .self_start()
-                .child(action),
-        )
+                .child(action)
+        }))
         .into_any_element()
 }

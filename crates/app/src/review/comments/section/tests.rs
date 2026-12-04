@@ -77,7 +77,7 @@ impl Fixture {
                 ""
             };
             format!(
-                r#"{{"id":"{id}","path":"file.txt","diffSide":"RIGHT","startDiffSide":"RIGHT","originalLine":2,"originalStartLine":1,"isResolved":{resolved},"subjectType":"LINE","comments":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{{"databaseId":1,"author":null,"body":"First line\nSecond line","createdAt":"2026-12-04T00:00:00Z","originalCommit":{commit},"diffHunk":"@@ -2 +2 @@\n-old\n+anchor","replyTo":null}}{reply}]}}}}"#
+                r#"{{"id":"{id}","path":"file.txt","diffSide":"RIGHT","startDiffSide":"RIGHT","originalLine":2,"originalStartLine":1,"isResolved":{resolved},"viewerCanResolve":true,"viewerCanUnresolve":true,"subjectType":"LINE","comments":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{{"databaseId":1,"author":null,"body":"First line\nSecond line","createdAt":"2026-12-04T00:00:00Z","originalCommit":{commit},"diffHunk":"@@ -2 +2 @@\n-old\n+anchor","replyTo":null}}{reply}]}}}}"#
             )
         };
         let nodes = if file_only {
@@ -871,6 +871,62 @@ fn switching_versions_reads_comments_while_an_old_resolve_is_pending(cx: &mut Te
 }
 
 #[gpui::test]
+fn thread_actions_require_the_permission_for_the_current_state(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    for (file_only, index, id, panel, expand, action) in [
+        (
+            false,
+            3,
+            "visible",
+            "comment-inline-visible",
+            "comment-expand-visible",
+            "comment-resolve-visible",
+        ),
+        (
+            true,
+            0,
+            "file",
+            "comment-thread-panel",
+            "comment-expand-file",
+            "comment-resolve-file",
+        ),
+    ] {
+        let fixture = Fixture::with_file_comment(file_only);
+        let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+        wait_for_review(cx, &review);
+        for (resolved, can_resolve, can_unresolve, visible) in [
+            (false, false, true, false),
+            (false, true, false, true),
+            (true, true, false, false),
+            (true, false, true, true),
+        ] {
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    let threads = Arc::make_mut(review.comments.threads.as_mut().unwrap());
+                    let thread = &mut threads.threads[index];
+                    thread.resolved = resolved;
+                    thread.can_resolve = can_resolve;
+                    thread.can_unresolve = can_unresolve;
+                    review.comments.expanded_resolved.remove(id);
+                    review.invalidate_comment_targets();
+                    review.open_thread(index, cx);
+                    if !visible {
+                        review.resolve_thread(id, cx);
+                        assert!(review.comments.resolving.is_empty());
+                    }
+                });
+            });
+            wait_for_review(cx, &review);
+            if resolved {
+                click(cx, &review, expand);
+            }
+            assert!(cx.debug_bounds(panel).is_some());
+            assert_eq!(cx.debug_bounds(action).is_some(), visible);
+        }
+    }
+}
+
+#[gpui::test]
 fn resolve_button_updates_the_timeline_threads_progress_and_block(cx: &mut TestAppContext) {
     set_test_locale("en");
     let fixture = Fixture::new();
@@ -1025,6 +1081,8 @@ fn snippet_aligns_the_last_new_line_before_trailing_deletions() {
         }),
         commit: None,
         resolved: false,
+        can_resolve: false,
+        can_unresolve: false,
         comments: vec![Comment {
             database_id: None,
             author: None,
@@ -2496,6 +2554,8 @@ fn kept_versions_follow_their_earliest_root_comment_time() {
                 anchor: None,
                 commit: None,
                 resolved: false,
+                can_resolve: false,
+                can_unresolve: false,
                 comments: vec![Comment {
                     database_id: None,
                     author: None,
