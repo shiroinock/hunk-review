@@ -72,11 +72,12 @@ pub fn explain_not_marked(
         Side::New,
     ) == Overlap::Yes
     {
-        // Only a readable commit that leaves the lines unchanged can be the one that
-        // introduced them: a rename, a binary file, or a failed read is skipped.
+        // Name no commit rather than a wrong one: the search stops at the first commit
+        // it cannot read (a rename, a binary file, a failed read).
         first_commit(review, review.merge_base, compare_from, &[], |sha| {
             overlaps_change(review, path, sha, compare_from, &selected_range, Side::New)
-                == Overlap::No
+                .known()
+                .map(|overlap| !overlap)
         })
     } else {
         None
@@ -94,7 +95,7 @@ pub fn explain_not_marked(
                 &[&format!("^{cutoff}")],
                 |sha| {
                     overlaps_change(review, path, compare_from, sha, &selected_range, Side::Old)
-                        == Overlap::Yes
+                        .known()
                 },
             )
         });
@@ -109,7 +110,7 @@ fn first_commit(
     from: &str,
     to: &str,
     filters: &[&str],
-    test: impl Fn(&str) -> bool,
+    test: impl Fn(&str) -> Option<bool>,
 ) -> Option<Commit> {
     if !is_oid(from) || !is_oid(to) {
         return None;
@@ -138,7 +139,7 @@ fn first_commit(
         if !is_oid(sha) {
             return None;
         }
-        if test(sha) {
+        if test(sha)? {
             return Some(Commit {
                 sha: sha.into(),
                 subject: subject.into(),
@@ -159,6 +160,16 @@ enum Overlap {
     No,
     /// A rename, a submodule, a binary file, or a failed read: no answer for this commit.
     Skip,
+}
+
+impl Overlap {
+    fn known(self) -> Option<bool> {
+        match self {
+            Self::Yes => Some(true),
+            Self::No => Some(false),
+            Self::Skip => None,
+        }
+    }
 }
 
 fn overlaps_change(

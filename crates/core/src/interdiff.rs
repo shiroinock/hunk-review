@@ -370,10 +370,7 @@ impl<'a> Review<'a> {
         match self.try_diff_from(path, from, attempted) {
             Ok(previous) => Ok(previous),
             Err(error) => {
-                self.runner.warn(&redact(&t_args(
-                    "interdiff.compare_failed",
-                    &[("error", &format_args!("{error:#}"))],
-                )));
+                self.warn_compare(&error);
                 Ok(PreviousVersion::Unavailable)
             }
         }
