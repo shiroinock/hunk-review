@@ -666,6 +666,30 @@ fn left_deletion_tracks_the_position_in_the_original_commit() {
 }
 
 #[test]
+fn since_compares_when_the_viewed_version_predates_the_comment() {
+    let fixture = Fixture::new();
+    let commented = fixture.advance(
+        "file.txt",
+        "first\nanchor\nthird\nfourth\nadded line\n",
+        "add the commented line",
+    );
+    let mut right = thread(&commented, Side::Right);
+    right.anchor.as_mut().unwrap().end = 5;
+    let timeline = fixture.timeline(&commented);
+    let previous = fixture.review(&fixture.head);
+
+    let result = since(&right, &timeline, &previous, &fixture.base).unwrap();
+    assert_eq!(result.status, SinceStatus::CheckByComparing);
+    assert!(result.commits.is_empty());
+    assert_eq!(result.anchor_version.as_deref(), Some(commented.as_str()));
+    assert!(result.fallback.is_none());
+
+    let at_comment = fixture.review(&commented);
+    let result = since(&right, &timeline, &at_comment, &fixture.base).unwrap();
+    assert_eq!(result.status, SinceStatus::Untouched);
+}
+
+#[test]
 fn line_threads_find_the_contiguous_anchor_after_a_rebase() {
     let fixture = Fixture::new();
     let mut right = thread(&fixture.head, Side::Right);

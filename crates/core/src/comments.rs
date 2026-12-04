@@ -889,6 +889,17 @@ pub fn since(
     };
     let original_blob = original_column.and_then(|column| blobs.get(&column));
     let history = history(review, timeline, original)?;
+    if history.is_none()
+        && is_oid(review.head)
+        && !review.head.eq_ignore_ascii_case(original)
+        && review
+            .repo
+            .contains(review.runner, review.git, review.head, original)
+    {
+        // The viewed version predates the comment, so there are no later changes to report.
+        result.status = SinceStatus::CheckByComparing;
+        return Ok(result);
+    }
     let Some(anchor) = &thread.anchor else {
         if let Some(history) = history {
             let mut paths = HashMap::from([(original, path.to_vec())]);
