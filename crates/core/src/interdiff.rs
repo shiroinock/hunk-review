@@ -671,6 +671,14 @@ pub(crate) fn overlaps(a: &Range<u32>, b: &Range<u32>) -> bool {
 }
 
 pub(crate) fn map_range(layout: &Layout, range: &Range<u32>) -> Vec<Range<u32>> {
+    map_range_inner(layout, range, false)
+}
+
+pub(crate) fn map_range_with_deletions(layout: &Layout, range: &Range<u32>) -> Vec<Range<u32>> {
+    map_range_inner(layout, range, true)
+}
+
+fn map_range_inner(layout: &Layout, range: &Range<u32>, keep_deletions: bool) -> Vec<Range<u32>> {
     if range.is_empty() {
         let p = map_point(layout, range.start);
         return std::iter::once(p..p).collect();
@@ -686,10 +694,13 @@ pub(crate) fn map_range(layout: &Layout, range: &Range<u32>) -> Vec<Range<u32>> 
                     .then(|| new.start + (start - old.start)..new.start + (end - old.start))
             }
             Block::Change { old, new } => {
-                // A replacement is one unit in git's patch. A pure deletion has no image.
+                // A replacement is one unit in git's patch. Keep a pure deletion's
+                // position when projecting a LEFT comment into its original commit.
                 // An insertion within the range is included, but one at either edge is not.
-                (range.start < old.end && old.start < range.end && !new.is_empty())
-                    .then(|| new.clone())
+                (range.start < old.end
+                    && old.start < range.end
+                    && (keep_deletions || !new.is_empty()))
+                .then(|| new.clone())
             }
         })
         .collect()

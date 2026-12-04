@@ -119,7 +119,11 @@ case "$6" in
   *) exit 2 ;;
 esac
 shift 6
-test "$1 $2 $3 $4 $5 $6" = "-F owner=owner -F name=repo -F number=24"
+test "$1 $3 $5 $6" = "-f -f -F number=24"
+case "$2 $4" in
+  'owner=owner name=repo'|'owner=2048 name=true'|'owner=true name=2048') ;;
+  *) exit 4 ;;
+esac
 shift 6
 case "$#" in
   0) exec /bin/cat "${0%/*}/page-one" ;;
@@ -140,6 +144,14 @@ esac
         gh: &gh,
     };
     assert_eq!(sink.threads(&pr()).unwrap().threads.len(), 3);
+    for (owner, repo) in [("2048", "true"), ("true", "2048")] {
+        let pr = PrRef {
+            owner: owner.into(),
+            repo: repo.into(),
+            ..pr()
+        };
+        assert_eq!(sink.threads(&pr).unwrap().threads.len(), 3);
+    }
     let review = fixture.review(&fixture.head);
     let threads = read(&sink, &pr(), &review, &mut HashSet::new()).unwrap();
     assert_eq!(threads.viewer, "viewer");
@@ -266,12 +278,16 @@ impl Fixture {
 
     fn advance(&self, path: &str, text: &str, subject: &str) -> String {
         let sha = Self::commit(&self.source, path, text, subject);
+        self.publish_head();
+        sha
+    }
+
+    fn publish_head(&self) {
         git(
             &self.source,
             &["push", "-f", self.url.as_str(), "HEAD:refs/pull/24/head"],
         );
         self.fetch();
-        sha
     }
 
     fn timeline(&self, head: &str) -> Timeline {
@@ -370,7 +386,8 @@ fn places_by_blob_and_tracks_only_changes_to_the_mapped_lines() {
         left_since.anchor_version.as_deref(),
         Some(fixture.base.as_str())
     );
-    assert_eq!(left_since.commits[0].sha, fixture.head);
+    assert_eq!(left_since.status, SinceStatus::Untouched);
+    assert!(left_since.commits.is_empty());
 
     let shifted = fixture.advance(
         "file.txt",
@@ -394,7 +411,7 @@ fn places_by_blob_and_tracks_only_changes_to_the_mapped_lines() {
     let replaced = since(
         &right,
         &fixture.timeline(&changed),
-        &fixture.review(&changed),
+        &fixture.review(&changed.to_ascii_uppercase()),
         &fixture.base,
     )
     .unwrap();
@@ -402,6 +419,15 @@ fn places_by_blob_and_tracks_only_changes_to_the_mapped_lines() {
     assert_eq!(replaced.commits.len(), 1);
     assert_eq!(replaced.commits[0].sha, changed);
     assert_eq!(replaced.commits[0].subject, "anchor change");
+    let left_since = since(
+        &left,
+        &fixture.timeline(&changed),
+        &fixture.review(&changed),
+        &fixture.base,
+    )
+    .unwrap();
+    assert_eq!(left_since.status, SinceStatus::LinesChanged);
+    assert_eq!(left_since.commits, replaced.commits);
     let placed = place(
         &threads,
         &fixture.timeline(&changed),
@@ -438,6 +464,85 @@ fn places_by_blob_and_tracks_only_changes_to_the_mapped_lines() {
             .collect::<Vec<_>>(),
         [&changed, &deleted]
     );
+}
+
+#[test]
+fn left_deletion_tracks_the_position_in_the_original_commit() {
+    let fixture = Fixture::new();
+    let original = fixture.advance("file.txt", "prefix\nfirst\nthird\nfourth\n", "deletion");
+    let left = thread(&original, Side::Left);
+    let later = fixture.advance(
+        "file.txt",
+        "prefix\nfirst\nthird\nchanged fourth\n",
+        "other line",
+    );
+    let status_at = |head: &str| {
+        since(
+            &left,
+            &fixture.timeline(head),
+            &fixture.review(head),
+            &fixture.base,
+        )
+        .unwrap()
+    };
+    assert_eq!(status_at(&original).status, SinceStatus::Untouched);
+    let untouched = status_at(&later);
+    assert_eq!(untouched.status, SinceStatus::Untouched);
+    assert!(untouched.commits.is_empty());
+    let inserted = fixture.advance(
+        "file.txt",
+        "prefix\nfirst\nnew\nthird\nchanged fourth\n",
+        "insertion",
+    );
+    let changed = status_at(&inserted);
+    assert_eq!(changed.status, SinceStatus::LinesChanged);
+    assert_eq!(changed.commits.len(), 1);
+    assert_eq!(changed.commits[0].sha, inserted);
+}
+
+#[test]
+fn file_threads_compare_blobs_and_list_commits_touching_the_path() {
+    let fixture = Fixture::new();
+    let mut thread = thread(&fixture.head, Side::Right);
+    thread.anchor = None;
+    let check = |thread: &Thread, head: &str| {
+        since(
+            thread,
+            &fixture.timeline(head),
+            &fixture.review(head),
+            &fixture.base,
+        )
+        .unwrap()
+    };
+    let unrelated = fixture.advance("unrelated.txt", "other\n", "unrelated");
+    let untouched = check(&thread, &unrelated);
+    assert_eq!(untouched.status, SinceStatus::Untouched);
+    assert!(untouched.commits.is_empty());
+    let edit = fixture.advance("file.txt", "new\n", "edit");
+    let changed = check(&thread, &edit);
+    assert_eq!(changed.status, SinceStatus::LinesChanged);
+    assert_eq!(changed.commits[0].sha, edit);
+    assert_eq!(changed.commits.len(), 1);
+    let restored = fixture.advance("file.txt", "first\nanchor\nthird\nfourth\n", "restored");
+    assert_eq!(check(&thread, &restored).status, SinceStatus::Untouched);
+    git(&fixture.source, &["rm", "file.txt"]);
+    git(&fixture.source, &["commit", "-m", "removed"]);
+    let removed = git(&fixture.source, &["rev-parse", "HEAD"]);
+    fixture.publish_head();
+    let deleted = check(&thread, &removed);
+    assert_eq!(deleted.status, SinceStatus::LinesChanged);
+    assert_eq!(
+        deleted
+            .commits
+            .iter()
+            .map(|commit| &commit.sha)
+            .collect::<Vec<_>>(),
+        [&edit, &restored, &removed],
+    );
+    thread.commit = Some("1".repeat(40));
+    let unavailable = check(&thread, &removed);
+    assert_eq!(unavailable.status, SinceStatus::CheckByComparing);
+    assert!(unavailable.commits.is_empty());
 }
 
 #[test]
@@ -523,7 +628,10 @@ fn comment_commit_fetch_waits_for_a_later_read_when_cache_is_busy() {
         &fixture.source,
         &["push", fixture.url.as_str(), "HEAD:refs/heads/archive"],
     );
-    let threads = threads(vec![thread(&historical, Side::Right)]);
+    let threads = threads(vec![
+        thread(&historical, Side::Right),
+        thread(&fixture.head, Side::Right),
+    ]);
     let review = fixture.review(&fixture.head);
     let lock = fs::OpenOptions::new()
         .write(true)
@@ -534,6 +642,12 @@ fn comment_commit_fetch_waits_for_a_later_read_when_cache_is_busy() {
     let mut attempted = HashSet::new();
     retain_commits(&threads, &review, &mut attempted);
     assert!(attempted.is_empty());
+    let log = fs::read_to_string(dirs(fixture._tmp.path()).log().join("hunk-review.log")).unwrap();
+    assert_eq!(
+        log.matches("Cache busy. Comment version could not be kept")
+            .count(),
+        1
+    );
     assert!(
         fixture
             .repo

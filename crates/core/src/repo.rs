@@ -686,7 +686,17 @@ impl Repo {
             runner.warn(t("repo.invalid_mark_head"));
             return false;
         }
-        self.retain_commit(
+        let _cache = match Self::cache_lock(&self.git_dir) {
+            Ok(lock) => lock,
+            Err(error) => {
+                runner.warn(&redact(&t_args(
+                    "repo.retain_mark_head",
+                    &[("error", &format_args!("{error:#}"))],
+                )));
+                return self.probe_commit(runner, git, head).is_ok();
+            }
+        };
+        self.retain_commit_locked(
             runner,
             git,
             url,
@@ -698,8 +708,9 @@ impl Repo {
         )
     }
 
+    /// The caller holds the cache lock across the batch.
     #[allow(clippy::too_many_arguments)] // Same fetch context as ensure_commit.
-    pub(crate) fn ensure_comment_commit(
+    pub(crate) fn retain_comment_commit_locked(
         &self,
         runner: &Runner,
         git: &Git,
@@ -708,18 +719,28 @@ impl Repo {
         head: &str,
         via: FetchVia<'_>,
         attempted: &mut HashSet<String>,
-    ) -> bool {
+    ) {
         if !crate::pr::is_oid(head) {
             runner.warn(t("comments.invalid_commit"));
-            return false;
+            return;
         }
         let head = head.to_ascii_lowercase();
         let reference = format!("{COMMENT_REFS}pr-{number}/{head}");
-        self.retain_commit(runner, git, url, &head, via, attempted, &reference, true)
+        self.retain_commit_locked(runner, git, url, &head, via, attempted, &reference, true);
+    }
+
+    fn probe_commit(&self, runner: &Runner, git: &Git, head: &str) -> Result<()> {
+        runner
+            .run(&self.git(git, "git cat-file").args([
+                "cat-file",
+                "-e",
+                &format!("{head}^{{commit}}"),
+            ]))
+            .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn retain_commit(
+    fn retain_commit_locked(
         &self,
         runner: &Runner,
         git: &Git,
@@ -730,37 +751,12 @@ impl Repo {
         reference: &str,
         comment: bool,
     ) -> bool {
-        let probe =
-            self.git(git, "git cat-file")
-                .args(["cat-file", "-e", &format!("{head}^{{commit}}")]);
-        let (lock, retain_key, fetch_key) = if comment {
-            (
-                Self::try_cache_lock(&self.git_dir),
-                "comments.retain_commit",
-                "comments.fetch_commit",
-            )
+        let (retain_key, fetch_key) = if comment {
+            ("comments.retain_commit", "comments.fetch_commit")
         } else {
-            (
-                Self::cache_lock(&self.git_dir).map(Some),
-                "repo.retain_mark_head",
-                "repo.fetch_mark_head",
-            )
+            ("repo.retain_mark_head", "repo.fetch_mark_head")
         };
-        let _cache = match lock {
-            Ok(Some(lock)) => lock,
-            Ok(None) => {
-                runner.warn(t("comments.cache_busy"));
-                return runner.run(&probe).is_ok();
-            }
-            Err(error) => {
-                runner.warn(&redact(&t_args(
-                    retain_key,
-                    &[("error", &format_args!("{error:#}"))],
-                )));
-                return runner.run(&probe).is_ok();
-            }
-        };
-        if runner.run(&probe).is_ok() {
+        if self.probe_commit(runner, git, head).is_ok() {
             if !fs::read_to_string(self.git_dir.join(reference))
                 .is_ok_and(|contents| contents.trim_end() == head)
                 && let Err(error) = runner.run(&self.git(git, "git update-ref").args([
@@ -782,9 +778,9 @@ impl Repo {
         }
         let fetched = self
             .fetch_refs(runner, git, url, via, [format!("+{head}:{reference}")])
-            .and_then(|()| runner.run(&probe));
+            .and_then(|()| self.probe_commit(runner, git, head));
         match fetched {
-            Ok(_) => true,
+            Ok(()) => true,
             Err(error) => {
                 runner.warn(&redact(&t_args(
                     fetch_key,

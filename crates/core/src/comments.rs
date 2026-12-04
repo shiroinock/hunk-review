@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 use crate::hunk::{Block, LineKind, Mode, Text, parse_hunk_header};
 use crate::i18n::{t, t_args};
-use crate::interdiff::{Review, map_range, overlaps};
+use crate::interdiff::{Review, map_range, map_range_with_deletions, overlaps};
 use crate::pr::{Gh, PrRef, is_oid};
 use crate::proc::{Command, Runner, redact};
 use crate::session::{FileView, load_file};
@@ -112,9 +112,9 @@ impl ReviewSink for GhSink<'_> {
             "graphql".into(),
             "-f".into(),
             format!("query={QUERY}"),
-            "-F".into(),
+            "-f".into(),
             format!("owner={}", pr.owner),
-            "-F".into(),
+            "-f".into(),
             format!("name={}", pr.repo),
             "-F".into(),
             format!("number={}", pr.number),
@@ -337,14 +337,32 @@ pub fn read(
 
 /// Keep the set of attempted fetches for the life of the window.
 pub fn retain_commits(threads: &Threads, review: &Review<'_>, attempted: &mut HashSet<String>) {
-    let mut seen = HashSet::new();
-    for commit in threads
+    let mut commits = threads
         .threads
         .iter()
         .filter_map(|thread| thread.commit.as_deref())
-    {
+        .peekable();
+    if commits.peek().is_none() {
+        return;
+    }
+    let _cache = match crate::repo::Repo::try_cache_lock(&review.repo.git_dir) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            review.runner.warn(t("comments.cache_busy"));
+            return;
+        }
+        Err(error) => {
+            review.runner.warn(&redact(&t_args(
+                "comments.retain_commit",
+                &[("error", &format_args!("{error:#}"))],
+            )));
+            return;
+        }
+    };
+    let mut seen = HashSet::new();
+    for commit in commits {
         if seen.insert(commit) {
-            review.repo.ensure_comment_commit(
+            review.repo.retain_comment_commit_locked(
                 review.runner,
                 review.git,
                 review.url,
@@ -598,27 +616,32 @@ pub fn since(
     review: &Review<'_>,
     base: &str,
 ) -> Result<Since> {
-    let version = thread
+    let original = thread
         .commit
         .as_deref()
         .filter(|oid| is_oid(oid))
-        .and_then(|commit| {
-            review
-                .repo
-                .rev_parse(review.runner, review.git, commit)
-                .and_then(
-                    |commit| match thread.anchor.as_ref().map(|anchor| anchor.side) {
-                        Some(Side::Left) => merge_base(review, base, &commit),
-                        _ => Some(commit),
-                    },
-                )
-        });
+        .and_then(|commit| review.repo.rev_parse(review.runner, review.git, commit));
+    let left = thread
+        .anchor
+        .as_ref()
+        .is_some_and(|anchor| anchor.side == Side::Left);
+    let version = original.as_deref().and_then(|commit| {
+        if left {
+            merge_base(review, base, commit)
+        } else {
+            Some(commit.to_owned())
+        }
+    });
     let path = thread.path.as_bytes();
     let current = (review.head, path);
     let anchor_column = version.as_deref().map(|version| (version, path));
+    let original_column = original.as_deref().map(|commit| (commit, path));
     let blobs = blob_ids(
         review,
-        anchor_column.into_iter().chain(std::iter::once(current)),
+        anchor_column
+            .into_iter()
+            .chain(original_column)
+            .chain(std::iter::once(current)),
     )?;
     let old_blob = anchor_column.and_then(|column| blobs.get(&column));
     let new_blob = blobs.get(&current);
@@ -644,15 +667,54 @@ pub fn since(
         result.fallback = Some(fallback_rows(thread, &right));
         return Ok(result);
     }
-    let (Some(anchor), Some(version), Some(old_blob)) =
-        (&thread.anchor, version.as_deref(), old_blob)
-    else {
+    let (Some(original), Some(version)) = (original.as_deref(), version.as_deref()) else {
+        return Ok(result);
+    };
+    let original_blob = original_column.and_then(|column| blobs.get(&column));
+    let history = history(review, timeline, original)?;
+    let Some(anchor) = &thread.anchor else {
+        if new_blob.is_none() || original_blob != new_blob {
+            result.status = SinceStatus::LinesChanged;
+        }
+        for (commit, parent) in history.into_iter().flatten() {
+            if review
+                .repo
+                .diff(review.runner, review.git, &parent, &commit.sha)?
+                .iter()
+                .any(|file| file.raw.old_path == path || file.raw.path() == path)
+            {
+                result.commits.push(commit);
+            }
+        }
         return Ok(result);
     };
     let range = anchor.range();
-    let history = history(review, timeline, version)?;
+    let ranges = if left && old_blob != original_blob {
+        let diff = review
+            .repo
+            .diff(review.runner, review.git, version, original)?;
+        let file = diff
+            .iter()
+            .find(|file| file.raw.has_old() && file.raw.old_path == path)
+            .context(t("comments.invalid_history"))?;
+        let FileView::Text { layout, .. } =
+            load_file(review.runner, review.git, review.repo, file)?
+        else {
+            let right = new_blob
+                .map(text)
+                .transpose()?
+                .unwrap_or_else(|| Text::new(Vec::new()));
+            result.anchor_version = None;
+            result.status = SinceStatus::CheckByComparing;
+            result.fallback = Some(fallback_rows(thread, &right));
+            return Ok(result);
+        };
+        map_range_with_deletions(&layout, &range)
+    } else {
+        vec![range]
+    };
     if let Some(history) = history {
-        let mut by_commit = HashMap::from([(version, vec![range])]);
+        let mut by_commit = HashMap::from([(original, ranges)]);
         for (commit, parent) in &history {
             let Some(ranges) = by_commit.get(parent.as_str()) else {
                 continue;
@@ -662,7 +724,7 @@ pub fn since(
                 .diff(review.runner, review.git, parent, &commit.sha)?;
             let Some(file) = diff
                 .iter()
-                .find(|file| file.raw.has_old() && file.raw.old_path == path)
+                .find(|file| file.raw.old_path == path || file.raw.path() == path)
             else {
                 by_commit.insert(commit.sha.as_str(), ranges.clone());
                 continue;
@@ -695,14 +757,16 @@ pub fn since(
         if !result.commits.is_empty() {
             result.status = SinceStatus::LinesChanged;
         }
-    } else if Some(old_blob) != new_blob {
-        let same_lines = if let Some(new_blob) = new_blob {
+    } else if original_blob != new_blob {
+        let same_lines = if let (Some(old_blob), Some(new_blob)) = (original_blob, new_blob) {
             let (old, new) = (text(old_blob)?, text(new_blob)?);
-            range.end as usize <= old.len()
-                && range.end as usize <= new.len()
-                && range
-                    .map(|line| line as usize)
-                    .all(|line| old.raw(line) == new.raw(line))
+            ranges.into_iter().all(|range| {
+                range.end as usize <= old.len()
+                    && range.end as usize <= new.len()
+                    && range
+                        .map(|line| line as usize)
+                        .all(|line| old.raw(line) == new.raw(line))
+            })
         } else {
             false
         };
@@ -768,7 +832,9 @@ fn history(
         ));
         seen.insert(sha);
     }
-    Ok(seen.contains(review.head).then_some(history))
+    Ok(seen
+        .contains(review.head.to_ascii_lowercase().as_str())
+        .then_some(history))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -783,18 +849,20 @@ pub struct FallbackRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fallback {
     pub rows: Vec<FallbackRow>,
-    /// One-based line in T aligned to the last fragment row. Zero for empty T.
+    /// One-based line in T found using the fragment's reference row. Zero for empty T.
     pub right_line: usize,
 }
 
 pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
     let mut rows = Vec::new();
+    let mut new_start = 0;
     if let Some(root) = thread.comments.first() {
         let mut lines = root.diff_hunk.split_terminator('\n');
         if let Some(header) = lines
             .next()
             .and_then(|line| parse_hunk_header(line.as_bytes()).ok())
         {
+            new_start = header.new_start as usize;
             let (mut old, mut new) = (header.old_start, header.new_start);
             for line in lines {
                 let (kind, old_line, new_line) = match line.as_bytes().first() {
@@ -814,12 +882,22 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
             }
         }
     }
-    let original = thread
-        .anchor
-        .as_ref()
-        .map_or(0, |anchor| anchor.end as usize);
-    let right_line = rows
-        .last()
+    let (reference, original) = match &thread.anchor {
+        Some(anchor) if anchor.side == Side::Left => {
+            let reference = rows.iter().rfind(|row| row.new.is_some());
+            (
+                reference,
+                reference
+                    .and_then(|row| row.new)
+                    .map_or(new_start, |line| line as usize),
+            )
+        }
+        anchor => (
+            rows.last(),
+            anchor.as_ref().map_or(0, |anchor| anchor.end as usize),
+        ),
+    };
+    let right_line = reference
         .and_then(|last| {
             (1..=t_text.len())
                 .filter(|&line| t_text.line(line - 1) == last.text)
@@ -874,5 +952,34 @@ mod tests {
         assert_eq!(fallback.rows[0].old, Some(9));
         assert_eq!(fallback.rows[0].new, None);
         assert_eq!(fallback_rows(&thread, &Text::new(Vec::new())).right_line, 0);
+    }
+
+    #[test]
+    fn left_fallback_matches_new_side_text_near_its_new_line() {
+        let thread = Thread {
+            id: "thread".into(),
+            path: "file".into(),
+            anchor: Some(CommentAnchor {
+                path: "file".into(),
+                start: None,
+                side: Side::Left,
+                end: 12,
+            }),
+            commit: None,
+            resolved: false,
+            comments: vec![Comment {
+                database_id: None,
+                author: None,
+                body: String::new(),
+                created_at: String::new(),
+                original_commit: None,
+                diff_hunk: "@@ -10,3 +2,2 @@\n context\n-old first\n+new\n-old last".into(),
+                reply_to: None,
+            }],
+        };
+        let text = Text::new(b"a\ncontext\nb\nnew\nc\nold last\nd\nnew\n".to_vec());
+        assert_eq!(fallback_rows(&thread, &text).right_line, 4);
+        let no_match = Text::new(b"a\nb\nc\nd\ne\n".to_vec());
+        assert_eq!(fallback_rows(&thread, &no_match).right_line, 3);
     }
 }
