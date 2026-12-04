@@ -7,8 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, App, AppContext, AvailableSpace, Context, InteractiveElement, IntoElement,
-    ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
-    UniformListScrollHandle, canvas, div, point, px, size, uniform_list,
+    ParentElement, Pixels, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
+    UniformListScrollHandle, Window, canvas, div, point, px, size, uniform_list,
 };
 use hunk_review_core::comments::{self, Fallback, FallbackRow, Side, SinceStatus, Thread, Threads};
 use hunk_review_core::hunk::{Layout, Mode, Text};
@@ -78,12 +78,6 @@ struct Change {
     sha: String,
     message: String,
     time: Option<String>,
-}
-
-impl History {
-    pub(super) fn line_count(&self) -> usize {
-        self.commits.len() + 1 + usize::from(self.fallback == Some(FallbackReason::OriginalMissing))
-    }
 }
 
 enum LoadedView {
@@ -412,7 +406,7 @@ impl Review {
         Some(self.comments.section.as_ref()?.element(self, cx))
     }
 
-    pub(super) fn sync_section_block(&self, cx: &mut Context<Self>) {
+    pub(super) fn sync_section_block(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(section) = &self.comments.section else {
             return;
         };
@@ -436,8 +430,8 @@ impl Review {
                     after,
                     BlockSide::Left,
                     &section.thread,
-                    Some(&content.history),
-                    view.blocks().borrow().width,
+                    (Some(&content.history), view.blocks().borrow().width),
+                    window,
                     cx,
                 )
             });
@@ -670,7 +664,7 @@ fn section_diff(
     let initial_scroll = anchor
         .as_ref()
         .zip(block_end)
-        .filter(|_| !initial_scroll_done.get())
+        .filter(|_| !initial_scroll_done.get() && view.blocks_have_measured_width())
         .map(|(range, block_end)| {
             let diff = view.diff(cx);
             let first = diff
@@ -869,6 +863,44 @@ pub(super) fn thread_panel(
     controls: ThreadControls,
     cx: &App,
 ) -> AnyElement {
+    thread_panel_element(thread, history, controls, false, cx)
+}
+
+pub(super) fn thread_panel_height(
+    thread: &Thread,
+    history: Option<&History>,
+    controls: ThreadControls,
+    width: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) -> Pixels {
+    // Let MarkdownText and the history use their normal layout without the panel's height limit.
+    let contents = thread_panel_element(thread, history, controls, true, cx);
+    div()
+        .id(if history.is_some() {
+            "measure-comment-section"
+        } else {
+            "measure-comment-inline"
+        })
+        .w(width)
+        .font(mono(weight::REGULAR))
+        .child(contents)
+        .into_any_element()
+        .layout_as_root(
+            size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
+            window,
+            cx,
+        )
+        .height
+}
+
+fn thread_panel_element(
+    thread: &Thread,
+    history: Option<&History>,
+    controls: ThreadControls,
+    measure: bool,
+    cx: &App,
+) -> AnyElement {
     let p = cx.palette();
     let inline = controls.inline;
     let selector = if inline {
@@ -1022,10 +1054,16 @@ pub(super) fn thread_panel(
                 .self_start()
                 .child(Badge::new(t(history.status.message_key())))
         }));
-    let body = if inline { body.flex_1() } else { body };
+    let body = if inline && !measure {
+        body.flex_1()
+    } else {
+        body
+    };
     let selector = format!("comment-resolve-{id}");
     let panel = panel.p(px(space::S3)).flex().flex_col();
-    let panel = if inline {
+    let panel = if measure {
+        panel
+    } else if inline {
         panel.h_full()
     } else {
         panel.max_h(px(PANEL_MAX_HEIGHT))

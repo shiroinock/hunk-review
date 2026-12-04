@@ -51,11 +51,9 @@ impl Fixture {
     fn set_comment_body(&self, body: &str) {
         let page = self.temp.0.join("comments.json");
         let response = fs::read_to_string(&page).unwrap();
-        fs::write(
-            page,
-            response.replace(r"First line\nSecond line", &body.replace('\n', r"\n")),
-        )
-        .unwrap();
+        let original = r"First line\nSecond line";
+        assert!(response.contains(original));
+        fs::write(page, response.replace(original, &body.replace('\n', r"\n"))).unwrap();
     }
 
     fn build(file_only: bool, second_file: bool, second_hunk: bool) -> Self {
@@ -256,6 +254,19 @@ fn git(root: &Path, args: &[&str]) -> String {
 
 fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn with_layout<T>(cx: &mut VisualTestContext, f: impl FnOnce(&mut Window, &mut App) -> T) -> T {
+    let mut result = None;
+    cx.draw(
+        point(px(0.0), px(0.0)),
+        size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+        |window, cx| {
+            result = Some(f(window, cx));
+            div()
+        },
+    );
+    result.unwrap()
 }
 
 #[track_caller]
@@ -641,7 +652,7 @@ fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
     wait_for_review(cx, &review);
-    let short_window = cx.update(|window, cx| {
+    let short_window = with_layout(cx, |window, cx| {
         let window_size = window.viewport_size();
         review.update(cx, |review, cx| {
             review.open_thread(3, cx);
@@ -654,7 +665,7 @@ fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
             };
             let first = view.diff(cx).row_of_new(1).unwrap();
             let end = view.diff(cx).row_of_new(2).unwrap();
-            let blocks = review.file_comment_blocks(0, view, cx);
+            let blocks = review.file_comment_blocks(0, view, window, cx);
             let index = blocks.len() - 1;
             assert_eq!(blocks[index].after, end);
             assert_eq!(blocks[index].side, BlockSide::Right);
@@ -830,6 +841,89 @@ fn capped_inline_thread_scrolls_without_moving_resolve(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
+fn inline_markdown_list_fits_without_scrolling(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    fixture.set_comment_body("- a\n- b\n- c\n- d");
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| review.update(cx, |review, cx| review.open_thread(3, cx)));
+    wait_for_review(cx, &review);
+    assert_thread_fits(
+        cx,
+        "comment-inline-visible",
+        "comment-message-0",
+        "comment-resolve-visible",
+    );
+}
+
+#[gpui::test]
+fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.simulate_resize(size(px(950.0), px(900.0)));
+    wait_for_review(cx, &review);
+    click(cx, &review, "comments-buried-pill");
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let section = review.comments.section.as_mut().unwrap();
+            let history = &mut section.content.as_mut().unwrap().history;
+            history.commits[0].message = "A long commit subject for the narrow column ".repeat(4);
+            review.comments.block_revision += 1;
+            cx.notify();
+        });
+    });
+    draw(cx);
+    let history = cx.debug_bounds("comment-change-0").unwrap();
+    assert!(history.size.height > px(lievre_gpui::core::line::body(text::SM)));
+    let badge = cx.debug_bounds("comment-since-status").unwrap();
+    let body = cx.debug_bounds("comment-messages").unwrap();
+    assert!(history.bottom() <= body.bottom() && badge.bottom() <= body.bottom());
+    assert_thread_fits(
+        cx,
+        "comment-inline-buried",
+        "comment-message-1",
+        "comment-resolve-buried",
+    );
+}
+
+#[gpui::test]
+fn resizing_blocks_preserves_the_fractional_scroll_position(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+
+    cx.update(|_, cx| {
+        let State::Ready(ready) = &review.read(cx).state else {
+            unreachable!()
+        };
+        let FileState::Shown { view, .. } = &ready.files[&0] else {
+            unreachable!()
+        };
+        let view = view.clone();
+        let block = |height| lievre_gpui::ui::diff::Block {
+            after: 0,
+            id: "resized-block".into(),
+            height,
+            side: BlockSide::Both,
+            render: Rc::new(|_, _| div().into_any_element()),
+        };
+        let revision = review.read(cx).comments.block_revision + 1;
+        view.set_blocks(revision, vec![block(2.0 * ROW)], cx);
+        let scroll = view.scroll(cx).clone();
+        let handle = scroll.0.borrow().base_handle.clone();
+        handle.set_offset(point(px(-5.0), px(-4.0 * ROW - 7.0)));
+        view.blocks().borrow_mut().width = Some(px(400.0));
+        view.set_blocks(revision, vec![block(3.0 * ROW)], cx);
+        assert_eq!(handle.offset(), point(px(-5.0), px(-5.0 * ROW - 7.0)));
+        assert!(scroll.0.borrow().deferred_scroll_to_item.is_none());
+    });
+}
+
+#[gpui::test]
 fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestAppContext) {
     use super::super::{ColumnSide, Target};
 
@@ -837,7 +931,7 @@ fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestApp
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
     wait_for_review(cx, &review);
-    cx.update(|_, cx| {
+    with_layout(cx, |window, cx| {
         review.update(cx, |review, cx| {
             let threads = Arc::make_mut(review.comments.threads.as_mut().unwrap());
             let anchor = threads.threads[3].anchor.as_mut().unwrap();
@@ -869,7 +963,7 @@ fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestApp
             assert!(review.comments.reveal.as_ref().unwrap().pending);
 
             let FileState::Shown {
-                view: DiffView::Unified(view, ..),
+                view: DiffView::Unified(view, blocks),
                 normal,
                 ..
             } = &mut shown
@@ -877,6 +971,7 @@ fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestApp
                 unreachable!()
             };
             *normal = None;
+            *blocks.borrow_mut() = Default::default();
             view.update(cx, |view, cx| {
                 let mut diff = view.diff().clone();
                 let end = diff.row_of_old(2).unwrap();
@@ -889,14 +984,19 @@ fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestApp
             ready.files.insert(0, shown);
             review.invalidate_comment_targets();
             assert_eq!(review.target(3, cx).unwrap().side, ColumnSide::New);
-            review.sync_comment_blocks(cx);
+            review.sync_comment_blocks(window, cx);
             review.finish_comment_reveal(cx);
             let reveal = review.comments.reveal.as_ref().unwrap();
-            assert_eq!(reveal.target.unwrap().side, ColumnSide::New);
-            assert!(!reveal.pending);
+            assert!(reveal.pending);
             assert!(review.revealed_thread(cx).is_none());
             assert!(!review.in_comment_section());
         });
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let reveal = review.read(cx).comments.reveal.as_ref().unwrap();
+        assert!(!reveal.pending);
+        assert_eq!(reveal.target.unwrap().side, ColumnSide::New);
     });
 }
 
@@ -942,7 +1042,7 @@ fn comment_blocks_keep_their_rows_and_revision_until_replacement(cx: &mut TestAp
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
     wait_for_review(cx, &review);
-    let (view, old_revision, old_rows) = cx.update(|_, cx| {
+    let (view, old_revision, old_rows) = with_layout(cx, |window, cx| {
         review.update(cx, |review, cx| {
             review.open_thread(3, cx);
             review.finish_comment_reveal(cx);
@@ -969,7 +1069,7 @@ fn comment_blocks_keep_their_rows_and_revision_until_replacement(cx: &mut TestAp
                     review.invalidate_comment_placement();
                 }
                 assert_eq!(review.comments.placed.is_some(), placed);
-                review.sync_comment_blocks(cx);
+                review.sync_comment_blocks(window, cx);
                 assert_eq!(view.blocks().borrow().revision, old_revision);
                 assert_eq!(
                     review.installed_thread_block_rows(&view, &review.threads()[3]),
@@ -1221,7 +1321,7 @@ printf '{"data":{"%s":{"thread":{"isResolved":%s}}}}\n' "$field" "$value"
     click(cx, &review, "timeline-comment-3");
     assert!(cx.debug_bounds("comment-inline-visible").is_some());
     assert!(cx.debug_bounds("comment-thread-panel").is_none());
-    cx.update(|_, cx| {
+    with_layout(cx, |window, cx| {
         review.update(cx, |review, cx| {
             let State::Ready(ready) = &review.state else {
                 unreachable!()
@@ -1229,7 +1329,7 @@ printf '{"data":{"%s":{"thread":{"isResolved":%s}}}}\n' "$field" "$value"
             let FileState::Shown { view, .. } = &ready.files[&0] else {
                 unreachable!()
             };
-            let blocks = review.file_comment_blocks(0, view, cx);
+            let blocks = review.file_comment_blocks(0, view, window, cx);
             assert_eq!(blocks.len(), 2);
             assert!(blocks.iter().all(|block| block.side == BlockSide::Both));
         });
@@ -1537,7 +1637,7 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
         let row = review.anchor_row(view, outside, 3, cx).unwrap();
         assert_eq!(view.diff(cx).rows[row].old, Some(3));
     });
-    cx.update(|_, cx| {
+    with_layout(cx, |window, cx| {
         review.update(cx, |review, cx| {
             review.open_thread(4, cx);
             review.finish_comment_reveal(cx);
@@ -1555,7 +1655,7 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
             let FileState::Shown { view, .. } = &ready.files[&0] else {
                 unreachable!()
             };
-            let blocks = review.file_comment_blocks(0, view, cx);
+            let blocks = review.file_comment_blocks(0, view, window, cx);
             assert!(blocks.iter().any(|block| {
                 block.side == BlockSide::Left
                     && Some(block.after) == review.comment_historical_row(0, 2)

@@ -189,6 +189,11 @@ impl DiffView {
         blocks.revision == Some(revision) && blocks.installed_width == blocks.width
     }
 
+    fn blocks_have_measured_width(&self) -> bool {
+        let blocks = self.blocks().borrow();
+        blocks.width.is_some() && blocks.width == blocks.installed_width
+    }
+
     fn set_blocks(&self, revision: u64, blocks: Vec<DiffBlock>, cx: &mut App) {
         let mut slots: Vec<_> = blocks
             .iter()
@@ -213,9 +218,13 @@ impl DiffView {
         let scroll = self.scroll(cx);
         let queued = scroll.0.borrow().deferred_scroll_to_item;
         let mut layout = self.blocks().borrow_mut();
+        let changed = layout.slots != slots;
+        if !changed && layout.revision == Some(revision) {
+            layout.installed_width = layout.width;
+            return;
+        }
         let old_top = queued.map_or_else(|| top_row(scroll), |item| item.item_index);
         let (line, inside_block) = layout.line_at(old_top);
-        let changed = layout.slots != slots;
         let new_top = if inside_block {
             let index = layout.slots.partition_point(|slot| slot.end <= old_top);
             let old = &layout.slots[index];
@@ -233,14 +242,15 @@ impl DiffView {
             slots,
         };
         if changed {
-            let (strategy, offset) = queued.map_or((gpui::ScrollStrategy::Top, 0), |item| {
-                (item.strategy, item.offset)
-            });
-            scroll.scroll_to_item_strict_with_offset(
-                new_top.unwrap_or_else(|| layout.display_row(line)),
-                strategy,
-                offset,
-            );
+            let new_top = new_top.unwrap_or_else(|| layout.display_row(line));
+            if let Some(item) = queued {
+                scroll.scroll_to_item_strict_with_offset(new_top, item.strategy, item.offset);
+            } else {
+                let handle = scroll.0.borrow().base_handle.clone();
+                let mut offset = handle.offset();
+                offset.y -= px((new_top as f32 - old_top as f32) * ROW);
+                handle.set_offset(offset);
+            }
         }
         drop(layout);
         match self {
@@ -1767,7 +1777,7 @@ impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_comparison(cx);
         self.sync_comment_placement(cx);
-        self.sync_comment_blocks(cx);
+        self.sync_comment_blocks(window, cx);
         self.finish_comment_reveal(cx);
         let (focus, _) = self.focus.get_or_insert_with(|| {
             let focus = cx.focus_handle();

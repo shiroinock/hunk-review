@@ -948,6 +948,12 @@ impl Review {
             Some(FileState::Shown { view, .. }) => {
                 let rows = view.diff(cx).rows.len();
                 if let Some(destination) = destination {
+                    if destination.after.is_some()
+                        && (!view.blocks_have_measured_width()
+                            || !view.blocks_are_current(self.comments.block_revision))
+                    {
+                        return;
+                    }
                     let scroll = view.scroll(cx);
                     let draw = |row: Option<usize>| {
                         row.and_then(|row| view.drawn_row(row.min(rows.saturating_sub(1)), cx))
