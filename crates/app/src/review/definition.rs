@@ -194,7 +194,7 @@ impl Ready {
 
 impl Review {
     pub(super) fn start_lsp(&mut self, cx: &mut Context<Self>) {
-        if !self.lsp_enabled || self.worker.is_some() {
+        if !self.lsp_enabled || self.worker.is_some() || self.viewing.is_some() {
             return;
         }
         let State::Ready(ready) = &self.state else {
@@ -228,7 +228,7 @@ impl Review {
     }
 
     pub(super) fn did_open_pr(&self, index: usize) {
-        if self.reloading {
+        if self.reloading || self.viewing.is_some() {
             return;
         }
         if let (Some(worker), State::Ready(ready)) = (&self.worker, &self.state)
@@ -241,6 +241,9 @@ impl Review {
     }
 
     pub(super) fn definition_at_caret(&mut self, cx: &mut Context<Self>) {
+        if self.viewing.is_some() {
+            return;
+        }
         self.clear_all_hover(cx);
         let (Some(_), State::Ready(ready)) = (&self.worker, &self.state) else {
             return;
@@ -616,7 +619,10 @@ impl Review {
 
     pub(super) fn lsp_status(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
         let mut bar = StatusBar::new("lsp-status");
-        if let Some(status) = self.worker.as_ref().and_then(Worker::snapshot) {
+        let historical = self.historical_lsp_label();
+        if let Some(label) = &historical {
+            bar = bar.start(StatusItem::badge(label.clone(), Tone::Neutral));
+        } else if let Some(status) = self.worker.as_ref().and_then(Worker::snapshot) {
             bar = bar
                 .start(StatusItem::badge(
                     status.label(LspLanguage::Ruby),
@@ -685,7 +691,7 @@ impl Review {
         {
             bar = bar.start(StatusItem::text("…"));
         }
-        if self.trust_save_failed {
+        if self.trust_save_failed && historical.is_none() {
             bar = bar.start(StatusItem::badge(
                 t("definition.trust_save_failed"),
                 Tone::Danger,
@@ -693,7 +699,7 @@ impl Review {
         }
         for (key, label) in status_hints(
             ready.active_tab().as_ref(),
-            self.worker.is_some(),
+            self.worker.is_some() && historical.is_none(),
             !self.history.is_empty(),
         ) {
             let hint = KeyHint::new(key_label(key), label);
@@ -713,10 +719,21 @@ impl Review {
                 _ => bar.end(hint),
             };
         }
-        bar.into_any_element()
+        if historical.is_some() {
+            div()
+                .id("lsp-off-at-version")
+                .debug_selector(|| "lsp-off-at-version".into())
+                .child(bar)
+                .into_any_element()
+        } else {
+            bar.into_any_element()
+        }
     }
 
     fn set_trust(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if self.viewing.is_some() {
+            return;
+        }
         self.clear_all_hover(cx);
         self.confirm_trust = false;
         self.trust_save_failed = false;
@@ -948,6 +965,8 @@ mod tests {
                 scanning: false,
                 marks: None,
                 marks_error: None,
+                catchup: Default::default(),
+                catchup_pending: Default::default(),
             })),
             worker: Some(worker),
             ..Review::unloaded(session, pr, true)
@@ -958,6 +977,190 @@ mod tests {
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_millis(ms));
         cx.run_until_parked();
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
+    fn timeline_switches_hunks_and_suspends_lsp(cx: &mut TestAppContext) {
+        use hunk_review_core::catchup::HunkState;
+        use hunk_review_core::i18n::t_args;
+        use hunk_review_core::marks::{MarkTarget, Marks};
+        use hunk_review_core::session::FileView;
+        use hunk_review_core::timeline::{CommitState, TimelineEntry};
+        use std::process::Command;
+
+        hunk_review_core::i18n::set_test_locale("ja");
+        let temp = TempDir::new();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .current_dir(&temp.0)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        let commit = |file: &str, text: &str| {
+            std::fs::write(temp.0.join(file), format!("{text}\n")).unwrap();
+            git(&["add", file]);
+            git(&["commit", "-m", text]);
+            git(&["rev-parse", "HEAD"])
+        };
+        git(&["init", "-b", "main"]);
+        let base = commit("pr.ts", "const value = 0;");
+        git(&["switch", "-c", "gone"]);
+        let gone = commit("gone.ts", "const other = 1;");
+        git(&["switch", "-c", "topic", "main"]);
+        let first = commit("pr.ts", "const value = 1;");
+        let second = commit("pr.ts", "const value = 2;");
+        let head = commit("z.ts", "const latest = 3;");
+
+        let (worker, requests) = Worker::fake_requests();
+        cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+        let (review, cx) = cx.add_window_view(|_, cx| {
+            let mut review = hover_review(&temp.0, worker, cx);
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            let opened = Arc::get_mut(&mut ready.opened).unwrap();
+            opened.repo.git_dir = temp.0.join(".git");
+            opened.info.base_ref_oid = base.clone();
+            opened.info.head_ref_oid = head.clone();
+            opened.merge_base = base.clone();
+            let session = &review.session;
+            let files = |oid: &str| {
+                opened
+                    .repo
+                    .diff(&session.runner, &session.git, &base, oid)
+                    .unwrap()
+            };
+            let mut marks = Marks::load(&review.session.dirs, &review.pr).unwrap();
+            for oid in [&first, &gone] {
+                let file = &files(oid)[0];
+                let FileView::Text { layout, .. } = opened.load_file(session, file).unwrap() else {
+                    unreachable!()
+                };
+                marks
+                    .set(
+                        &session.runner,
+                        &session.git,
+                        MarkTarget::new(&file.path(), &layout.hunks[0]),
+                        true,
+                        oid,
+                        &base,
+                    )
+                    .unwrap();
+            }
+            opened.files = files(&head);
+            review.head = Some(ready.opened.clone());
+            ready.selected_outside = None;
+            ready.outside.clear();
+            ready.progress = ready
+                .opened
+                .files
+                .iter()
+                .map(|file| FileProgress::new(file, Some(&marks)))
+                .collect();
+            ready.marks = Some(marks);
+            review.open_file(0, cx);
+            review.scan_progress(review.head.clone().unwrap(), vec![0, 1], cx);
+            review.build_timeline(cx);
+            review.classify_hunks(None, cx);
+            review
+        });
+        cx.run_until_parked();
+        let draw = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let bounds = |cx: &mut VisualTestContext, selector| cx.debug_bounds(selector).unwrap();
+        draw(cx);
+        assert!(
+            bounds(cx, "timeline-base").center().y < bounds(cx, "timeline-version-1").center().y
+        );
+        assert!(
+            bounds(cx, "timeline-version-3").center().y
+                < bounds(cx, "timeline-version-4").center().y
+        );
+        assert!(cx.debug_bounds("timeline-viewing").is_none());
+        assert!(cx.debug_bounds("catchup-never").is_some());
+        cx.read(|cx| {
+            let rows = &review.read(cx).timeline.as_ref().unwrap().entries;
+            assert!(matches!(&rows[4], TimelineEntry::Commit(commit)
+                if commit.sha == gone && commit.state == CommitState::Gone));
+        });
+        while requests.try_recv().is_ok() {}
+
+        let row = bounds(cx, "timeline-version-2");
+        cx.simulate_click(row.center(), Default::default());
+        cx.run_until_parked();
+        draw(cx);
+        let badge = bounds(cx, "timeline-viewing").center();
+        assert!(bounds(cx, "timeline-version-2").contains(&badge));
+        assert!(cx.debug_bounds("catchup-never").is_none());
+        assert!(cx.debug_bounds("catchup-changed").is_some());
+        assert!(cx.debug_bounds("lsp-off-at-version").is_some());
+        cx.read(|cx| {
+            let review = review.read(cx);
+            assert_eq!(review.viewing.as_deref(), Some(second.as_str()));
+            assert_eq!(
+                review.historical_lsp_label(),
+                Some(t_args("review.lsp_off_at", &[("sha", &&second[..7])]))
+            );
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            assert!(
+                matches!(ready.catchup[&0].hunk(0), Some(HunkState::Changed { from, .. }) if from == &first)
+            );
+        });
+        cx.simulate_keystrokes("escape f12 K");
+        cx.run_until_parked();
+        assert!(requests.try_recv().is_err());
+        cx.simulate_keystrokes("space");
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("catchup-changed").is_none());
+        cx.read(|cx| {
+            let review = review.read(cx);
+            let marks = Marks::load(&review.session.dirs, &review.pr).unwrap();
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            let target = MarkTarget::new("pr.ts", &ready.progress[0].hunks.spans().unwrap()[0]);
+            assert_eq!(marks.viewed_heads(&target)[0].0, second);
+            assert_eq!(marks.count_at(&head), 0);
+        });
+
+        for (keys, expected) in [
+            (".", Some(gone.as_str())),
+            (".", None),
+            (",", Some(gone.as_str())),
+            (",", Some(second.as_str())),
+            (". .", None),
+        ] {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            cx.read(|cx| assert_eq!(review.read(cx).viewing.as_deref(), expected));
+        }
+        draw(cx);
+        assert!(cx.debug_bounds("lsp-off-at-version").is_none());
+        assert!(cx.debug_bounds("timeline-viewing").is_none());
+        // The Gone snapshot has a different file. Select a TypeScript hunk to exercise F12 at head.
+        cx.update(|_, cx| review.update(cx, |review, cx| review.open_file(0, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("f12");
+        assert!(
+            requests
+                .try_iter()
+                .any(|request| matches!(request, Request::Definition { .. }))
+        );
     }
 
     fn hover_reply(request: &HoverRequest) -> HoverReply {

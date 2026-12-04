@@ -30,6 +30,28 @@ pub fn classify(
     timeline: &Timeline,
     attempted: &mut HashSet<String>,
 ) -> Result<Vec<HunkState>> {
+    classify_cancellable(
+        review,
+        file,
+        layout,
+        marks,
+        timeline,
+        |head| review.ensure_version(head, attempted),
+        || Ok(()),
+    )
+}
+
+/// Allow the caller to check for cancellation and share fetch attempts one head at a time.
+pub fn classify_cancellable(
+    review: &Review<'_>,
+    file: &FileChange,
+    layout: &Layout,
+    marks: &Marks,
+    timeline: &Timeline,
+    ensure_version: impl FnMut(&str) -> bool,
+    check_cancelled: impl Fn() -> Result<()>,
+) -> Result<Vec<HunkState>> {
+    check_cancelled()?;
     let ancestors = timeline.ancestors_of(review.head);
     let ranks: HashMap<_, _> = timeline
         .entries
@@ -51,14 +73,16 @@ pub fn classify(
         }
         review.mark_order(head, ancestor)
     };
-    let detection = review.detect_scoped(file, layout, marks, attempted, order)?;
+    let detection =
+        review.detect_scoped(file, layout, marks, ensure_version, order, &check_cancelled)?;
     let mut changes = detection.changed.into_iter().peekable();
     let path = file.path();
-    Ok(layout
+    layout
         .hunks
         .iter()
         .enumerate()
         .map(|(index, span)| {
+            check_cancelled()?;
             let last = marks
                 .viewed_heads(&MarkTarget::new(&path, span))
                 .into_iter()
@@ -73,7 +97,7 @@ pub fn classify(
                 .max()
                 .map(|(_, _, _, _, head)| head.to_owned());
             if last.is_some() {
-                return HunkState::Viewed { last };
+                return Ok(HunkState::Viewed { last });
             }
             if changes.peek().is_some_and(|change| change.hunk == index) {
                 let change = changes.next().unwrap();
@@ -82,9 +106,9 @@ pub fn classify(
                 // reached the merge-base through main): the UI cannot place it as a version.
                 let gone = order(&from) != MarkOrder::Ancestor
                     || ranks.get(from.as_str()).is_none_or(|(_, current)| !current);
-                return HunkState::Changed { from, gone, change };
+                return Ok(HunkState::Changed { from, gone, change });
             }
-            detection.note.map_or(HunkState::Never, HunkState::Note)
+            Ok(detection.note.map_or(HunkState::Never, HunkState::Note))
         })
-        .collect())
+        .collect()
 }
