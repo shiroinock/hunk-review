@@ -790,12 +790,12 @@ closed = true      # false で、閉じた・マージした PR を理由には�
 
 ### 5. 書く:行を選んで下書きに置き、まとめて送る
 
-- **付け先**:差分の行の範囲(`path`、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写す(1 行だけのときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる)。
+- **付け先**:差分の行の範囲(`path`、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写す(1 行だけ(始まりと終わりの側と番号がどちらも同じ)のときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる。`LEFT` n → `RIGHT` n は 2 行の範囲として送り、GitHub が受けるかを ④ で確かめる)。
 - **付けられる行**:表示中の T の PR の差分(merge-base(T)..T)の hunk の中の行だけ(GitHub は差分の外の行を受け付けず、レビューごと 422 で断る)。
   - `RIGHT`:T の側の行(1列では文脈の行と足した行、左右では右の欄、比べでは右の欄)で、hunk の中のもの。
-  - `LEFT`:左の欄が merge-base(T) のときだけ(1列の消した行、左右の左の欄、`Compare from` が `main` のときの左の欄)。`Last viewed`・`Pinned`・断面の左の欄(T の差分の旧側でない版)からは付けられない。
+  - `LEFT`:左の欄が merge-base(T) のときだけ(1列の消した行、左右の左の欄、`Compare from` が `main` のときの左の欄。1列・左右とも、比べの中では差し替えた範囲の外の、merge-base(T) の行だけ)。`Last viewed`・`Pinned`・断面の左の欄(T の差分の旧側でない版)からは付けられない。
   - どの hunk かは、比べ(`Last viewed`・`Pinned`)の中でも、いつも PR の差分(merge-base(T)..T)の hunk で決める。範囲の判定、溝の `+` を出す行、`a` の既定の行のどれもそう。比べの中では、PR の hunk に入る行にだけ `+` を出す。
-  - 範囲は 1 つの hunk の中に収める(GitHub は hunk をまたぐ範囲も断るため)。範囲の始まりと終わりの側は、同じか `LEFT` → `RIGHT`(1列で消した行から足した行まで、など)だけにする。`RIGHT` で始まり `LEFT` で終わる範囲(1列で文脈の行から下の消した行まで)は GitHub が断るはずなので、始まりの文脈の行を `LEFT` の行番号へ写して `LEFT` → `LEFT` にする。始まりが足した行(`LEFT` の番号が無い)なら `Can't comment here` で断る。どちらも ④ で API に通して確かめる。
+  - 範囲は 1 つの hunk の中に収める(GitHub は hunk をまたぐ範囲も断るため)。範囲の始まりと終わりの側は、同じか `LEFT` → `RIGHT`(1列で消した行から足した行まで、など)だけにする。`RIGHT` で始まり `LEFT` で終わる範囲(1列で文脈の行から下の消した行まで)は GitHub が断るはずなので、始まりの文脈の行を `LEFT` の行番号へ写して `LEFT` → `LEFT` にする。始まりが足した行(`LEFT` の番号が無い)とき、または写すと間の足した行が範囲から落ちるときは `Can't comment here` で断る(選んだ行と違う範囲に黙って付けない)。どちらも ④ で API に通して確かめる。
 - **付ける版**:コメントの `commit_id` は表示中の T。T が head でなくても付けられる(GitHub は T の差分の行として受け、head までに行が変わっていれば outdated として出す)。`Gone`(PR から外れた版)では付けられない(GitHub が受けないため)。T を移っても、下書きは書いたときの T に付いたまま残る。
 - **始め方**:差分の行を選び(ドラッグ・Shift+クリック。いまの選択の口)、溝の `+` を押すか、キー `a` を押す。選択が無ければキャレットの行、キャレットも無ければ `+` を押した hunk(`a` ならいまの hunk)の最初の変えた行。いまの hunk も無ければ `Can't comment here`。選択が付けられない行を含むときは、付けられる行だけに縮めず、帯 `Can't comment here` を出して何もしない。
 - **書く欄**:選んだ範囲の終わりの行の下に、スレッドと同じ段として lievre の Textarea(IME を受ける。下の「lievre に足すもの」)を差し込む。ボタンは `Add to draft`(`⌘Enter`。linux は `Ctrl+Enter`)と `Cancel`(`Esc`)。`Cancel` で書きかけを捨てる前に、空でなければ `Discard?` の確かめを挟む(もう一度 `Esc` か `Discard` で捨てる)。
@@ -803,14 +803,14 @@ closed = true      # false で、閉じた・マージした PR を理由には�
 - **下書き**:`Add to draft` で、手元の下書きのファイルに書く(下の「下書きの保存」)。下書きは差分の中に、スレッドと同じ段に `Draft` の印を付けて描き、`Edit`・`Delete` を出す。年表には書いた T の行に、一覧には `Threads` の群に `Draft` として出す。上のヘッダーに `Draft N`(N は全部の T の下書きの数)と `Send`。
 - **返信**:スレッドの `Reply` で、スレッドの下に同じ欄を出す。返信も下書きに置き、`Send` でまとめて送る(GitHub の画面の「Start a review」と同じ)。
 - **送る**:`Send` を押すと確かめの段に替わる(外に出る操作なので 1 回挟む。信頼の `許す`・`やめる` と同じ形)。確かめの段には、レビューの種類の切り替え(lievre の Segmented:`Comment`・`Approve`・`Request changes`。既定は `Comment`)、まとめの本文の欄(Textarea。空でよい。placeholder `Summary`)、`Send N` と `Cancel` を出す。`Send N` の N は送る下書き(コメントと返信)の数(0 件で `Approve`・`Request changes`・本文だけの `Comment` を送るときは `Send review`)。GitHub に自分の `PENDING` のレビューがあるあいだは(下の「読む」)、帯 `Pending review on GitHub` を出したまま `Send` を押せない(返信が PENDING のレビューに吸い込まれて届かないおそれがあるため)。`Gone`(force-push で消えた T)の下書きと、行き場の無い返信の下書き(根のコメントが消えた・読みが失敗した・`PENDING` で外したスレッドへの返信)は、送れないので N に数えず送る列から外し、確かめの段に `{n} can't be sent` とそれらの下書きの一覧(`Delete` つき)を出す。差分にも年表にも描く場所が無いので、`Delete` はここで出す。
-  - `Approve`・`Request changes` は下書き無しでも出せるよう、ヘッダーの `Send` は、送れる下書きが 1 件以上あるか、まとめを書けるとき(本文だけの `COMMENT` も送れるので、PR を開いていればいつも)に押せる。送れる下書きが 0 件のときは、人の PR なら既定の種類を `Approve` に、自分の PR なら `Comment` にし(自分の PR ではまとめを書くまで `Send` を押せない)、`Comment` はまとめの本文が空のあいだ押せない(本文だけの `COMMENT` のレビューは送れる)。
+  - ヘッダーの `Send` は PR を開いていればいつも押せる(`Approve`・`Request changes`・本文だけの `COMMENT` は下書き無しでも出せるため)。既定の種類はいつも `Comment`(承認は取り消せないので、選ばない限り出さない)。確かめの段の `Send N`/`Send review` は、`Comment` では送れる下書きが 0 件でまとめの本文が空のあいだ押せない(自分の PR で下書きが 0 件なら、まとめを書くまで押せない)。
   - `Request changes` は GitHub がまとめの本文を求めるので、本文が空のあいだ `Send N` を押せず、欄の下に `Request changes needs a summary`。
   - **自分の PR**(PR の author が `viewer.login` と同じ)では、GitHub が `Approve`・`Request changes` を受けない(422)ので、切り替えの 2 つを押せなくし、ツールチップ `Not available on your own pull request`。
-  - `Approve`・`Request changes` は、PR のいまの head に付ける(古い T を承認しても GitHub では古い版への承認になるため)。送る直前に PR の `headRefOid` を読み直し、読み込んだときの head から動いていたら何も送らず、帯 `New commits were pushed · reload` を出す(読み込み直してから選び直す)。下書きのうち、head の T のものはこのレビューに入れ、ほかの T の下書きは先に `COMMENT` のレビューで送る。
+  - `Approve`・`Request changes` は、PR のいまの head に付ける(古い T を承認しても GitHub では古い版への承認になるため)。head が動いていたときの扱いは下の「送る直前」。下書きのうち、head の T のものはこのレビューに入れ、ほかの T の下書きは先に `COMMENT` のレビューで送る。
   - 表示中の T が head でないとき(`Last viewed`・`Pinned` など)に `Approve`・`Request changes` を選ぶと、確かめの段に `Approves <head の短い sha> (latest)` の 1 行を出す(見ている版でなく head に付くことを知らせる)。
-  - 送る直前に、PR の `headRefOid` と `reviews(states: PENDING)` を読み直し、`PENDING` のレビューができていれば何も送らず帯 `Pending review on GitHub` を出す(返信を先に送るので、読んだあとに GitHub の画面で始めたレビューに吸い込まれないように)。
+  - 送る直前に、PR の `headRefOid` と `reviews(states: PENDING)` を読み直す。`PENDING` のレビューができていれば何も送らず帯 `Pending review on GitHub` を出す(返信を先に送るので、読んだあとに GitHub の画面で始めたレビューに吸い込まれないように)。head が読み込んだときから動いていたら、`Approve`・`Request changes` では何も送らず帯 `New commits were pushed · reload` を出す(読み込み直してから選び直す)。`Comment` では head が動いても送る(各レビューは書いた T に付くので、動いても付け先は変わらない)。
   - 送る順は、返信(2)を先に、レビュー(1)を古い T から、まとめの本文を載せるレビューを最後にする。
-  1. 新しいコメントを、`commit_id`(T)ごとに 1 つのレビューにまとめて送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。本文(`commit_id`・`event`・`body`・`comments`)は標準入力で渡し、引数に載せない。`event` を必ず入れる(省くとレビューは `PENDING` のまま残り、届かない)。`COMMENT` のレビューを古い T から送り、選んだのが `Approve`(`APPROVE`)・`Request changes`(`REQUEST_CHANGES`)なら、最後に head の T のレビューをその `event` とまとめの本文で送る(head の下書きが無ければ `comments` は空)。`Comment` を選んだときは、まとめの本文を最後の(head に近い)レビューの `body` に入れる。コメントの下書きが無い(返信だけか 0 件の)ときにまとめが空でなければ、head に `comments` が空の `COMMENT` のレビューを作って本文を載せる。途中のレビューか返信が失敗したら、そこで止め、残り(`Approve`・`Request changes` のレビューを含む)は送らない(送れていないコメントを残したまま承認しない。二重送りの説明とも揃う)。選んだ種類とまとめの本文は下書きのファイル(`review`)に持ち、まとめを載せたレビューが通った直後に消す(失敗しても次の `Send` で選び直さずに済み、通ったまとめを二重に送らない)。古い T の `COMMENT` のレビューは `body` が空で `comments` だけを持つ。GitHub がこれを受けることは ④ で確かめる(受けないときは、まとめを各レビューに載せる)。
+  1. 新しいコメントを、`commit_id`(T)ごとに 1 つのレビューにまとめて送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。本文(`commit_id`・`event`・`body`・`comments`)は標準入力で渡し、引数に載せない。`event` を必ず入れる(省くとレビューは `PENDING` のまま残り、届かない)。`COMMENT` のレビューを古い T から送り、選んだのが `Approve`(`APPROVE`)・`Request changes`(`REQUEST_CHANGES`)なら、最後に head の T のレビューをその `event` とまとめの本文で送る(head の下書きが無ければ `comments` は空)。`Comment` を選んだときは、まとめの本文を最後の(head に近い)レビューの `body` に入れる。コメントの下書きが無い(返信だけか 0 件の)ときにまとめが空でなければ、head に `comments` が空の `COMMENT` のレビューを作って本文を載せる。途中のレビューか返信が失敗したら、そこで止め、残り(`Approve`・`Request changes` のレビューを含む)は送らない(送れていないコメントを残したまま承認しない。二重送りの説明とも揃う)。選んだ種類とまとめの本文は下書きのファイル(`review`)に持ち、まとめを載せたレビューが通った直後に消す(失敗しても次の `Send` で選び直さずに済み、通ったまとめを二重に送らない)。古い T の `COMMENT` のレビューは `body` が空で `comments` だけを持つ。GitHub がこれを受けることは ④ で確かめる(受けないときは、まとめがあれば各レビューに載せ、空なら古い T のレビューに決まった短い本文 `Comments on {sha}` を入れる)。
   2. 返信は 1 件ずつ(レビューより先に送る):`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/comments/<最初のコメントの fullDatabaseId>/replies --input -`(本文は `{"body": …}` を標準入力で)。
   3. 送れたものから下書きのファイルから消す(レビュー 1 つ・返信 1 件ごとに、送れた直後に消して書き戻す)。失敗したものは残し、帯 `Send failed` を出し、伏せ字を通したエラーの文を標準エラーに出す。送れたかどうかが分からない失敗(時間切れなど)も残すので、もう一度送ると二重になりうる。その旨は README に書く。
   4. GitHub に自分の `PENDING` のレビューが残っていると、1 は 422 で断られる。そのときは帯 `Pending review on GitHub` を出す(GitHub の画面で送るか消してもらう)。
@@ -884,6 +884,7 @@ pub trait ReviewSink {
 }
 ```
 
+- `Preflight`・`NewComment` の形と、下書きの JSON のばらの付け先(`side`・`line`・`startSide`・`startLine`)と `CommentAnchor` の写し方は ③ で決める。
 - `comments::read(sink, pr, review, attempted)`・`parse_page`:読む(偽の gh に替えられる)。`retain_commits`:C を ref に残す(上の 6)。
 - `comments::place(threads, timeline, review, base, columns)`:スレッドごとに、年表の行(C の行・`Kept`・`Commented version unavailable`)と、表示中の欄ごとに描けるか(blob の比べ。`AnchorBlobs::column_matches`)を返す。
 - `comments::place_with_anchors`:置き場所を比べの欄と分けて控える形(② で足した)。
