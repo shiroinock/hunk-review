@@ -606,12 +606,20 @@ impl Review {
                 || !self.comment_placement_is_loading())
     }
 
-    /// The comments of the shown file are drawn, the comparison's column too.
+    /// The comparison's column of the shown file and its comments are loaded.
+    /// The PR's comments are waited for once before the files, not here.
     #[cfg(feature = "capture")]
     pub(crate) fn capture_file_settled(&self) -> bool {
-        self.capture_comments_settled()
-            && self.comments.historical_task.is_none()
-            && !self.comparison_is_loading()
+        let catching_up = match &self.state {
+            State::Ready(ready) => {
+                self.timeline.is_some()
+                    && ready
+                        .selected
+                        .is_some_and(|i| ready.catchup_pending.contains(&i))
+            }
+            _ => false,
+        };
+        !catching_up && self.comments.historical_task.is_none() && !self.comparison_is_loading()
     }
 
     #[cfg(any(feature = "capture", test))]
