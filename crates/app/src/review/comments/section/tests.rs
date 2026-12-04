@@ -1128,6 +1128,83 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
 }
 
 #[gpui::test]
+fn historical_reveal_survives_a_mode_switch_and_pinned_reload(cx: &mut TestAppContext) {
+    use super::super::ColumnSide;
+    use crate::diff_mode::DiffMode;
+
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+
+    let old = Text::new(b"context\nanchor\nkeep\ntrailing\n".to_vec());
+    let new = Text::new(b"context\nafter\nkeep\ntrailing\n".to_vec());
+    let previous = Arc::new(PreviousDiff {
+        head: fixture.commented.clone(),
+        layout: Layout::whole(b"file.txt", &old, &new),
+        old,
+        new,
+    });
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comparison.fixture.pinned = Some((fixture.commented.clone(), Some(previous)));
+            review.pin_version(&fixture.commented, cx);
+            review.cycle_compare_from(cx);
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert_eq!(review.target(0, cx).unwrap().side, ColumnSide::Historical);
+            review.open_thread(0, cx);
+            review.finish_comment_reveal(cx);
+            assert!(!review.comments.reveal.as_ref().unwrap().pending);
+
+            review.set_mode(DiffMode::Split, cx);
+            review.sync_comparison(cx);
+            assert!(!review.has_comparison_request());
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            assert!(matches!(ready.files.get(&0), Some(FileState::Loading)));
+            review.finish_comment_reveal(cx);
+            assert_eq!(review.comments.reveal.as_ref().unwrap().thread.id, "buried");
+            assert!(!review.in_comment_section());
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert_eq!(review.target(0, cx).unwrap().side, ColumnSide::Historical);
+            review.comparison.fixture.pinned = None;
+            // Return to Pinned in one update so the comparison has to load from git.
+            for _ in 0..3 {
+                review.cycle_compare_from(cx);
+            }
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            assert!(matches!(ready.files.get(&0), Some(FileState::Shown { .. })));
+            assert!(review.has_comparison_request());
+            assert!(review.comment_comparison().is_none());
+            review.finish_comment_reveal(cx);
+            assert_eq!(review.comments.reveal.as_ref().unwrap().thread.id, "buried");
+            assert!(!review.in_comment_section());
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert_eq!(review.target(0, cx).unwrap().side, ColumnSide::Historical);
+        let reveal = review.comments.reveal.as_ref().unwrap();
+        assert_eq!(reveal.thread.id, "buried");
+        assert!(!reveal.pending);
+        assert!(!review.in_comment_section());
+    });
+    assert!(cx.debug_bounds("comment-inline-buried").is_some());
+}
+
+#[gpui::test]
 fn disappearing_historical_column_opens_the_comment_section(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));

@@ -779,6 +779,14 @@ impl Review {
             if target.side == ColumnSide::Historical
                 && !destination.is_some_and(|destination| destination.target == target)
             {
+                // A mode switch or a pinned reload can temporarily hide the historical column.
+                if matches!(
+                    ready.files.get(&target.file),
+                    None | Some(FileState::Loading)
+                ) || self.has_comparison_request()
+                {
+                    return;
+                }
                 if self.timeline.is_some() {
                     self.open_comment_section(thread.clone(), cx);
                 } else {
