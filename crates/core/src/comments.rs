@@ -14,7 +14,7 @@ use crate::proc::{Command, Runner, command_failure, redact};
 use crate::repo::{Git, Repo};
 use crate::session::{FileView, load_file};
 use crate::space::Commit;
-use crate::timeline::{Timeline, TimelineEntry};
+use crate::timeline::{CommitState, Timeline, TimelineEntry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -521,7 +521,11 @@ pub fn place_with_anchors(
                     });
                     let available = match entry {
                         Some(TimelineEntry::Base { .. }) => true,
-                        Some(TimelineEntry::Commit(commit)) if commit.available => true,
+                        Some(TimelineEntry::Commit(commit))
+                            if commit.state == CommitState::Current && commit.available =>
+                        {
+                            true
+                        }
                         _ => review
                             .repo
                             .rev_parse(review.runner, review.git, oid)

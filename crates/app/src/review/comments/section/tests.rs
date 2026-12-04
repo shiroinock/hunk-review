@@ -1028,3 +1028,146 @@ fn missing_timeline_disables_buried_actions_and_clears_a_pending_reveal(cx: &mut
     click(cx, "comment-thread-0");
     assert!(cx.debug_bounds("since-comment").is_some());
 }
+
+#[test]
+fn a_slow_comment_page_does_not_hold_the_attempted_lock() {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new();
+    let gh = &fixture.session.gh.program;
+    fs::write(
+        gh,
+        r#"#!/bin/sh
+set -eu
+root="${0%/*}/.."
+: > "$root/started"
+while [ ! -f "$root/release" ]; do :; done
+while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$root/comments.json"
+"#,
+    )
+    .unwrap();
+    let root = &fixture.temp.0;
+    let opened = fixture.opened.clone();
+    let session = fixture.session.clone();
+    let reading = std::thread::spawn(move || {
+        let sink = comments::GhSink {
+            runner: &session.runner,
+            gh: &session.gh,
+        };
+        super::super::fetch_review_comments(&sink, &opened, &session)
+    });
+    let start = Instant::now();
+    while !root.join("started").is_file() && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let started = root.join("started").is_file();
+    let (send, receive) = mpsc::channel();
+    let opened = fixture.opened.clone();
+    let attempt = std::thread::spawn(move || {
+        opened.with_attempted(|_| ());
+        send.send(()).unwrap();
+    });
+    let available_during_read = receive.recv_timeout(Duration::from_secs(2)).is_ok();
+    fs::write(root.join("release"), "").unwrap();
+    assert!(reading.join().unwrap().is_ok());
+    attempt.join().unwrap();
+    assert!(started);
+    assert!(available_during_read);
+}
+
+#[gpui::test]
+fn gone_comment_version_badges_follow_local_objects(cx: &mut TestAppContext) {
+    use hunk_review_core::timeline::{Commit, CommitState, TimelineEntry};
+
+    let fixture = Fixture::new();
+    let missing = "f".repeat(40);
+    fixture
+        .opened
+        .with_attempted(|attempted| attempted.insert(missing.clone()));
+    let page = fixture.temp.0.join("comments.json");
+    let text = fs::read_to_string(&page).unwrap().replace(
+        r#""originalCommit":null"#,
+        &format!(r#""originalCommit":{{"oid":"{missing}"}}"#),
+    );
+    fs::write(page, text).unwrap();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let kept = review.threads()[1].commit.clone().unwrap();
+            assert_eq!(review.comment_version_available(&kept), Some(true));
+            assert_eq!(review.comment_version_available(&missing), Some(false));
+            let entry = |sha, available| {
+                TimelineEntry::Commit(Commit {
+                    sha,
+                    subject: String::new(),
+                    state: CommitState::Gone,
+                    viewed: 1,
+                    available,
+                    rebased_onto_main: false,
+                })
+            };
+            review.comparison.fixture.entries =
+                Some(vec![entry(kept, false), entry(missing, true)]);
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("timeline-version-kept-0").is_some());
+    assert!(cx.debug_bounds("timeline-version-unavailable-1").is_some());
+}
+
+#[gpui::test]
+fn resolved_threads_are_only_openable_from_the_timeline(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let page = fixture.temp.0.join("comments.json");
+    let text = fs::read_to_string(&page)
+        .unwrap()
+        .replace(r#""isResolved":false"#, r#""isResolved":true"#);
+    fs::write(page, text).unwrap();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comments-buried-pill").is_none());
+    assert!(cx.debug_bounds("status-open-buried").is_none());
+    assert!(cx.debug_bounds("comment-thread-0").is_none());
+    cx.simulate_keystrokes("o");
+    cx.run_until_parked();
+    assert!(!cx.update(|_, cx| review.read(cx).in_comment_section()));
+    click(cx, "timeline-comment-0");
+    assert!(cx.debug_bounds("since-comment").is_some());
+}
+
+#[gpui::test]
+fn unchanged_comment_reload_keeps_its_existing_placement(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    let anchors = cx.update(|_, cx| {
+        review
+            .read(cx)
+            .comments
+            .placed
+            .as_ref()
+            .unwrap()
+            .anchors
+            .clone()
+    });
+    cx.update(|_, cx| review.update(cx, |review, cx| fixture.apply_successful_reload(review, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let placed = review.read(cx).comments.placed.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&anchors, &placed.anchors));
+    });
+    assert!(cx.debug_bounds("comments-buried-pill").is_some());
+}

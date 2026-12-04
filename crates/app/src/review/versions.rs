@@ -534,7 +534,9 @@ impl Review {
                     let selector = format!("timeline-version-{index}");
                     let comment_row = TimelineRow::Commit(sha.clone());
                     let comments = self.timeline_comments(&comment_row, cx);
-                    let available = commit.available || comments.is_some();
+                    let available = self
+                        .comment_version_available(&sha)
+                        .unwrap_or(commit.available);
                     let version = row
                         .id(("timeline-version", index))
                         .debug_selector(move || selector.clone())
@@ -561,11 +563,21 @@ impl Review {
                                         .flex_wrap()
                                         .gap(px(space::S1))
                                         .children(gone.then(|| {
-                                            Badge::new(t(if available {
-                                                "review.version_kept"
-                                            } else {
-                                                "review.timeline_unavailable"
-                                            }))
+                                            div()
+                                                .id(("timeline-version-status", index))
+                                                .debug_selector(move || {
+                                                    let state = if available {
+                                                        "kept"
+                                                    } else {
+                                                        "unavailable"
+                                                    };
+                                                    format!("timeline-version-{state}-{index}")
+                                                })
+                                                .child(Badge::new(t(if available {
+                                                    "review.version_kept"
+                                                } else {
+                                                    "review.timeline_unavailable"
+                                                })))
                                         }))
                                         .children(commit.rebased_onto_main.then(|| {
                                             div()

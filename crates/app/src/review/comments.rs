@@ -8,7 +8,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Task, div, px,
 };
 use hunk_review_core::comments::{
-    self, AnchorBlobs, GhSink, Placement, Side, Thread, Threads, TimelineRow,
+    self, AnchorBlobs, GhSink, Placement, ReviewSink, Side, Thread, Threads, TimelineRow,
 };
 use hunk_review_core::i18n::{t, t_args, t_plural};
 use hunk_review_core::proc::redact;
@@ -27,6 +27,7 @@ pub(super) struct ReviewComments {
     read_generation: u64,
     read_task: Option<Task<()>>,
     threads: Option<Arc<Threads>>,
+    comment_versions: HashMap<String, bool>,
     read_failed: bool,
     placement_generation: u64,
     placement_task: Option<Task<()>>,
@@ -93,6 +94,34 @@ fn warn_comments(session: &Session, key: &str, error: &anyhow::Error) {
         key,
         &[("error", &format_args!("{error:#}"))],
     )));
+}
+
+fn fetch_review_comments(
+    sink: &dyn ReviewSink,
+    opened: &Opened,
+    session: &Session,
+) -> anyhow::Result<(Threads, HashMap<String, bool>)> {
+    let threads = sink.threads(&opened.pr)?;
+    let url = opened.pr.https_url();
+    let review = opened.interdiff(session, &url);
+    opened.with_attempted(|attempted| comments::retain_commits(&threads, &review, attempted));
+
+    let versions = threads
+        .threads
+        .iter()
+        .filter_map(|thread| thread.commit.as_deref())
+        .filter(|oid| hunk_review_core::pr::is_oid(oid))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .map(|oid| {
+            let available = opened
+                .repo
+                .rev_parse(&session.runner, &session.git, oid)
+                .is_some();
+            (oid.to_owned(), available)
+        })
+        .collect();
+    Ok((threads, versions))
 }
 
 fn place(
@@ -169,13 +198,11 @@ impl Review {
         self.cancel_comment_read();
         let generation = self.comments.read_generation;
         let task = cx.background_executor().spawn(async move {
-            let url = opened.pr.https_url();
-            let review = opened.interdiff(&session, &url);
             let sink = GhSink {
                 runner: &session.runner,
                 gh: &session.gh,
             };
-            opened.with_attempted(|attempted| comments::read(&sink, &opened.pr, &review, attempted))
+            fetch_review_comments(&sink, &opened, &session)
         });
         self.comments.read_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -185,11 +212,17 @@ impl Review {
                 }
                 this.comments.read_task = None;
                 match result {
-                    Ok(threads) => {
+                    Ok((threads, versions)) => {
                         this.comments.read_failed = false;
-                        this.refresh_comment_view(&threads, cx);
-                        this.invalidate_comment_placement();
-                        this.comments.threads = Some(Arc::new(threads));
+                        if this.comments.threads.as_deref() != Some(&threads) {
+                            this.refresh_comment_view(&threads, cx);
+                            this.invalidate_comment_placement();
+                            this.comments.threads = Some(Arc::new(threads));
+                        } else if this.comments.comment_versions != versions {
+                            // The same comments can become placeable after a retention retry.
+                            this.refresh_comment_placement();
+                        }
+                        this.comments.comment_versions = versions;
                     }
                     Err(error) => {
                         this.comments.read_failed = true;
@@ -200,6 +233,10 @@ impl Review {
                 cx.notify();
             });
         }));
+    }
+
+    pub(super) fn comment_version_available(&self, sha: &str) -> Option<bool> {
+        self.comments.comment_versions.get(sha).copied()
     }
 
     pub(super) fn invalidate_comment_placement(&mut self) {
@@ -397,7 +434,8 @@ impl Review {
         let mut targets = CommentTargets::default();
         for (index, thread) in self.threads().iter().enumerate() {
             let resolved = self.resolve_comment_target(index, ready, placed, cx);
-            if resolved.is_none()
+            if !thread.resolved
+                && resolved.is_none()
                 && let Some(files) = files_by_path.get(thread.path.as_bytes())
             {
                 for &file in files {
