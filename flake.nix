@@ -7,7 +7,7 @@
     # Only for lievre's fonts (fetched by hash from lievre-fonts' release). The Rust crate
     # lievre-gpui comes from Cargo.lock; keep this at the same commit as Cargo.toml.
     lievre = {
-      url = "github:shiroinock/lievre/a17f92bc159bf103f09be5100b69285fb4d2889c";
+      url = "github:shiroinock/lievre/ef61774bdec69512b8b53839346922af66299f27";
       inputs.nixpkgs.follows = "nixpkgs";
     };
   };
