@@ -473,7 +473,7 @@ impl Review {
 
     pub(super) fn comments_warning(&self, cx: &Context<Self>) -> Option<AnyElement> {
         (self.comments.read_failed
-            || self.comments.placement_failed.is_some()
+            || self.comments.placement_failed == Some(self.comments.retry_epoch)
             || (self.comments.historical_failed == Some(self.comments.retry_epoch)
                 && self.comment_comparison().is_some())
             || (self.comments.threads.is_some() && self.timeline_failed && self.timeline.is_none()))
@@ -585,15 +585,17 @@ impl Review {
                     }
                     None => None,
                 },
-                Some(FileState::Binary | FileState::Failed(_)) => return None,
                 _ => {
-                    let lines = placed.file_lines.get(&target.file)?;
+                    let lines = placed.file_lines.get(&target.file);
                     let end = match target.side {
-                        ColumnSide::Old => lines.old,
-                        ColumnSide::New => lines.new,
+                        ColumnSide::Old => lines.map(|lines| lines.old),
+                        ColumnSide::New => lines.map(|lines| lines.new),
                         ColumnSide::Historical => return None,
                     };
-                    if anchor.is_some_and(|anchor| anchor.range().start >= end) {
+                    if anchor
+                        .zip(end)
+                        .is_some_and(|(anchor, end)| anchor.range().start >= end)
+                    {
                         return None;
                     }
                     None
@@ -676,6 +678,7 @@ impl Review {
         }
         if let Some(target) = self.target(index, cx) {
             self.leave_comment_view(cx);
+            self.deferred_navigation = None;
             self.open_file(target.file, cx);
             self.comments.reveal = Some(Reveal {
                 thread,

@@ -974,6 +974,7 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
             review.open_thread(3, cx);
             let reveal = review.comments.reveal.as_ref().unwrap();
             assert!(reveal.pending && reveal.target.is_none());
+            assert!(review.comments_warning(cx).is_none());
         })
     });
     cx.run_until_parked();
@@ -1458,6 +1459,76 @@ fn explicitly_selecting_the_current_file_hunk_or_version_closes_the_section(
 }
 
 #[gpui::test]
+fn selecting_a_placed_thread_supersedes_deferred_hunk_navigation(cx: &mut TestAppContext) {
+    use super::super::super::keys::{Command, Direction};
+
+    let fixture = Fixture::with_second_file();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            ready.scanning = true;
+            review.reveal_hunk(0, 0, cx);
+            let next = Command::Hunk(Direction::Next);
+            review.run_command(next, cx);
+            assert_eq!(review.deferred_navigation, Some(next));
+
+            assert_eq!(review.target(3, cx).unwrap().file, 0);
+            review.open_thread(3, cx);
+            assert!(review.deferred_navigation.is_none());
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            ready.scanning = false;
+            review.resume_navigation(cx);
+            review.finish_comment_reveal(cx);
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            assert_eq!(ready.active_tab(), Some(TabId::Pr(0)));
+            assert!(!review.comments.reveal.as_ref().unwrap().pending);
+        });
+    });
+}
+
+#[gpui::test]
+fn matching_blob_is_not_buried_when_file_line_counts_are_unavailable(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert_eq!(review.target(3, cx).unwrap().file, 0);
+            let placed = review.comments.placed.as_mut().unwrap();
+            assert!(placed.file_lines.remove(&0).is_some());
+            for file in [
+                FileState::Loading,
+                FileState::Failed("load failed".into()),
+                FileState::Binary,
+            ] {
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                ready.files.insert(0, file);
+                review.invalidate_comment_targets();
+                let location = &review.comment_targets(cx).threads[3];
+                assert!(!location.buried);
+                let resolved = location.destination.unwrap();
+                assert_eq!(resolved.target.file, 0);
+                assert!(resolved.row.is_none());
+            }
+        })
+    });
+}
+
+#[gpui::test]
 fn unopened_file_anchors_agree_with_the_whole_loaded_diff(cx: &mut TestAppContext) {
     let fixture = Fixture::with_second_file();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
@@ -1737,13 +1808,29 @@ fn gone_comment_version_badges_follow_local_objects(cx: &mut TestAppContext) {
                 })
             };
             review.comparison.fixture.entries =
-                Some(vec![entry(kept, false), entry(missing, true)]);
+                Some(vec![entry(kept, false), entry(missing.clone(), false)]);
             cx.notify();
         })
     });
     draw(cx);
     assert!(cx.debug_bounds("timeline-version-kept-0").is_some());
     assert!(cx.debug_bounds("timeline-version-unavailable-1").is_some());
+
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let TimelineEntry::Commit(commit) =
+                &mut review.comparison.fixture.entries.as_mut().unwrap()[1]
+            else {
+                unreachable!()
+            };
+            commit.available = true;
+            assert_eq!(review.comment_version_available(&missing), Some(false));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("timeline-version-kept-1").is_some());
+    assert!(cx.debug_bounds("timeline-version-unavailable-1").is_none());
 }
 
 #[gpui::test]

@@ -538,9 +538,8 @@ impl Review {
                     let selector = format!("timeline-version-{index}");
                     let comment_row = TimelineRow::Commit(sha.clone());
                     let comments = self.timeline_comments(&comment_row, cx);
-                    let available = self
-                        .comment_version_available(&sha)
-                        .unwrap_or(commit.available);
+                    let available =
+                        commit.available || self.comment_version_available(&sha) == Some(true);
                     let version = row
                         .id(("timeline-version", index))
                         .debug_selector(move || selector.clone())
