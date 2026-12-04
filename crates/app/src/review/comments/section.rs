@@ -1,0 +1,693 @@
+use std::collections::HashMap;
+use std::ops::Range;
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, AppContext, AvailableSpace, Context, Entity, InteractiveElement, IntoElement,
+    ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
+    UniformListScrollHandle, canvas, div, point, px, size, uniform_list,
+};
+use hunk_review_core::comments::{self, Fallback, SinceStatus, Thread};
+use hunk_review_core::hunk::{Layout, Mode, Text};
+use hunk_review_core::i18n::t;
+use hunk_review_core::interdiff::PreviousVersion;
+use hunk_review_core::session::Opened;
+use hunk_review_core::timeline::Timeline;
+use lievre_gpui::core::diff::{FileDiff, Kind};
+use lievre_gpui::tokens::{space, text, weight};
+use lievre_gpui::ui::button::{Badge, Button, Size};
+use lievre_gpui::ui::code_view::{NUMBER_GAP, ROW};
+use lievre_gpui::ui::markdown::MarkdownText;
+use lievre_gpui::ui::split::SplitDiff;
+use lievre_gpui::ui::{ActiveTheme, hsla, mono};
+
+use super::super::versions::short_sha;
+use super::super::{Review, Session, State, file_diff};
+use super::warn_comments;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) struct Section {
+    thread: Thread,
+    now: String,
+    content: Option<SectionContent>,
+    _task: Option<Task<()>>,
+}
+
+struct SectionContent {
+    version: Option<String>,
+    view: SectionView,
+    history: History,
+}
+
+enum SectionView {
+    Diff(Entity<SplitDiff>),
+    Snippet {
+        rows: Rc<Fallback>,
+        right: Rc<Text>,
+        scroll: UniformListScrollHandle,
+    },
+}
+
+pub(super) struct History {
+    status: SinceStatus,
+    commits: Vec<Change>,
+    fallback: bool,
+}
+
+struct Change {
+    sha: String,
+    message: String,
+    time: Option<String>,
+}
+
+enum LoadedView {
+    Diff { version: String, diff: FileDiff },
+    Snippet { rows: Fallback, right: Text },
+}
+
+fn read_blob(
+    session: &Session,
+    opened: &Opened,
+    version: &str,
+    path: &str,
+) -> anyhow::Result<Text> {
+    let output = session.runner.run(
+        &session
+            .git
+            .local("git ls-tree", Some(&opened.repo.git_dir))
+            .args([
+                "ls-tree",
+                "-z",
+                "--full-tree",
+                version,
+                "--",
+                &format!(":(literal){path}"),
+            ]),
+    )?;
+    let entry = String::from_utf8_lossy(&output);
+    let mut fields = entry
+        .split('\t')
+        .next()
+        .unwrap_or_default()
+        .split_whitespace();
+    let bytes = match (fields.next(), fields.next(), fields.next()) {
+        (Some(_), Some("blob"), Some(oid)) => {
+            opened
+                .repo
+                .content(&session.runner, &session.git, oid, Mode(0o100644))?
+        }
+        _ => Vec::new(),
+    };
+    let text = Text::new(bytes);
+    Ok(if text.is_binary() {
+        Text::new(Vec::new())
+    } else {
+        text
+    })
+}
+
+fn fetch_section(
+    session: &Session,
+    opened: &Opened,
+    timeline: &Timeline,
+    thread: &Thread,
+) -> anyhow::Result<(LoadedView, History)> {
+    let url = opened.pr.https_url();
+    let review = opened.interdiff(session, &url);
+    let since = comments::since(thread, timeline, &review, &opened.info.base_ref_oid)?;
+    let mut history = History {
+        status: since.status,
+        commits: Vec::new(),
+        fallback: false,
+    };
+    if let Some(version) = since.anchor_version {
+        let previous = opened.with_attempted(|attempted| {
+            review.diff_from(thread.path.as_bytes(), &version, attempted)
+        })?;
+        let diff = match previous {
+            PreviousVersion::Available(previous) => {
+                Some(file_diff(&previous.layout, &previous.old, &previous.new))
+            }
+            PreviousVersion::NoBlob => {
+                let old = read_blob(session, opened, &version, &thread.path)?;
+                let new = read_blob(session, opened, opened.shown_head(), &thread.path)?;
+                // diff_from returns NoBlob for a deletion. Use the whole-file change
+                // only when one side is empty, as a real patch would.
+                (old.is_empty() || new.is_empty()).then(|| {
+                    file_diff(
+                        &Layout::whole(thread.path.as_bytes(), &old, &new),
+                        &old,
+                        &new,
+                    )
+                })
+            }
+            PreviousVersion::Unavailable => None,
+        };
+        if let Some(diff) = diff {
+            if !since.commits.is_empty() {
+                let mut env = hunk_review_core::repo::Git::local_env();
+                env.set.push(("TZ".into(), "UTC".into()));
+                let dates = session
+                    .runner
+                    .run(
+                        &session
+                            .git
+                            .local("git log", Some(&opened.repo.git_dir))
+                            .env(env)
+                            .args([
+                                "log",
+                                "--no-walk",
+                                "--no-show-signature",
+                                "--date=iso-strict-local",
+                                "--format=%H%x09%cd",
+                            ])
+                            .args(since.commits.iter().map(|commit| &commit.sha))
+                            .arg("--"),
+                    )
+                    .unwrap_or_else(|error| {
+                        warn_comments(session, &error);
+                        Vec::new()
+                    });
+                let dates = String::from_utf8_lossy(&dates);
+                let dates: HashMap<_, _> = dates
+                    .lines()
+                    .filter_map(|line| line.split_once('\t'))
+                    .collect();
+                history.commits = since
+                    .commits
+                    .into_iter()
+                    .map(|commit| Change {
+                        time: dates
+                            .get(commit.sha.as_str())
+                            .map(|time| (*time).to_owned()),
+                        sha: commit.sha,
+                        message: commit.subject,
+                    })
+                    .collect();
+                history
+                    .commits
+                    .sort_by(|a, b| (a.time.is_none(), &a.time).cmp(&(b.time.is_none(), &b.time)));
+            }
+            return Ok((LoadedView::Diff { version, diff }, history));
+        }
+    }
+    let right = read_blob(session, opened, opened.shown_head(), &thread.path)?;
+    let rows = since
+        .fallback
+        .unwrap_or_else(|| comments::fallback_rows(thread, &right));
+    history.status = SinceStatus::CheckByComparing;
+    history.fallback = true;
+    Ok((LoadedView::Snippet { rows, right }, history))
+}
+
+impl Review {
+    pub(in crate::review) fn open_comment_section(
+        &mut self,
+        thread: Thread,
+        cx: &mut Context<Self>,
+    ) {
+        let (State::Ready(ready), Some(timeline)) = (&self.state, &self.timeline) else {
+            return;
+        };
+        let opened = ready.opened.clone();
+        let timeline = timeline.clone();
+        let session = self.session.clone();
+        let now = opened.shown_head().to_owned();
+        let generation = self.generation;
+        self.clear_all_hover(cx);
+        self.clear_note(cx);
+        self.deferred_navigation = None;
+        let request = thread.clone();
+        let task = cx.background_executor().spawn(async move {
+            fetch_section(&session, &opened, &timeline, &request).unwrap_or_else(|error| {
+                warn_comments(&session, &error);
+                let right = read_blob(&session, &opened, opened.shown_head(), &request.path)
+                    .unwrap_or_else(|_| Text::new(Vec::new()));
+                let rows = comments::fallback_rows(&request, &right);
+                (
+                    LoadedView::Snippet { rows, right },
+                    History {
+                        status: SinceStatus::CheckByComparing,
+                        commits: Vec::new(),
+                        fallback: true,
+                    },
+                )
+            })
+        });
+        let id = thread.id.clone();
+        self.comments.section = Some(Section {
+            thread,
+            now,
+            content: None,
+            _task: Some(cx.spawn(async move |this, cx| {
+                let (loaded, history) = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return;
+                    }
+                    if let Some(section) = this
+                        .comments
+                        .section
+                        .as_mut()
+                        .filter(|section| section.thread.id == id)
+                    {
+                        section.show(loaded, history, cx);
+                        cx.notify();
+                    }
+                });
+            })),
+        });
+        cx.notify();
+    }
+
+    pub(in crate::review) fn leave_comment_view(&mut self, cx: &mut Context<Self>) {
+        if self.comments.section.take().is_some() | self.comments.reveal.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::review) fn in_comment_section(&self) -> bool {
+        self.comments.section.is_some()
+    }
+
+    pub(in crate::review) fn back_from_comment(&mut self, cx: &mut Context<Self>) {
+        if self.comments.section.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(in crate::review) fn comment_section(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        Some(self.comments.section.as_ref()?.element(cx))
+    }
+}
+
+impl Section {
+    fn show(&mut self, loaded: LoadedView, history: History, cx: &mut Context<Review>) {
+        let (version, view) = match loaded {
+            LoadedView::Diff { version, diff } => {
+                let row = self
+                    .thread
+                    .anchor
+                    .as_ref()
+                    .and_then(|anchor| diff.row_of_old(anchor.end))
+                    .unwrap_or(0);
+                let view = cx.new(|cx| {
+                    let mut view = SplitDiff::new(diff, cx);
+                    view.show_hunks(false, cx);
+                    view.scroll_to_line(row, cx);
+                    view
+                });
+                (Some(version), SectionView::Diff(view))
+            }
+            LoadedView::Snippet { rows, right } => {
+                let scroll = UniformListScrollHandle::new();
+                let (start, _) = snippet_offsets(&rows);
+                scroll.scroll_to_item_strict(start, ScrollStrategy::Top);
+                (
+                    None,
+                    SectionView::Snippet {
+                        rows: Rc::new(rows),
+                        right: Rc::new(right),
+                        scroll,
+                    },
+                )
+            }
+        };
+        self.content = Some(SectionContent {
+            version,
+            view,
+            history,
+        });
+    }
+
+    fn element(&self, cx: &Context<Review>) -> AnyElement {
+        let p = *cx.palette();
+        let fallback = self
+            .content
+            .as_ref()
+            .is_some_and(|content| content.history.fallback);
+        let version = self
+            .content
+            .as_ref()
+            .and_then(|content| content.version.as_deref())
+            .or(self.thread.commit.as_deref());
+        let banner = div()
+            .id("since-comment")
+            .debug_selector(|| "since-comment".into())
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .px(px(space::S3))
+            .py(px(space::S2))
+            .bg(hsla(p.surface_raised))
+            .child(t("comments.since"))
+            .child(
+                div()
+                    .id("comments-back-control")
+                    .debug_selector(|| "comments-back-control".into())
+                    .child(
+                        Button::new("comments-back", t("comments.back"))
+                            .size(Size::Sm)
+                            .on_click(cx.listener(|this, _, _, cx| this.back_from_comment(cx))),
+                    ),
+            );
+        let heading = |id: &'static str, sha: &str, label: &'static str, color| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap(px(space::S1))
+                .overflow_hidden()
+                .px(px(space::S2))
+                .py(px(space::S1))
+                .text_size(px(text::SM))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(hsla(color))
+                        .child(sha.to_owned()),
+                )
+                .child(div().truncate().child(t(label)))
+        };
+        let root = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2))
+            .child(banner)
+            .children(fallback.then(|| {
+                div()
+                    .id("comment-fallback")
+                    .debug_selector(|| "comment-fallback".into())
+                    .px(px(space::S3))
+                    .py(px(space::S2))
+                    .bg(hsla(p.warning_soft))
+                    .text_color(hsla(p.warning))
+                    .child(t("comments.version_unavailable"))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .child(heading(
+                        "commented-version",
+                        version
+                            .map(short_sha)
+                            .unwrap_or_else(|| t("comments.unknown_sha")),
+                        if fallback {
+                            "comments.snippet"
+                        } else {
+                            "comments.commented_version"
+                        },
+                        p.info,
+                    ))
+                    .child(heading(
+                        "comment-now",
+                        short_sha(&self.now),
+                        if fallback {
+                            "comments.full_file"
+                        } else {
+                            "comments.now"
+                        },
+                        p.text,
+                    )),
+            );
+        let Some(content) = &self.content else {
+            return root.child("…").into_any_element();
+        };
+        let diff = match &content.view {
+            SectionView::Diff(view) => section_diff(
+                view,
+                self.thread.anchor.as_ref().map(|anchor| anchor.range()),
+                cx,
+            ),
+            SectionView::Snippet {
+                rows,
+                right,
+                scroll,
+            } => snippet_view(rows, right, scroll, cx),
+        };
+        root.child(div().flex_1().min_h_0().child(diff))
+            .child(thread_panel(&self.thread, Some(&content.history), cx))
+            .into_any_element()
+    }
+}
+
+fn section_diff(
+    view: &Entity<SplitDiff>,
+    anchor: Option<Range<u32>>,
+    cx: &Context<Review>,
+) -> AnyElement {
+    let p = *cx.palette();
+    let diff = view.clone();
+    let numbers = canvas(
+        move |_, window, cx| {
+            let view = diff.read(cx);
+            let (bounds, offset) = {
+                let scroll = view.scroll.0.borrow();
+                (scroll.base_handle.bounds(), scroll.base_handle.offset().y)
+            };
+            let top = (-f32::from(offset) / ROW).floor().max(0.0) as usize;
+            let visible = (f32::from(bounds.size.height) / ROW).ceil() as usize + 1;
+            let width = px(view.number_width());
+            let visible_numbers: Vec<_> = (top..(top + visible).min(view.row_count()))
+                .filter_map(|i| {
+                    let row = &view.diff().rows[view.rows()[i].left?];
+                    Some((i, row.old?, row.kind))
+                })
+                .collect();
+            let mut cells = Vec::new();
+            for (i, number, kind) in visible_numbers {
+                let anchored = anchor
+                    .as_ref()
+                    .is_some_and(|range| range.contains(&(number - 1)));
+                let mut cell = div()
+                    .id(("comment-old-number", i))
+                    .debug_selector(move || format!("comment-old-number-{number}"))
+                    .w(width)
+                    .h(px(ROW))
+                    .pr(px(NUMBER_GAP))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .font(mono(weight::REGULAR))
+                    .text_size(px(text::MONO_MIN))
+                    .bg(hsla(if anchored {
+                        p.info_soft
+                    } else if kind == Kind::Del {
+                        p.danger_soft
+                    } else {
+                        p.surface_raised
+                    }))
+                    .text_color(hsla(p.info))
+                    .child(number.to_string())
+                    .into_any_element();
+                cell.prepaint_as_root(
+                    point(
+                        bounds.origin.x + px(NUMBER_GAP),
+                        bounds.origin.y + offset + px(ROW * i as f32),
+                    ),
+                    size(
+                        AvailableSpace::Definite(width),
+                        AvailableSpace::Definite(px(ROW)),
+                    ),
+                    window,
+                    cx,
+                );
+                cells.push(cell);
+            }
+            cells
+        },
+        |_, mut cells, window, cx| {
+            for cell in &mut cells {
+                cell.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full();
+    div()
+        .relative()
+        .size_full()
+        .overflow_hidden()
+        .child(view.clone())
+        .child(numbers)
+        .into_any_element()
+}
+
+fn snippet_offsets(rows: &Fallback) -> (usize, usize) {
+    (
+        rows.right_line.saturating_sub(rows.rows.len()),
+        rows.rows.len().saturating_sub(rows.right_line),
+    )
+}
+
+fn snippet_view(
+    rows: &Rc<Fallback>,
+    right: &Rc<Text>,
+    scroll: &UniformListScrollHandle,
+    cx: &Context<Review>,
+) -> AnyElement {
+    let p = *cx.palette();
+    let (left_start, right_start) = snippet_offsets(rows);
+    let count = (left_start + rows.rows.len()).max(right_start + right.len());
+    let rows = rows.clone();
+    let right = right.clone();
+    uniform_list("comment-snippet-lines", count, move |range, _, _| {
+        let cell = |line: Option<(Option<u32>, String)>, left| {
+            let cell = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .overflow_hidden();
+            match line {
+                Some((number, content)) => cell
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(52.0))
+                            .pr(px(NUMBER_GAP))
+                            .text_right()
+                            .text_color(hsla(if left { p.info } else { p.muted }))
+                            .child(number.map(|number| number.to_string()).unwrap_or_default()),
+                    )
+                    .child(div().whitespace_nowrap().child(content)),
+                None => cell.bg(hsla(p.diff_filler)),
+            }
+        };
+        range
+            .map(|index| {
+                let left = index
+                    .checked_sub(left_start)
+                    .and_then(|row| rows.rows.get(row))
+                    .map(|row| (row.new.or(row.old), row.text.clone()));
+                let new = index
+                    .checked_sub(right_start)
+                    .filter(|row| *row < right.len())
+                    .map(|row| (Some(row as u32 + 1), right.line(row)));
+                div()
+                    .id(("comment-snippet-line", index))
+                    .flex()
+                    .w_full()
+                    .h(px(ROW))
+                    .font(mono(weight::REGULAR))
+                    .text_size(px(text::MONO_MIN))
+                    .child(cell(left, true))
+                    .child(div().w(px(1.0)).h_full().bg(hsla(p.border)))
+                    .child(cell(new, false))
+            })
+            .collect::<Vec<_>>()
+    })
+    .track_scroll(scroll)
+    .size_full()
+    .into_any_element()
+}
+
+pub(super) fn thread_panel(
+    thread: &Thread,
+    history: Option<&History>,
+    cx: &Context<Review>,
+) -> AnyElement {
+    let p = cx.palette();
+    let change = |(index, item): (usize, &Change)| {
+        div()
+            .id(("comment-change", index))
+            .debug_selector(move || format!("comment-change-{index}"))
+            .flex_none()
+            .text_color(hsla(p.info))
+            .child(hunk_review_core::i18n::t_args(
+                "comments.changed_in",
+                &[("sha", &short_sha(&item.sha)), ("message", &item.message)],
+            ))
+    };
+    let mut changes = history
+        .into_iter()
+        .flat_map(|history| &history.commits)
+        .enumerate()
+        .peekable();
+    let mut entries = Vec::new();
+    for (index, comment) in thread.comments.iter().enumerate() {
+        while index > 0
+            && changes.peek().is_some_and(|(_, item)| {
+                // GitHub timestamps use UTC. Git's normalized timestamp has the same
+                // calendar prefix and second precision.
+                item.time
+                    .as_deref()
+                    .and_then(|time| time.get(..19))
+                    .zip(comment.created_at.get(..19))
+                    .is_some_and(|(a, b)| a <= b)
+            })
+        {
+            entries.extend(changes.next().map(|item| change(item).into_any_element()));
+        }
+        entries.push(
+            div()
+                .id(("comment-message", index))
+                .debug_selector(move || format!("comment-message-{index}"))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2))
+                        .child(
+                            comment
+                                .author
+                                .as_deref()
+                                .unwrap_or_else(|| t("comments.ghost"))
+                                .to_owned(),
+                        )
+                        .child(
+                            div()
+                                .text_color(hsla(p.muted))
+                                .child(comment.created_at.clone()),
+                        ),
+                )
+                .child(MarkdownText::new(&comment.body))
+                .into_any_element(),
+        );
+        if index == 0 && history.is_some_and(|history| history.fallback) {
+            entries.push(
+                div()
+                    .flex_none()
+                    .text_color(hsla(p.muted))
+                    .child(t("comments.force_pushed"))
+                    .into_any_element(),
+            );
+        }
+    }
+    entries.extend(changes.map(|item| change(item).into_any_element()));
+    div()
+        .id("comment-thread-panel")
+        .debug_selector(|| "comment-thread-panel".into())
+        .max_h(px(184.0))
+        .flex_none()
+        .overflow_y_scroll()
+        .p(px(space::S3))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2))
+        .bg(hsla(p.surface))
+        .border_t_1()
+        .border_color(hsla(p.border))
+        .children(entries)
+        .children(history.map(|history| {
+            div()
+                .id("comment-since-status")
+                .debug_selector(|| "comment-since-status".into())
+                .self_start()
+                .child(Badge::new(t(history.status.message_key())))
+        }))
+        .into_any_element()
+}

@@ -7,6 +7,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Task, div, px,
 };
 use hunk_review_core::catchup::{self, HunkState};
+use hunk_review_core::comments::TimelineRow;
 use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::proc::redact;
 use hunk_review_core::session::{FileView, Opened};
@@ -127,6 +128,7 @@ impl Review {
                         warn("review.timeline_error", &error);
                     }
                 }
+                this.invalidate_comment_placement();
                 this.start_catchup(cx);
                 cx.notify();
             });
@@ -327,6 +329,8 @@ impl Review {
     }
 
     pub(super) fn show_version(&mut self, opened: Arc<Opened>, cx: &mut Context<Self>) {
+        self.leave_comment_view(cx);
+        self.invalidate_comment_placement();
         self.clear_all_hover(cx);
         self.clear_note(cx);
         let State::Ready(ready) = &mut self.state else {
@@ -490,17 +494,20 @@ impl Review {
                         let TimelineEntry::Base { merge_base } = entry else {
                             unreachable!()
                         };
-                        return row
+                        let comment_row = TimelineRow::Commit(merge_base.clone());
+                        let comments = self.timeline_comments(&comment_row, cx);
+                        let version = row
                             .id("timeline-base")
                             .debug_selector(|| "timeline-base".into())
-                            .child(t_args(
+                            .child(div().flex_1().min_w_0().truncate().child(t_args(
                                 "review.timeline_base",
                                 &[("sha", &short_sha(merge_base))],
-                            ))
+                            )))
                             .children(
                                 (self.pinned.as_ref() == Some(merge_base))
                                     .then(|| Badge::new(t("review.version_pinned"))),
                             )
+                            .children(self.timeline_comment_count(&comment_row, cx))
                             .on_click(cx.listener({
                                 let sha = merge_base.clone();
                                 move |this, event: &gpui::ClickEvent, _, cx| {
@@ -510,6 +517,7 @@ impl Review {
                                 }
                             }))
                             .into_any_element();
+                        return div().child(version).children(comments).into_any_element();
                     };
                     let sha = commit.sha.clone();
                     let gone = commit.state == CommitState::Gone;
@@ -517,7 +525,11 @@ impl Review {
                     let count = commit.viewed;
                     let label = format!("{} {}", short_sha(&sha), commit.subject);
                     let selector = format!("timeline-version-{index}");
-                    row.id(("timeline-version", index))
+                    let comment_row = TimelineRow::Commit(sha.clone());
+                    let comments = self.timeline_comments(&comment_row, cx);
+                    let available = commit.available || comments.is_some();
+                    let version = row
+                        .id(("timeline-version", index))
                         .debug_selector(move || selector.clone())
                         .role(gpui::Role::Button)
                         .cursor_pointer()
@@ -542,7 +554,7 @@ impl Review {
                                         .flex_wrap()
                                         .gap(px(space::S1))
                                         .children(gone.then(|| {
-                                            Badge::new(t(if commit.available {
+                                            Badge::new(t(if available {
                                                 "review.version_kept"
                                             } else {
                                                 "review.timeline_unavailable"
@@ -583,6 +595,7 @@ impl Review {
                                 .flex_none()
                                 .child(t_args("review.timeline_viewed", &[("count", &count)]))
                         }))
+                        .children(self.timeline_comment_count(&comment_row, cx))
                         .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
                             if this.generation == generation {
                                 if event.modifiers().shift {
@@ -592,8 +605,10 @@ impl Review {
                                 }
                             }
                         }))
-                        .into_any_element()
+                        .into_any_element();
+                    div().child(version).children(comments).into_any_element()
                 }))
+                .children(self.extra_comment_versions(cx))
         });
         Some(
             div()
@@ -607,15 +622,23 @@ impl Review {
     }
 
     pub(super) fn hunks_panel(&self, ready: &Ready, cx: &Context<Self>) -> Option<AnyElement> {
-        self.timeline.as_ref()?;
-        let marks = ready.marks.as_ref()?;
+        let threads = self.threads_group(cx);
+        if self.timeline.is_none() && threads.is_none() {
+            return None;
+        }
         let palette = *cx.palette();
         let generation = self.generation;
         let mut changed: Vec<gpui::AnyElement> = Vec::new();
         let mut never: Vec<gpui::AnyElement> = Vec::new();
         let mut notes: Vec<gpui::AnyElement> = Vec::new();
         let mut viewed = 0;
-        for (file, change) in ready.opened.files.iter().enumerate() {
+        for (file, change) in ready
+            .opened
+            .files
+            .iter()
+            .enumerate()
+            .filter(|_| ready.marks.is_some())
+        {
             let path = change.path();
             let states = ready.catchup.get(&file);
             if matches!(states, Some(FileCatchup::CannotClassify)) {
@@ -645,7 +668,12 @@ impl Review {
             let Some(spans) = ready.progress[file].hunks.spans() else {
                 continue;
             };
-            if states.is_none() && marks.has_path(&path) {
+            if states.is_none()
+                && ready
+                    .marks
+                    .as_ref()
+                    .is_some_and(|marks| marks.has_path(&path))
+            {
                 continue;
             }
             for (hunk, span) in spans.iter().enumerate() {
@@ -756,7 +784,8 @@ impl Review {
                         .overflow_y_scroll()
                         .children(group("catchup-changed", "review.hunks_changed", changed))
                         .children(group("catchup-never", "review.hunks_never", never))
-                        .children(group("catchup-notes", "review.hunks_notes", notes)),
+                        .children(group("catchup-notes", "review.hunks_notes", notes))
+                        .children(threads),
                 )
                 .into_any_element(),
         )

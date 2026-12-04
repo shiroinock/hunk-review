@@ -44,6 +44,7 @@ use crate::review_progress::{
 };
 use crate::scroll_anchor::ScrollAnchor;
 
+mod comments;
 mod comparison;
 mod definition;
 mod hover;
@@ -438,6 +439,7 @@ pub struct Review {
     catchup_task: Option<CatchupTask>,
     compare_from: CompareFrom,
     comparison: comparison::Comparison,
+    comments: comments::ReviewComments,
     pinned: Option<String>,
     cleanup_started: bool,
     worker: Option<Worker>,
@@ -584,6 +586,7 @@ impl Review {
             catchup_task: None,
             compare_from: CompareFrom::Last,
             comparison: comparison::Comparison::default(),
+            comments: comments::ReviewComments::default(),
             pinned: None,
             cleanup_started: false,
             worker: None,
@@ -765,6 +768,7 @@ impl Review {
                             catchup_pending: BTreeSet::new(),
                         }));
                         this.build_timeline(cx);
+                        this.read_comments(cx);
                         this.classify_hunks(None, cx);
                         this.start_lsp(cx);
                         if let Some(selected) = selected {
@@ -794,6 +798,7 @@ impl Review {
                             }
                         }
                         this.start_catchup(cx);
+                        this.read_comments(cx);
                     }
                     Err(e) => this.state = State::Failed(format!("{e:#}").into()),
                 }
@@ -873,6 +878,7 @@ impl Review {
         if !self.reloading {
             drop(self.catchup_task.take());
             self.reloading = true;
+            self.cancel_comment_read();
             self.cancel_version();
             self.version_error = None;
             self.reload_error = None;
@@ -918,6 +924,7 @@ impl Review {
 
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.leave_comment_view(cx);
         self.clear_comparison_feedback(cx);
         self.clear_note(cx);
         self.clear_all_hover(cx);
@@ -1340,8 +1347,10 @@ impl Review {
                             .flex()
                             .items_center()
                             .gap(px(space::S2))
-                            .child(self.compare_control(cx))
-                            .child(
+                            .children(
+                                (!self.in_comment_section()).then(|| self.compare_control(cx)),
+                            )
+                            .children((!self.in_comment_section()).then(|| {
                                 SegmentedControl::new(
                                     "diff-mode",
                                     t("review.diff_mode"),
@@ -1353,8 +1362,8 @@ impl Review {
                                     if let Some(&mode) = DiffMode::OPTIONS.get(index) {
                                         mode_view.update(cx, |this, cx| this.set_mode(mode, cx));
                                     }
-                                }),
-                            )
+                                })
+                            }))
                             .child(
                                 Button::new("reload", t("review.reload"))
                                     .disabled(self.reloading)
@@ -1473,11 +1482,14 @@ impl Review {
             .child(
                 div()
                     .flex_none()
+                    .flex()
+                    .flex_col()
                     .px(px(space::S4))
                     .py(px(space::S3))
                     .font(mono(weight::REGULAR))
                     .text_size(px(text::MONO_MIN))
-                    .child(total_label(ready.total())),
+                    .child(total_label(ready.total()))
+                    .children(self.comment_progress()),
             )
             .into_any_element()
     }
@@ -1529,6 +1541,9 @@ impl Review {
     }
 
     fn body(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
+        if let Some(section) = self.comment_section(cx) {
+            return section;
+        }
         if let Some(tab) = ready.selected_outside() {
             return tab.view.clone().into_any_element();
         }
@@ -1542,13 +1557,22 @@ impl Review {
                 .child(s)
                 .into_any_element()
         };
-        match ready.selected.and_then(|i| ready.files.get(&i)) {
+        let body = match ready.selected.and_then(|i| ready.files.get(&i)) {
             None if ready.opened.files.is_empty() => note(t("review.no_changes").into()),
             None | Some(FileState::Loading) => note("…".into()),
             Some(FileState::Binary) => note(t("review.binary").into()),
             Some(FileState::Failed(e)) => note(e.clone()),
             Some(FileState::Shown { view, .. }) => self.comparison_body(view, cx),
-        }
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2))
+            .children(self.buried_pill(cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .children(self.revealed_thread(cx))
+            .into_any_element()
     }
 }
 
@@ -1559,6 +1583,8 @@ fn file_name(path: &str) -> String {
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_comparison(cx);
+        self.sync_comment_placement(cx);
+        self.finish_comment_reveal(cx);
         let (focus, _) = self.focus.get_or_insert_with(|| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
@@ -1669,7 +1695,8 @@ impl Render for Review {
                                     .gap(px(space::S3))
                                     .p(px(space::S4))
                                     .child(header)
-                                    .child(tabs)
+                                    .children((!self.in_comment_section()).then_some(tabs))
+                                    .children(self.comments_warning(cx))
                                     .children(banner.map(|spec| self.banner_element(&spec, cx)))
                                     .child(
                                         div()

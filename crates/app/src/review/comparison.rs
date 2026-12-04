@@ -85,6 +85,25 @@ pub(super) struct ComparisonFixture {
 }
 
 impl Review {
+    pub(super) fn comment_comparison(&self) -> Option<(usize, &str)> {
+        let (at, _) = self.comparison.painted.as_ref()?;
+        let previous = self.comparison.previous.as_ref()?;
+        (at.generation == self.generation && at.view_generation == self.view_generation)
+            .then_some((at.file, previous.head.as_str()))
+    }
+
+    pub(super) fn comment_historical_row(&self, file: usize, line: u32) -> Option<usize> {
+        let (at, numbers) = self.comparison.painted.as_ref()?;
+        if self.comment_comparison()?.0 != file || at.file != file {
+            return None;
+        }
+        numbers
+            .old
+            .iter()
+            .position(|number| *number == Some(line))
+            .map(|row| numbers.start + row)
+    }
+
     pub(super) fn compare_control(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut options = vec![(CompareFrom::Last, t("review.compare_last"))];
         if let Some(sha) = &self.pinned {

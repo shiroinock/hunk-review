@@ -56,6 +56,7 @@ pub(super) enum Command {
     Move(Motion),
     Definition,
     Back,
+    OpenBuried,
     Hover,
     Mode,
     Compare,
@@ -97,6 +98,7 @@ pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Op
         (Named("space") | Character(" "), _, _) if state.pr => Some(Mark),
         (Character("v"), _, _) => Some(Mode),
         (Character("c"), _, _) if state.pr => Some(Compare),
+        (Character("o"), _, _) if state.pr => Some(OpenBuried),
         (Named("left"), _, _) => Some(Move(Motion::Left)),
         (Named("right"), _, _) => Some(Move(Motion::Right)),
         (Named("up"), _, _) => Some(Move(Motion::Up)),
@@ -555,6 +557,15 @@ impl Review {
     }
 
     pub(super) fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        if self.in_comment_section() {
+            match command {
+                Command::Back => self.back_from_comment(cx),
+                Command::Version(direction) => self.step_version(direction, cx),
+                Command::Tab(direction) => self.navigate(Command::Tab(direction), cx),
+                _ => {}
+            }
+            return;
+        }
         if self.deferred_navigation.take().is_some() {
             cx.notify();
         }
@@ -563,6 +574,7 @@ impl Review {
             Command::Definition => self.definition_at_caret(cx),
             Command::Hover => self.hover_at_caret(cx),
             Command::Back => self.go_back(cx),
+            Command::OpenBuried => self.open_buried(cx),
             Command::Version(direction) => self.step_version(direction, cx),
             Command::Mode => self.set_mode(
                 match self.mode {
@@ -594,6 +606,13 @@ impl Review {
 
     pub(super) fn comparison_hunk(&self, ready: &Ready, file: usize, cx: &App) -> usize {
         self.current_hunk(ready, file, cx).index().unwrap_or(0)
+    }
+
+    pub(super) fn comment_hunk(&self, ready: &Ready, file: usize, cx: &App) -> Option<usize> {
+        match self.current_hunk(ready, file, cx) {
+            HunkPosition::In(hunk) => Some(hunk),
+            _ => None,
+        }
     }
 
     fn navigate(&mut self, command: Command, cx: &mut Context<Self>) {

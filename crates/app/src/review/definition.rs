@@ -504,6 +504,7 @@ impl Review {
     }
 
     pub(super) fn select_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        self.leave_comment_view(cx);
         self.clear_note(cx);
         self.clear_all_hover(cx);
         self.deferred_navigation = None;
@@ -697,11 +698,26 @@ impl Review {
                 Tone::Danger,
             ));
         }
+        let active_tab = ready.active_tab();
+        let in_section = self.in_comment_section();
+        if !in_section && matches!(active_tab, Some(TabId::Pr(_))) {
+            bar = bar.end(
+                div()
+                    .id("status-open-buried")
+                    .debug_selector(|| "status-open-buried".into())
+                    .child(KeyHint::new("o", t("comments.open_buried"))),
+            );
+        }
         for (key, label) in status_hints(
-            ready.active_tab().as_ref(),
+            active_tab.as_ref().filter(|_| !in_section),
             self.worker.is_some() && historical.is_none(),
-            !self.history.is_empty(),
+            in_section || !self.history.is_empty(),
         ) {
+            let label = if key == Hint::Back && in_section {
+                t("comments.back")
+            } else {
+                label
+            };
             let hint = KeyHint::new(key_label(key), label);
             bar = match key {
                 Hint::Back => bar.end(
@@ -714,7 +730,13 @@ impl Review {
                         .tab_stop(true)
                         .cursor_pointer()
                         .child(hint)
-                        .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.in_comment_section() {
+                                this.back_from_comment(cx);
+                            } else {
+                                this.go_back(cx);
+                            }
+                        })),
                 ),
                 _ => bar.end(hint),
             };

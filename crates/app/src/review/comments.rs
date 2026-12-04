@@ -1,0 +1,699 @@
+use std::collections::{BTreeSet, HashSet};
+use std::sync::Arc;
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Task, div, px,
+};
+use hunk_review_core::comments::{self, GhSink, Placement, Side, Thread, Threads, TimelineRow};
+use hunk_review_core::i18n::{t, t_args};
+use hunk_review_core::proc::redact;
+use hunk_review_core::session::Opened;
+use lievre_gpui::tokens::{radius, space, text};
+use lievre_gpui::ui::button::Badge;
+use lievre_gpui::ui::{ActiveTheme, hsla};
+
+use super::versions::short_sha;
+use super::{DiffView, FileState, Review, Session, State, TabId};
+
+mod section;
+
+#[derive(Default)]
+pub(super) struct ReviewComments {
+    read_generation: u64,
+    read_task: Option<Task<()>>,
+    threads: Option<Arc<Threads>>,
+    unavailable: bool,
+    placement_generation: u64,
+    placement_task: Option<Task<()>>,
+    placed_for: Option<(u64, Option<(usize, String)>)>,
+    placed: Option<Placed>,
+    section: Option<section::Section>,
+    reveal: Option<Reveal>,
+}
+
+struct Placed {
+    placement: Placement,
+    locations: Vec<Vec<Target>>,
+    comparison: Option<(usize, String)>,
+}
+
+#[derive(Clone, Copy)]
+struct Target {
+    file: usize,
+    side: ColumnSide,
+}
+
+#[derive(Clone, Copy)]
+enum ColumnSide {
+    Old,
+    New,
+    Historical,
+}
+
+struct Reveal {
+    thread: Thread,
+    target: Target,
+    pending: bool,
+}
+
+fn author(thread: &Thread) -> &str {
+    thread
+        .comments
+        .first()
+        .and_then(|comment| comment.author.as_deref())
+        .unwrap_or_else(|| t("comments.ghost"))
+}
+
+fn warn_comments(session: &Session, error: &anyhow::Error) {
+    session.runner.warn(&redact(&t_args(
+        "comments.error",
+        &[("error", &format_args!("{error:#}"))],
+    )));
+}
+
+fn place(
+    threads: &Threads,
+    timeline: &hunk_review_core::timeline::Timeline,
+    opened: &Opened,
+    session: &super::Session,
+    comparison: Option<(usize, &str)>,
+) -> anyhow::Result<Placed> {
+    let paths: HashSet<_> = threads
+        .threads
+        .iter()
+        .map(|thread| thread.path.as_bytes())
+        .collect();
+    let mut columns = Vec::new();
+    let mut targets = Vec::new();
+    for (file, change) in opened.files.iter().enumerate() {
+        if change.binary {
+            continue;
+        }
+        let raw = &change.raw;
+        let mut add = |version, path, side| {
+            if paths.contains(path) {
+                columns.push((version, path));
+                targets.push(Target { file, side });
+            }
+        };
+        if raw.has_new() {
+            add(opened.shown_head(), raw.path(), ColumnSide::New);
+        }
+        if raw.has_old() {
+            add(&opened.merge_base, &raw.old_path, ColumnSide::Old);
+        }
+        if let Some((_, version)) = comparison.filter(|(index, _)| *index == file) {
+            add(version, raw.path(), ColumnSide::Historical);
+        }
+    }
+    let url = opened.pr.https_url();
+    let review = opened.interdiff(session, &url);
+    let placement = comments::place(
+        threads,
+        timeline,
+        &review,
+        &opened.info.base_ref_oid,
+        &columns,
+    )?;
+    let locations = placement
+        .threads
+        .iter()
+        .map(|thread| {
+            thread
+                .columns
+                .iter()
+                .zip(&targets)
+                .filter_map(|(matches, target)| matches.then_some(*target))
+                .collect()
+        })
+        .collect();
+    Ok(Placed {
+        placement,
+        locations,
+        comparison: comparison.map(|(file, version)| (file, version.to_owned())),
+    })
+}
+
+impl Review {
+    pub(super) fn cancel_comment_read(&mut self) {
+        self.comments.read_generation += 1;
+        self.comments.read_task = None;
+    }
+
+    pub(super) fn read_comments(&mut self, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let opened = ready.opened.clone();
+        let session = self.session.clone();
+        self.cancel_comment_read();
+        self.leave_comment_view(cx);
+        self.invalidate_comment_placement();
+        self.comments.threads = None;
+        self.comments.unavailable = false;
+        let generation = self.comments.read_generation;
+        let task = cx.background_executor().spawn(async move {
+            let url = opened.pr.https_url();
+            let review = opened.interdiff(&session, &url);
+            let sink = GhSink {
+                runner: &session.runner,
+                gh: &session.gh,
+            };
+            opened.with_attempted(|attempted| comments::read(&sink, &opened.pr, &review, attempted))
+        });
+        self.comments.read_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.comments.read_generation != generation {
+                    return;
+                }
+                this.comments.read_task = None;
+                match result {
+                    Ok(threads) => this.comments.threads = Some(Arc::new(threads)),
+                    Err(error) => {
+                        this.comments.unavailable = true;
+                        warn_comments(&this.session, &error);
+                    }
+                }
+                this.sync_comment_placement(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn invalidate_comment_placement(&mut self) {
+        self.comments.placement_generation += 1;
+        self.comments.placement_task = None;
+        self.comments.placed_for = None;
+        self.comments.placed = None;
+    }
+
+    pub(super) fn sync_comment_placement(&mut self, cx: &mut Context<Self>) {
+        let (State::Ready(ready), Some(threads), Some(timeline)) =
+            (&self.state, &self.comments.threads, &self.timeline)
+        else {
+            return;
+        };
+        let comparison = self
+            .comment_comparison()
+            .map(|(file, sha)| (file, sha.to_owned()));
+        let key = (self.generation, comparison);
+        if self.comments.placed_for.as_ref() == Some(&key) {
+            return;
+        }
+        self.comments.placement_generation += 1;
+        self.comments.placed_for = Some(key.clone());
+        let generation = self.comments.placement_generation;
+        let opened = ready.opened.clone();
+        let session = self.session.clone();
+        let threads = threads.clone();
+        let timeline = timeline.clone();
+        let task = cx.background_executor().spawn(async move {
+            place(
+                &threads,
+                &timeline,
+                &opened,
+                &session,
+                key.1.as_ref().map(|(file, sha)| (*file, sha.as_str())),
+            )
+        });
+        self.comments.placement_task = Some(cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.comments.placement_generation != generation {
+                    return;
+                }
+                this.comments.placement_task = None;
+                this.comments.unavailable = result.is_err();
+                match result {
+                    Ok(placed) => this.comments.placed = Some(placed),
+                    Err(error) => {
+                        this.comments.placed = None;
+                        warn_comments(&this.session, &error);
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn comments_warning(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        (self.comments.unavailable
+            || (self.comments.threads.is_some() && self.timeline_failed && self.timeline.is_none()))
+        .then(|| {
+            let p = cx.palette();
+            div()
+                .id("comments-unavailable")
+                .debug_selector(|| "comments-unavailable".into())
+                .px(px(space::S3))
+                .py(px(space::S2))
+                .bg(hsla(p.warning_soft))
+                .text_color(hsla(p.warning))
+                .child(t("comments.unavailable"))
+                .into_any_element()
+        })
+    }
+
+    fn threads(&self) -> &[Thread] {
+        self.comments
+            .threads
+            .as_ref()
+            .map_or(&[], |threads| &threads.threads)
+    }
+
+    fn target(&self, index: usize, cx: &App) -> Option<Target> {
+        let anchor = self.threads().get(index)?.anchor.as_ref()?;
+        let State::Ready(ready) = &self.state else {
+            return None;
+        };
+        let placed = self.comments.placed.as_ref()?;
+        let targets = placed.locations.get(index)?;
+        let comparison = placed
+            .comparison
+            .as_ref()
+            .map(|(file, sha)| (*file, sha.as_str()));
+        let matches = |target: Target| match ready.files.get(&target.file) {
+            Some(FileState::Shown { view, .. }) => {
+                self.anchor_row(view, target, anchor.end, cx).is_some()
+            }
+            Some(FileState::Binary | FileState::Failed(_)) => false,
+            _ => !matches!(target.side, ColumnSide::Historical),
+        };
+        let preferred = match anchor.side {
+            Side::Left => ColumnSide::Old,
+            Side::Right => ColumnSide::New,
+        };
+        targets
+            .iter()
+            .copied()
+            .filter(|target| {
+                !matches!(target.side, ColumnSide::Historical)
+                    || comparison == self.comment_comparison()
+            })
+            .filter(|target| matches(*target))
+            .min_by_key(|target| match (target.side, preferred) {
+                (ColumnSide::Old, ColumnSide::Old) | (ColumnSide::New, ColumnSide::New) => 0,
+                (ColumnSide::Historical, _) => 2,
+                _ => 1,
+            })
+    }
+
+    fn anchor_row(&self, view: &DiffView, target: Target, line: u32, cx: &App) -> Option<usize> {
+        match target.side {
+            ColumnSide::Old => view.diff(cx).row_of_old(line),
+            ColumnSide::New => view.diff(cx).row_of_new(line),
+            ColumnSide::Historical => self.comment_historical_row(target.file, line),
+        }
+    }
+
+    fn open_thread(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads().get(index).cloned() else {
+            return;
+        };
+        if let Some(target) = self.target(index, cx) {
+            self.open_file(target.file, cx);
+            self.comments.reveal = Some(Reveal {
+                thread,
+                target,
+                pending: true,
+            });
+            cx.notify();
+        } else {
+            self.open_comment_section(thread, cx);
+        }
+    }
+
+    pub(super) fn finish_comment_reveal(&mut self, cx: &mut Context<Self>) {
+        if self.in_comment_section() {
+            return;
+        }
+        let Some(reveal) = self
+            .comments
+            .reveal
+            .as_ref()
+            .filter(|reveal| reveal.pending)
+        else {
+            return;
+        };
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let target = reveal.target;
+        let thread = &reveal.thread;
+        let row = match ready.files.get(&target.file) {
+            None | Some(FileState::Loading) => return,
+            Some(FileState::Shown { view, .. }) => thread.anchor.as_ref().and_then(|anchor| {
+                let row = self.anchor_row(view, target, anchor.end, cx)?;
+                let drawn = view.drawn_row(row, cx)?;
+                view.scroll(cx)
+                    .scroll_to_item_strict(drawn, gpui::ScrollStrategy::Top);
+                Some(row)
+            }),
+            _ => None,
+        };
+        if row.is_some() {
+            if let Some(reveal) = &mut self.comments.reveal {
+                reveal.pending = false;
+            }
+        } else {
+            self.open_comment_section(thread.clone(), cx);
+        }
+    }
+
+    pub(super) fn revealed_thread(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let reveal = self
+            .comments
+            .reveal
+            .as_ref()
+            .filter(|reveal| !reveal.pending)?;
+        Some(section::thread_panel(&reveal.thread, None, cx))
+    }
+
+    fn buried_in_file(&self, cx: &App) -> Vec<usize> {
+        let State::Ready(ready) = &self.state else {
+            return Vec::new();
+        };
+        let Some(TabId::Pr(file)) = ready.active_tab() else {
+            return Vec::new();
+        };
+        if self.comments.placed.is_none() {
+            return Vec::new();
+        }
+        let change = &ready.opened.files[file].raw;
+        self.threads()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, thread)| {
+                let path = thread.path.as_bytes();
+                (self.target(index, cx).is_none()
+                    && (change.path() == path || change.old_path == path))
+                    .then_some(index)
+            })
+            .collect()
+    }
+
+    pub(super) fn open_buried(&mut self, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let Some(TabId::Pr(file)) = ready.active_tab() else {
+            return;
+        };
+        let buried = self.buried_in_file(cx);
+        let hunk = self
+            .comment_hunk(ready, file, cx)
+            .and_then(|hunk| ready.progress[file].hunks.spans()?.get(hunk));
+        let preferred = hunk.and_then(|hunk| {
+            buried.iter().find(|&&index| {
+                let Some(anchor) = &self.threads()[index].anchor else {
+                    return false;
+                };
+                let (start, len) = match anchor.side {
+                    Side::Left => (hunk.old_start, hunk.old_len),
+                    Side::Right => (hunk.new_start, hunk.new_len),
+                };
+                let start = start.saturating_sub(1);
+                let anchor = anchor.range();
+                len > 0 && start < anchor.end && anchor.start < start.saturating_add(len)
+            })
+        });
+        if let Some(&index) = preferred.or_else(|| buried.first()) {
+            self.open_thread(index, cx);
+        }
+    }
+
+    pub(super) fn buried_pill(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let count = self.buried_in_file(cx).len();
+        (count > 0).then(|| {
+            let p = *cx.palette();
+            div()
+                .id("comments-buried-pill")
+                .debug_selector(|| "comments-buried-pill".into())
+                .role(gpui::Role::Button)
+                .cursor_pointer()
+                .flex_none()
+                .self_start()
+                .px(px(space::S3))
+                .py(px(space::S1))
+                .rounded_full()
+                .border_1()
+                .border_dashed()
+                .border_color(hsla(p.muted))
+                .hover(move |row| row.bg(hsla(p.frame_hover)))
+                .child(t_args("comments.buried_open", &[("count", &count)]))
+                .on_click(cx.listener(|this, _, _, cx| this.open_buried(cx)))
+                .into_any_element()
+        })
+    }
+
+    pub(super) fn comment_progress(&self) -> Option<gpui::Div> {
+        let placed = &self.comments.placed.as_ref()?.placement;
+        Some(div().child(t_args(
+            "comments.progress",
+            &[
+                ("resolved", &placed.resolved),
+                ("total", &(placed.resolved + placed.unresolved)),
+            ],
+        )))
+    }
+
+    fn timeline_indices<'a>(&'a self, row: &'a TimelineRow) -> impl Iterator<Item = usize> + 'a {
+        self.comments
+            .placed
+            .iter()
+            .flat_map(|placed| &placed.placement.threads)
+            .enumerate()
+            .filter_map(move |(index, thread)| (&thread.row == row).then_some(index))
+    }
+
+    pub(super) fn timeline_comment_count(
+        &self,
+        row: &TimelineRow,
+        cx: &Context<Self>,
+    ) -> Option<gpui::Div> {
+        let count = self.timeline_indices(row).count();
+        (count > 0).then(|| {
+            div()
+                .flex_none()
+                .text_color(hsla(cx.palette().muted))
+                .child(t_args("comments.timeline_count", &[("count", &count)]))
+        })
+    }
+
+    pub(super) fn timeline_comments(
+        &self,
+        row: &TimelineRow,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let indices: Vec<_> = self.timeline_indices(row).collect();
+        if indices.is_empty() {
+            return None;
+        }
+        let p = *cx.palette();
+        Some(
+            div()
+                .px(px(space::S4))
+                .pb(px(space::S1))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1))
+                .children(indices.into_iter().map(|index| {
+                    let thread = &self.threads()[index];
+                    let buried = self.target(index, cx).is_none();
+                    let first_line = thread
+                        .comments
+                        .first()
+                        .and_then(|comment| comment.body.lines().next())
+                        .unwrap_or_default();
+                    let replies = thread.comments.len().saturating_sub(1);
+                    self.thread_button("timeline-comment", index, cx)
+                        .px(px(space::S2))
+                        .rounded(px(radius::SM))
+                        .border_1()
+                        .border_color(hsla(p.border))
+                        .when(buried, |bubble| bubble.border_dashed())
+                        .when(thread.resolved, |bubble| bubble.opacity(0.65))
+                        .child(div().flex_none().child(author(thread).to_owned()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(first_line.to_owned()),
+                        )
+                        .children((replies > 0).then(|| {
+                            div()
+                                .id(("comment-replies", index))
+                                .debug_selector(move || format!("comment-replies-{index}"))
+                                .flex_none()
+                                .child(format!("+{replies}"))
+                        }))
+                        .children(thread.resolved.then(|| {
+                            div()
+                                .id(("comment-resolved", index))
+                                .debug_selector(move || format!("comment-resolved-{index}"))
+                                .child(Badge::new(t("comments.resolved")))
+                        }))
+                }))
+                .into_any_element(),
+        )
+    }
+
+    fn thread_button(
+        &self,
+        id: &'static str,
+        index: usize,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let thread_id = self.threads()[index].id.clone();
+        let generation = self.comments.read_generation;
+        let p = *cx.palette();
+        div()
+            .id((id, index))
+            .debug_selector(move || format!("{id}-{index}"))
+            .role(gpui::Role::Button)
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(space::S2))
+            .text_size(px(text::SM))
+            .hover(move |row| row.bg(hsla(p.frame_hover)))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.comments.read_generation == generation
+                    && this
+                        .threads()
+                        .get(index)
+                        .is_some_and(|thread| thread.id == thread_id)
+                {
+                    this.open_thread(index, cx);
+                }
+            }))
+    }
+
+    pub(super) fn extra_comment_versions(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let Some(placed) = &self.comments.placed else {
+            return Vec::new();
+        };
+        let mut kept = BTreeSet::new();
+        let mut unavailable = false;
+        for thread in &placed.placement.threads {
+            match &thread.row {
+                TimelineRow::Kept(sha) => {
+                    kept.insert(sha);
+                }
+                TimelineRow::Unavailable => unavailable = true,
+                _ => {}
+            }
+        }
+        let p = *cx.palette();
+        kept.into_iter()
+            .map(|sha| TimelineRow::Kept(sha.clone()))
+            .chain(unavailable.then_some(TimelineRow::Unavailable))
+            .enumerate()
+            .map(|(index, row)| {
+                let label = match &row {
+                    TimelineRow::Kept(sha) => short_sha(sha).to_owned(),
+                    _ => t("comments.version_unavailable").to_owned(),
+                };
+                div()
+                    .id(("comment-version", index))
+                    .debug_selector(move || format!("comment-version-{index}"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2))
+                            .px(px(space::S4))
+                            .py(px(space::S1))
+                            .text_size(px(text::SM))
+                            .child(
+                                div()
+                                    .size(px(9.0))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_dashed()
+                                    .border_color(hsla(p.muted)),
+                            )
+                            .child(div().flex_1().child(label))
+                            .children(
+                                matches!(row, TimelineRow::Kept(_))
+                                    .then(|| Badge::new(t("review.version_kept"))),
+                            )
+                            .children(self.timeline_comment_count(&row, cx)),
+                    )
+                    .children(self.timeline_comments(&row, cx))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    pub(super) fn threads_group(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let placed = &self.comments.placed.as_ref()?.placement;
+        if placed.unresolved + placed.resolved == 0 {
+            return None;
+        }
+        let p = cx.palette();
+        Some(
+            div()
+                .id("comment-threads")
+                .debug_selector(|| "comment-threads".into())
+                .child(
+                    div()
+                        .px(px(space::S4))
+                        .py(px(space::S1))
+                        .text_color(hsla(p.muted))
+                        .child(t_args("comments.threads", &[("count", &placed.unresolved)])),
+                )
+                .children(
+                    self.threads()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, thread)| !thread.resolved)
+                        .map(|(index, thread)| {
+                            let line = thread.anchor.as_ref().map(|anchor| {
+                                let range = anchor.range();
+                                if range.len() <= 1 {
+                                    format!("L{}", range.end)
+                                } else {
+                                    format!("L{}–{}", range.start + 1, range.end)
+                                }
+                            });
+                            self.thread_button("comment-thread", index, cx)
+                                .px(px(space::S4))
+                                .py(px(space::S1))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .child(thread.path.clone()),
+                                )
+                                .children(line.map(|line| div().flex_none().child(line)))
+                                .child(div().flex_none().child(author(thread).to_owned()))
+                                .children(self.target(index, cx).is_none().then(|| {
+                                    div()
+                                        .id(("comment-buried", index))
+                                        .debug_selector(move || format!("comment-buried-{index}"))
+                                        .child(Badge::new(t("comments.buried")))
+                                }))
+                        }),
+                )
+                .children((placed.resolved > 0).then(|| {
+                    div()
+                        .id("comments-resolved-hidden")
+                        .debug_selector(|| "comments-resolved-hidden".into())
+                        .px(px(space::S4))
+                        .py(px(space::S1))
+                        .text_color(hsla(p.muted))
+                        .child(t_args(
+                            "comments.resolved_hidden",
+                            &[("count", &placed.resolved)],
+                        ))
+                }))
+                .into_any_element(),
+        )
+    }
+}
