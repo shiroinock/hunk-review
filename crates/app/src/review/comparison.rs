@@ -105,7 +105,7 @@ impl Review {
             .map(|row| numbers.start + row)
     }
 
-    pub(super) fn comment_base_row(&self, file: usize, row: usize) -> Option<usize> {
+    pub(super) fn comment_base_row(&self, file: usize, row: usize) -> usize {
         match self.comparison.painted.as_ref() {
             Some((_, numbers))
                 if self
@@ -114,14 +114,14 @@ impl Review {
             {
                 let end = numbers.start + numbers.replaced_len;
                 if row < numbers.start {
-                    Some(row)
+                    row
                 } else if row >= end {
-                    Some(row - numbers.replaced_len + numbers.old.len())
+                    row - numbers.replaced_len + numbers.old.len()
                 } else {
-                    None
+                    numbers.start
                 }
             }
-            _ => Some(row),
+            _ => row,
         }
     }
 

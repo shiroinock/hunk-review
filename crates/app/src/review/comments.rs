@@ -8,7 +8,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Task, div, px,
 };
 use hunk_review_core::comments::{
-    self, AnchorBlobs, GhSink, Placement, ReviewSink, Side, Thread, Threads, TimelineRow,
+    self, AnchorBlobs, CommentAnchor, GhSink, Placement, ReviewSink, Side, Thread, Threads,
+    TimelineRow,
 };
 use hunk_review_core::i18n::{t, t_args, t_plural};
 use hunk_review_core::proc::redact;
@@ -40,6 +41,7 @@ pub(super) struct ReviewComments {
     comparison_column: Option<(usize, String)>,
     historical_matches: HashMap<usize, HashMap<String, Vec<bool>>>,
     targets: OnceCell<CommentTargets>,
+    last_buried: Option<String>,
     section: Option<section::Section>,
     reveal: Option<Reveal>,
 }
@@ -58,8 +60,13 @@ struct CommentFileLines {
 
 #[derive(Default)]
 struct CommentTargets {
-    threads: Vec<Option<ResolvedTarget>>,
+    threads: Vec<CommentTarget>,
     buried_by_file: HashMap<usize, Vec<usize>>,
+}
+
+struct CommentTarget {
+    destination: Option<ResolvedTarget>,
+    buried: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -93,6 +100,16 @@ fn author(thread: &Thread) -> &str {
         .first()
         .and_then(|comment| comment.author.as_deref())
         .unwrap_or_else(|| t("comments.ghost"))
+}
+
+fn comment_line_label(anchor: &CommentAnchor) -> String {
+    let range = anchor.range();
+    let start = range.start + 1;
+    if range.len() <= 1 {
+        format!("L{start}")
+    } else {
+        format!("L{start}–{}", range.end)
+    }
 }
 
 fn extra_version_rows(threads: &[Thread], placement: &Placement) -> Vec<TimelineRow> {
@@ -488,16 +505,16 @@ impl Review {
         }
         let mut targets = CommentTargets::default();
         for (index, thread) in self.threads().iter().enumerate() {
-            let resolved = self.resolve_comment_target(index, ready, placed, cx);
+            let location = self.resolve_comment_target(index, thread, ready, placed, cx);
             if !thread.resolved
-                && resolved.is_none()
+                && location.buried
                 && let Some(files) = files_by_path.get(thread.path.as_bytes())
             {
                 for &file in files {
                     targets.buried_by_file.entry(file).or_default().push(index);
                 }
             }
-            targets.threads.push(resolved);
+            targets.threads.push(location);
         }
         for buried in targets.buried_by_file.values_mut() {
             buried.sort_by_key(|&index| {
@@ -516,17 +533,19 @@ impl Review {
         self.comment_targets(cx)
             .threads
             .get(index)?
+            .destination
             .map(|resolved| resolved.target)
     }
 
     fn resolve_comment_target(
         &self,
         index: usize,
+        thread: &Thread,
         ready: &super::Ready,
         placed: &Placed,
         cx: &App,
-    ) -> Option<ResolvedTarget> {
-        let anchor = self.threads().get(index)?.anchor.as_ref();
+    ) -> CommentTarget {
+        let anchor = thread.anchor.as_ref();
         let historical = self.comment_comparison().and_then(|(file, sha)| {
             self.comments
                 .historical_matches
@@ -540,8 +559,6 @@ impl Review {
                     side: ColumnSide::Historical,
                 })
         });
-        let targets = placed.locations.get(index)?;
-        let buried = placed.placement.threads.get(index)?.buried;
         let resolve = |target: Target| {
             let row = match ready.files.get(&target.file) {
                 Some(FileState::Shown { view, .. }) => match anchor {
@@ -570,17 +587,18 @@ impl Review {
             Some(Side::Left) => ColumnSide::Old,
             _ => ColumnSide::New,
         };
-        targets
+        let normal = placed.locations[index]
             .iter()
             .copied()
-            .filter(|_| !buried)
-            .chain(historical)
             .filter_map(resolve)
             .min_by_key(|resolved| match (resolved.target.side, preferred) {
                 (ColumnSide::Old, ColumnSide::Old) | (ColumnSide::New, ColumnSide::New) => 0,
-                (ColumnSide::Historical, _) => 2,
                 _ => 1,
-            })
+            });
+        CommentTarget {
+            destination: normal.or_else(|| historical.and_then(resolve)),
+            buried: normal.is_none(),
+        }
     }
 
     fn anchor_row(&self, view: &DiffView, target: Target, line: u32, cx: &App) -> Option<usize> {
@@ -596,9 +614,21 @@ impl Review {
                 else {
                     return view.diff(cx).row_of_old(line);
                 };
-                self.comment_base_row(target.file, normal.diff.row_of_old(line)?)
+                Some(self.comment_base_row(target.file, normal.diff.row_of_old(line)?))
             }
-            ColumnSide::New => view.diff(cx).row_of_new(line),
+            ColumnSide::New => view.diff(cx).row_of_new(line).or_else(|| {
+                let State::Ready(ready) = &self.state else {
+                    return None;
+                };
+                let FileState::Shown {
+                    normal: Some(normal),
+                    ..
+                } = ready.files.get(&target.file)?
+                else {
+                    return None;
+                };
+                Some(self.comment_base_row(target.file, normal.diff.row_of_new(line)?))
+            }),
             ColumnSide::Historical => self.comment_historical_row(target.file, line),
         }
     }
@@ -607,6 +637,20 @@ impl Review {
         let Some(thread) = self.threads().get(index).cloned() else {
             return;
         };
+        if self.comments.placed.is_none() {
+            self.leave_comment_view(cx);
+            self.comments.reveal = Some(Reveal {
+                thread,
+                target: None,
+                pending: true,
+            });
+            if self.comments.placement_failed == Some(self.comments.retry_epoch) {
+                self.retry_comment_placement();
+                self.sync_comment_placement(cx);
+            }
+            cx.notify();
+            return;
+        }
         if let Some(target) = self.target(index, cx) {
             self.leave_comment_view(cx);
             self.open_file(target.file, cx);
@@ -645,10 +689,6 @@ impl Review {
             {
                 self.comments.reveal = None;
                 self.open_thread(index, cx);
-            } else if self.comments.placement_failed.is_some()
-                || (self.timeline_failed && self.timeline.is_none())
-            {
-                self.comments.reveal = None;
             }
             return;
         };
@@ -664,19 +704,22 @@ impl Review {
                         self.comment_targets(cx)
                             .threads
                             .get(index)
-                            .copied()
-                            .flatten()
+                            .and_then(|location| location.destination)
                     })
                     .filter(|resolved| resolved.target == target)
                     .and_then(|resolved| resolved.row);
-                let drawn = cached
-                    .or_else(|| self.anchor_row(view, target, anchor.range().start + 1, cx))
-                    .and_then(|row| view.drawn_row(row, cx));
+                let Some(row) =
+                    cached.or_else(|| self.anchor_row(view, target, anchor.range().start + 1, cx))
+                else {
+                    return false;
+                };
+                let rows = view.diff(cx).rows.len();
+                let drawn = view.drawn_row(row.min(rows.saturating_sub(1)), cx);
                 if let Some(drawn) = drawn {
                     view.scroll(cx)
                         .scroll_to_item_strict(drawn, gpui::ScrollStrategy::Top);
                 }
-                drawn.is_some()
+                drawn.is_some() || rows == 0
             }),
             _ => false,
         };
@@ -719,13 +762,22 @@ impl Review {
     }
 
     pub(super) fn open_buried(&mut self, cx: &mut Context<Self>) {
-        if let Some(index) = self
-            .buried_in_file(cx)
-            .and_then(|buried| buried.first())
-            .copied()
-        {
-            self.open_thread(index, cx);
-        }
+        let Some(buried) = self.buried_in_file(cx) else {
+            return;
+        };
+        let next = self
+            .comments
+            .last_buried
+            .as_ref()
+            .and_then(|id| {
+                buried
+                    .iter()
+                    .position(|&index| self.threads()[index].id == *id)
+            })
+            .map_or(0, |position| (position + 1) % buried.len());
+        let thread = self.threads()[buried[next]].clone();
+        self.comments.last_buried = Some(thread.id.clone());
+        self.open_comment_section(thread, cx);
     }
 
     pub(super) fn buried_pill(&self, cx: &Context<Self>) -> Option<AnyElement> {
@@ -747,19 +799,28 @@ impl Review {
                 .border_color(hsla(p.muted))
                 .hover(move |row| row.bg(hsla(p.frame_hover)))
                 .child(t_args("comments.buried_open", &[("count", &count)]))
-                .on_click(cx.listener(|this, _, _, cx| this.open_buried(cx)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(&index) = this.buried_in_file(cx).and_then(|buried| buried.first())
+                    {
+                        this.open_comment_section(this.threads()[index].clone(), cx);
+                    }
+                }))
                 .into_any_element()
         })
     }
 
     pub(super) fn comment_progress(&self) -> Option<gpui::Div> {
-        let placed = &self.comments.placed.as_ref()?.placement;
-        let total = placed.resolved + placed.unresolved;
+        let total = self.threads().len();
+        let resolved = self
+            .threads()
+            .iter()
+            .filter(|thread| thread.resolved)
+            .count();
         (total > 0).then(|| {
             div().child(t_plural(
                 "comments.progress",
                 total as u64,
-                &[("resolved", &placed.resolved)],
+                &[("resolved", &resolved)],
             ))
         })
     }
@@ -806,7 +867,7 @@ impl Review {
                 .gap(px(space::S1))
                 .children(indices.into_iter().map(|index| {
                     let thread = &self.threads()[index];
-                    let buried = self.target(index, cx).is_none();
+                    let buried = self.comment_targets(cx).threads[index].buried;
                     let first_line = thread
                         .comments
                         .first()
@@ -928,10 +989,12 @@ impl Review {
     }
 
     pub(super) fn threads_group(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let placed = &self.comments.placed.as_ref()?.placement;
-        if placed.unresolved + placed.resolved == 0 {
+        let threads = self.threads();
+        if threads.is_empty() {
             return None;
         }
+        let resolved = threads.iter().filter(|thread| thread.resolved).count();
+        let unresolved = threads.len() - resolved;
         let p = cx.palette();
         Some(
             div()
@@ -942,27 +1005,26 @@ impl Review {
                         .px(px(space::S4))
                         .py(px(space::S1))
                         .text_color(hsla(p.muted))
-                        .child(t_plural("comments.threads", placed.unresolved as u64, &[])),
+                        .child(t_plural("comments.threads", unresolved as u64, &[])),
                 )
                 .children(
-                    self.threads()
+                    threads
                         .iter()
                         .enumerate()
                         .filter(|(_, thread)| !thread.resolved)
                         .map(|(index, thread)| {
-                            let line = thread.anchor.as_ref().map(|anchor| {
-                                let range = anchor.range();
-                                if range.len() <= 1 {
-                                    format!("L{}", range.end)
-                                } else {
-                                    format!("L{}–{}", range.start + 1, range.end)
-                                }
-                            });
-                            let buried = self.target(index, cx).is_none();
+                            let line = thread.anchor.as_ref().map(comment_line_label);
+                            let buried = self
+                                .comment_targets(cx)
+                                .threads
+                                .get(index)
+                                .is_some_and(|location| location.buried);
                             self.thread_button(
                                 "comment-thread",
                                 index,
-                                !buried || self.timeline.is_some(),
+                                self.comments.placed.is_none()
+                                    || self.target(index, cx).is_some()
+                                    || self.timeline.is_some(),
                                 cx,
                             )
                             .px(px(space::S4))
@@ -984,17 +1046,14 @@ impl Review {
                             }))
                         }),
                 )
-                .children((placed.resolved > 0).then(|| {
+                .children((resolved > 0).then(|| {
                     div()
                         .id("comments-resolved-hidden")
                         .debug_selector(|| "comments-resolved-hidden".into())
                         .px(px(space::S4))
                         .py(px(space::S1))
                         .text_color(hsla(p.muted))
-                        .child(t_args(
-                            "comments.resolved_hidden",
-                            &[("count", &placed.resolved)],
-                        ))
+                        .child(t_args("comments.resolved_hidden", &[("count", &resolved)]))
                 }))
                 .into_any_element(),
         )

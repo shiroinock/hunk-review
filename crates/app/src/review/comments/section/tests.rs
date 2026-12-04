@@ -707,7 +707,9 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
             review.target(0, cx).unwrap().side,
             super::super::ColumnSide::Historical
         ));
-        assert!(review.target(4, cx).is_none());
+        let left = review.target(4, cx).unwrap();
+        assert!(matches!(left.side, super::super::ColumnSide::Old));
+        assert!(!review.comment_targets(cx).threads[4].buried);
         let outside = review.target(5, cx).unwrap();
         assert!(matches!(outside.side, super::super::ColumnSide::Old));
         let State::Ready(ready) = &review.state else {
@@ -716,11 +718,41 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
         let FileState::Shown { view, .. } = &ready.files[&0] else {
             unreachable!()
         };
+        assert_eq!(
+            review.anchor_row(view, left, 2, cx),
+            Some(view.diff(cx).hunks[0].rows.start)
+        );
         let row = review.anchor_row(view, outside, 3, cx).unwrap();
         assert_eq!(view.diff(cx).rows[row].old, Some(3));
     });
     cx.update(|_, cx| {
         review.update(cx, |review, cx| {
+            review.open_thread(4, cx);
+            review.finish_comment_reveal(cx);
+            assert!(
+                review
+                    .comments
+                    .reveal
+                    .as_ref()
+                    .is_some_and(|reveal| !reveal.pending)
+            );
+            assert!(!review.in_comment_section());
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            let FileState::Shown { view, .. } = &ready.files[&0] else {
+                unreachable!()
+            };
+            assert_eq!(
+                view.scroll(cx)
+                    .0
+                    .borrow()
+                    .deferred_scroll_to_item
+                    .unwrap()
+                    .item_index,
+                view.drawn_row(view.diff(cx).hunks[0].rows.start, cx)
+                    .unwrap()
+            );
             review.reveal_hunk(0, 0, cx);
             review.open_buried(cx);
             assert_eq!(
@@ -929,10 +961,22 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
     assert!(cx.debug_bounds("comments-unavailable").is_some());
     let commands = fs::read_to_string(&log).unwrap();
     assert!(commands.contains(t("comments.place_failed").split('{').next().unwrap()));
+    assert!(cx.debug_bounds("comment-threads").is_some());
+    assert!(cx.debug_bounds("comments-resolved-hidden").is_some());
+    assert!(cx.debug_bounds("comment-buried-0").is_none());
+    cx.update(|_, cx| assert!(review.read(cx).comment_progress().is_some()));
     draw(cx);
     cx.run_until_parked();
     assert_eq!(fs::read_to_string(&log).unwrap(), commands);
 
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.open_thread(3, cx);
+            let reveal = review.comments.reveal.as_ref().unwrap();
+            assert!(reveal.pending && reveal.target.is_none());
+        })
+    });
+    cx.run_until_parked();
     fs::rename(&moved, git_dir).unwrap();
     cx.update(|_, cx| review.update(cx, |review, cx| review.cycle_compare_from(cx)));
     draw(cx);
@@ -940,6 +984,7 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
     draw(cx);
     assert!(cx.debug_bounds("comments-unavailable").is_none());
     assert!(cx.debug_bounds("comment-threads").is_some());
+    assert!(cx.debug_bounds("comment-thread-panel").is_some());
 
     let old = Text::new(b"context\nanchor\nkeep\ntrailing\n".to_vec());
     let new = Text::new(b"context\nafter\nkeep\ntrailing\n".to_vec());
@@ -990,6 +1035,42 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
         assert!(review.comments.historical_failed.is_none());
         assert!(review.comments.historical_matches[&0][&fixture.commented][0]);
     });
+}
+
+#[gpui::test]
+fn open_buried_cycles_across_back_navigation(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    for expected in ["buried", "unavailable", "buried"] {
+        cx.simulate_keystrokes("o");
+        cx.run_until_parked();
+        draw(cx);
+        cx.update(|_, cx| {
+            assert_eq!(
+                review.read(cx).comments.section.as_ref().unwrap().thread.id,
+                expected
+            );
+        });
+        cx.simulate_keystrokes("ctrl--");
+        draw(cx);
+        assert!(cx.debug_bounds("since-comment").is_none());
+    }
+}
+
+#[test]
+fn thread_label_uses_one_based_line_for_an_empty_range() {
+    let anchor = comments::CommentAnchor {
+        path: "file.txt".into(),
+        start: None,
+        side: Side::Right,
+        end: 0,
+    };
+    assert_eq!(super::super::comment_line_label(&anchor), "L1");
 }
 
 #[gpui::test]
