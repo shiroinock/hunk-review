@@ -64,6 +64,15 @@ pub struct Thread {
     pub comments: Vec<Comment>,
 }
 
+impl Thread {
+    fn anchor_path(&self) -> &[u8] {
+        self.anchor
+            .as_ref()
+            .map_or(&self.path, |anchor| &anchor.path)
+            .as_bytes()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Threads {
     pub viewer: String,
@@ -159,6 +168,9 @@ impl GhSink<'_> {
             self.runner
                 .warn(&redact(&t_args("comments.truncated", &[("id", id)])));
         }
+        for warning in &page.warnings {
+            self.runner.warn(&redact(warning));
+        }
         Ok(page)
     }
 }
@@ -216,7 +228,7 @@ struct PageInfo {
 #[serde(rename_all = "camelCase")]
 struct Connection<T> {
     page_info: PageInfo,
-    nodes: Vec<T>,
+    nodes: Vec<Option<T>>,
 }
 
 #[derive(Deserialize)]
@@ -230,7 +242,7 @@ struct WireThread {
     original_start_line: Option<u32>,
     is_resolved: bool,
     subject_type: SubjectType,
-    comments: Connection<WireComment>,
+    comments: Option<Connection<WireComment>>,
 }
 
 #[derive(Deserialize, PartialEq)]
@@ -241,13 +253,14 @@ enum SubjectType {
     File,
 }
 
-/// One decoded page. The caller can log the thread IDs that exceeded the comment limit.
+/// One decoded page. Diagnostics are kept for the caller to redact before logging.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Page {
     pub threads: Threads,
     pub next: Option<String>,
     pub truncated: Vec<String>,
     pub errors: Vec<serde_json::Value>,
+    pub warnings: Vec<String>,
 }
 
 pub fn parse_page(json: &[u8]) -> Result<Page> {
@@ -287,10 +300,19 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
         None
     };
     let mut truncated = Vec::new();
+    let mut warnings = Vec::new();
     let threads = nodes
         .into_iter()
-        .map(|thread| {
-            if thread.comments.page_info.has_next_page {
+        .filter_map(|thread| {
+            let Some(thread) = thread else {
+                warnings.push(t("comments.null_thread").to_owned());
+                return None;
+            };
+            let Some(connection) = thread.comments else {
+                warnings.push(t_args("comments.null_connection", &[("id", &thread.id)]));
+                return None;
+            };
+            if connection.page_info.has_next_page {
                 truncated.push(thread.id.clone());
             }
             let anchor = thread
@@ -306,7 +328,10 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                     side,
                     end,
                 });
-            let mut comments = thread.comments.nodes;
+            if connection.nodes.iter().any(Option::is_none) {
+                warnings.push(t_args("comments.null_comment", &[("id", &thread.id)]));
+            }
+            let mut comments: Vec<_> = connection.nodes.into_iter().flatten().collect();
             let root = comments
                 .iter()
                 .position(|comment| comment.reply_to.is_none());
@@ -321,14 +346,14 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
             comments[usize::from(root.is_some())..].sort_by_cached_key(|comment| {
                 chrono::DateTime::parse_from_rfc3339(&comment.created_at).ok()
             });
-            Thread {
+            Some(Thread {
                 id: thread.id,
                 path: thread.path,
                 anchor,
                 commit,
                 resolved: thread.is_resolved,
                 comments: comments.into_iter().map(Comment::from).collect(),
-            }
+            })
         })
         .collect();
     Ok(Page {
@@ -339,6 +364,7 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
         next,
         truncated,
         errors: response.errors,
+        warnings,
     })
 }
 
@@ -459,14 +485,14 @@ pub fn place(
                 .clone()
         });
         let row = located.unwrap_or(TimelineRow::Unavailable);
-        let anchor_version = match (&thread.anchor, commit, &row) {
-            (Some(anchor), Some(commit), TimelineRow::Commit(_) | TimelineRow::Kept(_)) => {
-                match anchor.side {
-                    Side::Right => Some(commit.into()),
-                    Side::Left => bases
+        let anchor_version = match (commit, &row) {
+            (Some(commit), TimelineRow::Commit(_) | TimelineRow::Kept(_)) => {
+                match thread.anchor.as_ref().map(|anchor| anchor.side) {
+                    Some(Side::Left) => bases
                         .entry(commit)
                         .or_insert_with(|| merge_base(review, base, commit))
                         .clone(),
+                    _ => Some(commit.into()),
                 }
             }
             _ => None,
@@ -484,10 +510,7 @@ pub fn place(
             .iter()
             .zip(&threads.threads)
             .filter_map(|(placed, thread)| {
-                Some((
-                    placed.anchor_version.as_deref()?,
-                    thread.anchor.as_ref()?.path.as_bytes(),
-                ))
+                Some((placed.anchor_version.as_deref()?, thread.anchor_path()))
             })
             .chain(columns.iter().copied()),
     )?;
@@ -495,14 +518,10 @@ pub fn place(
         .iter()
         .zip(&threads.threads)
         .map(|(placed, thread)| {
-            let anchor = placed
-                .anchor_version
-                .as_deref()
-                .zip(thread.anchor.as_ref())
-                .and_then(|(version, anchor)| {
-                    let path = anchor.path.as_bytes();
-                    blobs.get(&(version, path)).map(|oid| (path, oid))
-                });
+            let anchor = placed.anchor_version.as_deref().and_then(|version| {
+                let path = thread.anchor_path();
+                blobs.get(&(version, path)).map(|oid| (path, oid))
+            });
             columns
                 .iter()
                 .map(|column| {
@@ -783,24 +802,61 @@ pub fn since(
         if !result.commits.is_empty() {
             result.status = SinceStatus::LinesChanged;
         }
-    } else if original_blob != new_blob {
-        let same_lines = if let (Some(old_blob), Some(new_blob)) = (original_blob, new_blob) {
-            let (old, new) = (text(old_blob)?, text(new_blob)?);
-            ranges.into_iter().all(|range| {
-                range.end as usize <= old.len()
-                    && range.end as usize <= new.len()
-                    && range
-                        .map(|line| line as usize)
-                        .all(|line| old.raw(line) == new.raw(line))
-            })
-        } else {
-            false
-        };
-        if !same_lines {
-            result.status = SinceStatus::LinesChanged;
+    } else if original_blob != new_blob || ranges.iter().any(Range::is_empty) {
+        let old = original_blob
+            .map(text)
+            .transpose()?
+            .unwrap_or_else(|| Text::new(Vec::new()));
+        let new = new_blob
+            .map(text)
+            .transpose()?
+            .unwrap_or_else(|| Text::new(Vec::new()));
+        for range in ranges {
+            match compare_range(&old, &new, range) {
+                SinceStatus::Untouched => (),
+                status => result.status = status,
+            }
+            if result.status == SinceStatus::LinesChanged {
+                break;
+            }
+        }
+        if result.status == SinceStatus::CheckByComparing {
+            result.fallback = Some(fallback_rows(thread, &new));
         }
     }
     Ok(result)
+}
+
+fn compare_range(old: &Text, new: &Text, range: Range<u32>) -> SinceStatus {
+    use SinceStatus::{CheckByComparing, LinesChanged, Untouched};
+
+    let range = range.start as usize..range.end as usize;
+    if !range.is_empty() {
+        return if range.end <= old.len()
+            && range.end <= new.len()
+            && range.into_iter().all(|line| old.raw(line) == new.raw(line))
+        {
+            Untouched
+        } else {
+            LinesChanged
+        };
+    }
+    let mut compared = false;
+    let mut changed = false;
+    for line in [range.start.checked_sub(1), Some(range.start)]
+        .into_iter()
+        .flatten()
+    {
+        let old_line = (line < old.len()).then(|| old.raw(line));
+        let new_line = (line < new.len()).then(|| new.raw(line));
+        compared |= old_line.is_some() && new_line.is_some();
+        changed |= old_line != new_line;
+    }
+    match (compared, changed) {
+        (false, _) => CheckByComparing,
+        (true, true) => LinesChanged,
+        (true, false) => Untouched,
+    }
 }
 
 fn change_at_path<'a>(diff: &'a [FileChange], path: &[u8]) -> Option<&'a FileChange> {
@@ -881,7 +937,7 @@ pub struct FallbackRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fallback {
     pub rows: Vec<FallbackRow>,
-    /// One-based line in T found using the fragment's reference row. Zero for empty T.
+    /// A line in T, clamped to 1 through the line count. Zero only when T is empty.
     pub right_line: usize,
 }
 
@@ -897,17 +953,18 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
             new_start = header.new_start as usize;
             let (mut old, mut new) = (header.old_start, header.new_start);
             for line in lines {
-                let (kind, old_line, new_line) = match line.as_bytes().first() {
-                    Some(b' ') => (LineKind::Context, Some(old), Some(new)),
-                    Some(b'-') => (LineKind::Del, Some(old), None),
-                    Some(b'+') => (LineKind::Add, None, Some(new)),
-                    _ => continue,
+                let (kind, old_line, new_line, text) = match line.as_bytes().first() {
+                    Some(b'\\') => continue,
+                    Some(b' ') => (LineKind::Context, Some(old), Some(new), &line[1..]),
+                    Some(b'-') => (LineKind::Del, Some(old), None, &line[1..]),
+                    Some(b'+') => (LineKind::Add, None, Some(new), &line[1..]),
+                    _ => (LineKind::Context, Some(old), Some(new), line),
                 };
                 rows.push(FallbackRow {
                     kind,
                     old: old_line,
                     new: new_line,
-                    text: line[1..].trim_end_matches('\r').into(),
+                    text: text.trim_end_matches('\r').into(),
                 });
                 old = old.saturating_add(u32::from(old_line.is_some()));
                 new = new.saturating_add(u32::from(new_line.is_some()));
@@ -927,7 +984,7 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
                 .filter(|&line| t_text.line(line - 1) == last.text)
                 .min_by_key(|&line| line.abs_diff(original))
         })
-        .unwrap_or_else(|| original.min(t_text.len()));
+        .unwrap_or_else(|| original.max(1).min(t_text.len()));
     Fallback { rows, right_line }
 }
 
@@ -997,6 +1054,37 @@ mod tests {
         assert_eq!(fallback.rows[0].old, Some(9));
         assert_eq!(fallback.rows[0].new, None);
         assert_eq!(fallback_rows(&thread, &Text::new(Vec::new())).right_line, 0);
+    }
+
+    #[test]
+    fn fallback_keeps_empty_context_lines_and_uses_the_first_line_without_an_anchor() {
+        let mut thread = Thread {
+            id: "thread".into(),
+            path: "file".into(),
+            anchor: None,
+            commit: None,
+            resolved: false,
+            comments: vec![Comment {
+                database_id: None,
+                author: None,
+                body: String::new(),
+                created_at: String::new(),
+                original_commit: None,
+                diff_hunk: String::new(),
+                reply_to: None,
+            }],
+        };
+        let right = Text::new(b"one\ntwo\nthree\n".to_vec());
+        assert_eq!(fallback_rows(&thread, &right).right_line, 1);
+        thread.comments[0].diff_hunk =
+            "@@ -2,3 +5,3 @@\n leading\n\n-old\n\\ No newline at end of file\n+new".into();
+        let rows = fallback_rows(&thread, &right).rows;
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[1].kind, LineKind::Context);
+        assert!(rows[1].text.is_empty());
+        assert_eq!((rows[1].old, rows[1].new), (Some(3), Some(6)));
+        assert_eq!((rows[2].old, rows[2].new), (Some(4), None));
+        assert_eq!((rows[3].old, rows[3].new), (None, Some(7)));
     }
 
     #[test]

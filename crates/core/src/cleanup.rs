@@ -413,7 +413,7 @@ fn candidates(
     candidates.sort_by_key(|candidate| {
         (
             candidate.worktree.is_none(),
-            candidate.mark.is_none(),
+            candidate.worktree.is_none() && candidate.mark.is_none(),
             candidate.modified,
         )
     });

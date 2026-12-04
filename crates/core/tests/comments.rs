@@ -79,6 +79,7 @@ fn reads_graphql_pages_and_keeps_root_first() {
         "LINE",
         json!(2),
         &[
+            Value::Null,
             wire_comment(&fixture.base, 6, Value::Null, json!({"databaseId":2})),
             wire_comment(&fixture.head, 2, json!({"login":"author"}), Value::Null),
             wire_comment(
@@ -103,7 +104,9 @@ fn reads_graphql_pages_and_keeps_root_first() {
         response(&[first], Some(cursor)).to_string(),
     )
     .unwrap();
-    let mut partial = response(&[second, third, unknown], None);
+    let mut missing = wire_thread("ghp_missing_connection_token", "FILE", Value::Null, &[]);
+    missing["comments"] = Value::Null;
+    let mut partial = response(&[second, Value::Null, third, missing, unknown], None);
     partial["errors"] = json!([{"message":"Partial GitHub reply ghp_example_token"}]);
     fs::write(root.join("page-two"), partial.to_string()).unwrap();
     let executable = root.join("gh");
@@ -175,6 +178,10 @@ esac
     assert!(log.contains("LINE"));
     assert!(log.contains("Partial GitHub reply ghp_\u{2026}"));
     assert!(!log.contains("example_token"));
+    assert!(log.contains("Skipped a missing comment in thread LINE"));
+    assert!(log.contains("Skipped a missing review thread"));
+    assert!(log.contains("Skipped thread ghp_\u{2026} because its comments are missing"));
+    assert!(!log.contains("missing_connection_token"));
     for commit in [&fixture.base, &fixture.head] {
         assert_eq!(
             fixture
@@ -543,6 +550,86 @@ fn left_deletion_tracks_the_position_in_the_original_commit() {
     assert_eq!(changed.status, SinceStatus::LinesChanged);
     assert_eq!(changed.commits.len(), 1);
     assert_eq!(changed.commits[0].sha, inserted);
+}
+
+#[test]
+fn left_deletion_compares_neighboring_lines_after_a_force_push() {
+    let fixture = Fixture::new();
+    let original = fixture.advance("file.txt", "first\nthird\nfourth\n", "deleted line");
+    let left = thread(&original, Side::Left);
+    let check = |thread: &Thread, head: &str| {
+        since(
+            thread,
+            &fixture.timeline(head),
+            &fixture.review(head),
+            &fixture.base,
+        )
+        .unwrap()
+    };
+    git(&fixture.source, &["reset", "--hard", &fixture.base]);
+    let matching = fixture.advance(
+        "file.txt",
+        "first\nthird\nchanged fourth\n",
+        "matching neighbors",
+    );
+    assert_eq!(check(&left, &matching).status, SinceStatus::Untouched);
+    let changed = fixture.advance(
+        "file.txt",
+        "first\nchanged third\nfourth\n",
+        "changed neighbor",
+    );
+    let result = check(&left, &changed);
+    assert_eq!(result.status, SinceStatus::LinesChanged);
+    assert!(result.commits.is_empty());
+
+    git(&fixture.source, &["reset", "--hard", &original]);
+    git(&fixture.source, &["rm", "file.txt"]);
+    git(&fixture.source, &["commit", "-m", "deleted file"]);
+    let deleted = git(&fixture.source, &["rev-parse", "HEAD"]);
+    fixture.publish_head();
+    git(&fixture.source, &["reset", "--hard", &fixture.base]);
+    let empty = fixture.advance("file.txt", "", "empty file");
+    let result = check(&thread(&deleted, Side::Left), &empty);
+    assert_eq!(result.status, SinceStatus::CheckByComparing);
+    assert!(result.fallback.is_some());
+}
+
+#[test]
+fn file_threads_are_visible_at_matching_blobs() {
+    let fixture = Fixture::new();
+    let mut file = thread(&fixture.head, Side::Right);
+    file.anchor = None;
+    let threads = threads(vec![file]);
+    let same = fixture.advance("copy.txt", "first\nanchor\nthird\nfourth\n", "copy added");
+    let placed = place(
+        &threads,
+        &fixture.timeline(&same),
+        &fixture.review(&same),
+        &fixture.base,
+        &[
+            (&fixture.base, b"file.txt"),
+            (&same, b"copy.txt"),
+            (&same, b"file.txt"),
+        ],
+    )
+    .unwrap();
+    assert_eq!(placed.threads[0].columns, [false, false, true]);
+    assert_eq!(
+        placed.threads[0].anchor_version.as_deref(),
+        Some(fixture.head.as_str())
+    );
+    assert!(!placed.threads[0].buried);
+
+    let changed = fixture.advance("file.txt", "changed\n", "changed file");
+    let placed = place(
+        &threads,
+        &fixture.timeline(&changed),
+        &fixture.review(&changed),
+        &fixture.base,
+        &[(&fixture.base, b"file.txt"), (&changed, b"file.txt")],
+    )
+    .unwrap();
+    assert!(placed.threads[0].buried);
 }
 
 #[test]

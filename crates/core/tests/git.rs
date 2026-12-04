@@ -1378,7 +1378,8 @@ fn cleanup_queries_idle_worktrees_before_mark_only_pull_requests() {
         let reference = format!("refs/hunk-review/comments/pr-{number}/{head}");
         fixture_git(&repo.git_dir, &["update-ref", &reference, head]);
     }
-    for number in 1..=24 {
+    // The oldest worktree (24) has no mark and still goes before worktree 23.
+    for number in 1..=23 {
         write(
             &f.dirs.state,
             &format!("marks/example.com/o/r/pr-{number}.json"),
