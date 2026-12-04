@@ -912,6 +912,7 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
     draw(cx);
     assert!(cx.debug_bounds("comments-unavailable").is_some());
     let commands = fs::read_to_string(&log).unwrap();
+    assert!(commands.contains(t("comments.place_failed").split('{').next().unwrap()));
     draw(cx);
     cx.run_until_parked();
     assert_eq!(fs::read_to_string(&log).unwrap(), commands);
@@ -949,7 +950,9 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
         assert!(review.comments.historical_failed.is_some());
         assert!(review.comments.historical_matches.is_empty());
     });
+    assert!(cx.debug_bounds("comments-unavailable").is_some());
     let commands = fs::read_to_string(&log).unwrap();
+    assert!(commands.contains(t("comments.historical_failed").split('{').next().unwrap()));
     draw(cx);
     cx.run_until_parked();
     assert_eq!(fs::read_to_string(&log).unwrap(), commands);
@@ -964,9 +967,64 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
     });
     draw(cx);
     cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comments-unavailable").is_none());
     cx.update(|_, cx| {
         let review = review.read(cx);
         assert!(review.comments.historical_failed.is_none());
         assert!(review.comments.historical_matches[&0][&fixture.commented][0]);
     });
+}
+
+#[gpui::test]
+fn missing_timeline_disables_buried_actions_and_clears_a_pending_reveal(cx: &mut TestAppContext) {
+    set_test_locale("en");
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comments-buried-pill").is_some());
+    assert!(cx.debug_bounds("status-open-buried").is_some());
+    let timeline = cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.open_thread(3, cx);
+            assert!(review.comments.reveal.as_ref().unwrap().pending);
+            let timeline = review.timeline.take().unwrap();
+            // Exercise the click guard even if timeline rows are still available to draw.
+            review.comparison.fixture.entries = Some(timeline.entries.clone());
+            timeline
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("comments-buried-pill").is_none());
+    assert!(cx.debug_bounds("status-open-buried").is_none());
+    assert!(cx.debug_bounds("comment-buried-0").is_some());
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.reveal.is_none());
+        assert!(review.comments.placed.is_some());
+    });
+    for selector in ["timeline-comment-0", "comment-thread-0"] {
+        click(cx, selector);
+        assert!(cx.debug_bounds("since-comment").is_none());
+    }
+    cx.simulate_keystrokes("o");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("since-comment").is_none());
+
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.timeline = Some(timeline);
+            review.comparison.fixture.entries = None;
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("comments-buried-pill").is_some());
+    assert!(cx.debug_bounds("status-open-buried").is_some());
+    click(cx, "comment-thread-0");
+    assert!(cx.debug_bounds("since-comment").is_some());
 }

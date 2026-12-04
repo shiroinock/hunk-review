@@ -940,7 +940,7 @@ fn original_is_missing(review: &Review<'_>, commit: &str) -> bool {
         Ok(output) => output == format!("{commit} missing\n").as_bytes(),
         Err(error) => {
             review.runner.warn(&redact(&t_args(
-                "comments.error",
+                "comments.original_probe_failed",
                 &[("error", &format_args!("{error:#}"))],
             )));
             false

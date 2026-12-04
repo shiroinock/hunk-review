@@ -173,7 +173,7 @@ fn fetch_section(
                             .arg("--"),
                     )
                     .unwrap_or_else(|error| {
-                        warn_comments(session, &error);
+                        warn_comments(session, "comments.history_dates_failed", &error);
                         Vec::new()
                     });
                 let dates = String::from_utf8_lossy(&dates);
@@ -199,10 +199,8 @@ fn fetch_section(
             return Ok((LoadedView::Diff { version, diff }, history));
         }
     }
-    let right = read_blob(session, opened, opened.shown_head(), &thread.path)?;
-    let rows = since
-        .fallback
-        .unwrap_or_else(|| comments::fallback_rows(thread, &right));
+    let right = read_snippet_context(session, opened, thread);
+    let rows = comments::fallback_rows(thread, &right);
     history.status = SinceStatus::CheckByComparing;
     history.fallback = Some(if since.original_missing {
         FallbackReason::OriginalMissing
@@ -210,6 +208,13 @@ fn fetch_section(
         FallbackReason::ComparisonUnavailable
     });
     Ok((LoadedView::Snippet { rows, right }, history))
+}
+
+fn read_snippet_context(session: &Session, opened: &Opened, thread: &Thread) -> Text {
+    read_blob(session, opened, opened.shown_head(), &thread.path).unwrap_or_else(|error| {
+        warn_comments(session, "comments.snippet_context_failed", &error);
+        Text::new(Vec::new())
+    })
 }
 
 impl Review {
@@ -234,9 +239,8 @@ impl Review {
         let request = thread.clone();
         let task = cx.background_executor().spawn(async move {
             fetch_section(&session, &opened, &timeline, &request).unwrap_or_else(|error| {
-                warn_comments(&session, &error);
-                let right = read_blob(&session, &opened, opened.shown_head(), &request.path)
-                    .unwrap_or_else(|_| Text::new(Vec::new()));
+                warn_comments(&session, "comments.section_failed", &error);
+                let right = read_snippet_context(&session, &opened, &request);
                 let rows = comments::fallback_rows(&request, &right);
                 (
                     LoadedView::Snippet { rows, right },

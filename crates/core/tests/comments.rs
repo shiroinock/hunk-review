@@ -904,7 +904,11 @@ exec git "$@"
     assert_eq!(result.status, SinceStatus::CheckByComparing);
     assert!(result.fallback.is_some());
     let log = fs::read_to_string(dirs(fixture._tmp.path()).log().join("hunk-review.log")).unwrap();
-    assert_eq!(log.matches("Could not load comments").count(), 1);
+    assert_eq!(
+        log.matches("Could not check for the commented version")
+            .count(),
+        1
+    );
 }
 
 #[test]

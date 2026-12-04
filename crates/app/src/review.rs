@@ -809,6 +809,7 @@ impl Review {
             catchup: HashMap::new(),
             catchup_pending: BTreeSet::new(),
         }));
+        self.invalidate_comment_targets();
         if version_changed {
             self.leave_comment_view(cx);
             self.invalidate_comment_placement();
@@ -913,6 +914,7 @@ impl Review {
         self.clear_all_hover(cx);
         self.mode = mode;
         self.view_generation += 1;
+        self.invalidate_comment_targets();
         let path = self.session.dirs.state.join("diff-mode");
         if let Err(e) = diff_mode::save(&path, mode) {
             eprintln!(
@@ -1207,6 +1209,7 @@ impl Review {
                 let path = ready.opened.files[index].path();
                 ready.files.insert(index, state);
                 let active = ready.active_tab() == Some(TabId::Pr(index));
+                this.invalidate_comment_targets();
                 this.prepare_pr_cursor(index, jump_scroll, cx);
                 if active {
                     this.did_open_pr(index);

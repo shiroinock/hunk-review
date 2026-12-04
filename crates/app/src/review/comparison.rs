@@ -288,6 +288,9 @@ impl Review {
         self.comparison.unavailable = false;
         self.comparison.request = request.clone();
         let painted = self.comparison.painted.take();
+        if painted.is_some() {
+            self.invalidate_comment_targets();
+        }
         // Replace in one pass if the new result is already available for the same view.
         let same_view = previous.is_some()
             && painted
@@ -391,6 +394,9 @@ impl Review {
         });
         self.comparison.previous = diff;
         self.comparison.unavailable = unavailable;
+        if self.comparison.painted.is_some() {
+            self.invalidate_comment_targets();
+        }
     }
 
     fn redraw_comparison(
