@@ -71,6 +71,80 @@ fn wire_thread(id: &str, subject: &str, line: Value, nodes: &[Value]) -> Value {
 }
 
 #[test]
+fn resolves_review_threads_with_literal_graphql_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let executable = root.join("gh");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+test "$#" = 8
+test "$1 $2 $3 $4 $5 $7" = "api --hostname example.test graphql -f -f"
+test -z "${GH_HOST+x}${GH_REPO+x}"
+test "$GH_PROMPT_DISABLED" = 1
+case "$6" in
+  *'unresolveReviewThread(input: {threadId: $threadId})'*) response=unresolved ;;
+  *'resolveReviewThread(input: {threadId: $threadId})'*) response=resolved ;;
+  *) exit 2 ;;
+esac
+case "$8" in
+  'threadId=opaque; $(exit 42)') status=0 ;;
+  'threadId=denied') response=denied; status=1 ;;
+  'threadId=malformed') response=malformed; status=0 ;;
+  'threadId=process-failure') printf '%s\n' 'failed ghp_process_token' >&2; exit 3 ;;
+  *) exit 4 ;;
+esac
+while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "${0%/*}/$response"
+exit "$status"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    for (file, reply) in [
+        (
+            "resolved",
+            json!({"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}),
+        ),
+        (
+            "unresolved",
+            json!({"data":{"unresolveReviewThread":{"thread":{"isResolved":false}}}}),
+        ),
+        (
+            "denied",
+            json!({"errors":[{"message":"Denied ghp_graphql_token"}]}),
+        ),
+        (
+            "malformed",
+            json!({"data":{"resolveReviewThread":{"thread":null}}}),
+        ),
+    ] {
+        fs::write(root.join(file), reply.to_string()).unwrap();
+    }
+    let path = std::env::join_paths([root]).unwrap();
+    let empty = dirs(root).empty();
+    fs::create_dir_all(&empty).unwrap();
+    let runner = Runner::with(Some(&path), &[], empty, None);
+    let gh = Gh::new(&runner, &[]).unwrap();
+    let sink = GhSink {
+        runner: &runner,
+        gh: &gh,
+    };
+    let id = "opaque; $(exit 42)";
+    assert!(sink.resolve(&pr(), id, true).unwrap());
+    assert!(!sink.resolve(&pr(), id, false).unwrap());
+    for (id, expected, secret) in [
+        ("denied", "Denied ghp_", "ghp_graphql_token"),
+        ("process-failure", "failed ghp_", "ghp_process_token"),
+    ] {
+        let error = sink.resolve(&pr(), id, true).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(secret), "{error}");
+    }
+    assert!(sink.resolve(&pr(), "malformed", true).is_err());
+}
+
+#[test]
 fn reads_graphql_pages_and_keeps_root_first() {
     let fixture = Fixture::new();
     let root = fixture._tmp.path();

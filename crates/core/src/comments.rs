@@ -89,6 +89,7 @@ pub struct Threads {
 
 pub trait ReviewSink {
     fn threads(&self, pr: &PrRef) -> Result<Threads>;
+    fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> Result<bool>;
 }
 
 pub struct GhSink<'a> {
@@ -116,6 +117,18 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
       }
     }
   }
+}
+"#;
+
+const RESOLVE: &str = r#"
+mutation($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } }
+}
+"#;
+
+const UNRESOLVE: &str = r#"
+mutation($threadId: ID!) {
+  unresolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } }
 }
 "#;
 
@@ -153,6 +166,45 @@ impl ReviewSink for GhSink<'_> {
             next = page.next;
         }
         Ok(threads)
+    }
+
+    fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> Result<bool> {
+        let pr = pr.canonical()?;
+        let (query, field) = if resolved {
+            (RESOLVE, "resolveReviewThread")
+        } else {
+            (UNRESOLVE, "unresolveReviewThread")
+        };
+        let command = self.gh.command("gh api graphql").args([
+            "api".into(),
+            "--hostname".into(),
+            pr.host,
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+            "-f".into(),
+            format!("threadId={thread_id}"),
+        ]);
+        let output = self.runner.run_output(&command)?;
+        let parsed = serde_json::from_slice::<serde_json::Value>(&output.stdout);
+        if let Ok(reply) = &parsed
+            && let Some(error) = reply["errors"].as_array().and_then(|errors| errors.first())
+        {
+            let message = error["message"]
+                .as_str()
+                .unwrap_or(t("comments.invalid_reply"));
+            anyhow::bail!("{}", redact(message));
+        }
+        if !output.status.success() {
+            return Err(command_failure(
+                &command.label,
+                output.status,
+                &output.stderr,
+            ));
+        }
+        parsed.context(t("comments.invalid_reply"))?["data"][field]["thread"]["isResolved"]
+            .as_bool()
+            .context(t("comments.invalid_reply"))
     }
 }
 

@@ -21,6 +21,8 @@ use lievre_gpui::ui::{ActiveTheme, hsla};
 use super::versions::short_sha;
 use super::{DiffView, FileState, Review, Session, State, TabId};
 
+mod blocks;
+mod resolve;
 mod section;
 
 #[derive(Default)]
@@ -45,6 +47,11 @@ pub(super) struct ReviewComments {
     last_buried: Option<String>,
     section: Option<section::Section>,
     reveal: Option<Reveal>,
+    block_revision: u64,
+    expanded_resolved: HashSet<String>,
+    resolving: HashMap<String, Task<()>>,
+    resolve_failed: bool,
+    resolve_read_pending: bool,
 }
 
 struct Placed {
@@ -74,6 +81,7 @@ struct CommentTarget {
 struct ResolvedTarget {
     target: Target,
     row: Option<usize>,
+    after: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -272,6 +280,10 @@ impl Review {
     }
 
     pub(super) fn read_comments(&mut self, cx: &mut Context<Self>) {
+        if !self.comments.resolving.is_empty() {
+            self.comments.resolve_read_pending = true;
+            return;
+        }
         let State::Ready(ready) = &self.state else {
             return;
         };
@@ -297,6 +309,12 @@ impl Review {
                     Ok((threads, versions)) => {
                         this.comments.read_failed = false;
                         if this.comments.threads.as_deref() != Some(&threads) {
+                            this.comments.expanded_resolved.retain(|id| {
+                                threads
+                                    .threads
+                                    .iter()
+                                    .any(|thread| thread.resolved && &thread.id == id)
+                            });
                             this.refresh_comment_view(&threads, cx);
                             this.invalidate_comment_placement();
                             this.comments.threads = Some(Arc::new(threads));
@@ -505,6 +523,7 @@ impl Review {
 
     pub(super) fn invalidate_comment_targets(&mut self) {
         self.comments.targets.take();
+        self.comments.block_revision += 1;
     }
 
     fn comment_targets(&self, cx: &App) -> &CommentTargets {
@@ -583,30 +602,29 @@ impl Review {
                 })
         });
         let resolve = |target: Target| {
-            let row = match ready.files.get(&target.file) {
-                Some(FileState::Shown { view, .. }) => match anchor {
-                    Some(anchor) => {
-                        Some(self.anchor_row(view, target, anchor.range().start + 1, cx)?)
-                    }
-                    None => None,
-                },
-                _ => {
-                    let lines = placed.file_lines.get(&target.file);
-                    let end = match target.side {
-                        ColumnSide::Old => lines.map(|lines| lines.old),
-                        ColumnSide::New => lines.map(|lines| lines.new),
-                        ColumnSide::Historical => return None,
-                    };
-                    if anchor
-                        .zip(end)
-                        .is_some_and(|(anchor, end)| anchor.range().start >= end)
-                    {
-                        return None;
-                    }
-                    None
-                }
+            let (row, after) = match (ready.files.get(&target.file), anchor) {
+                (Some(FileState::Shown { view, .. }), Some(anchor)) => (
+                    self.anchor_row(view, target, anchor.range().start + 1, cx),
+                    self.block_anchor_row(view, target, anchor.end, cx),
+                ),
+                _ => (None, None),
             };
-            Some(ResolvedTarget { target, row })
+            if target.side == ColumnSide::Historical && row.is_none() && after.is_none() {
+                return None;
+            }
+            let lines = placed.file_lines.get(&target.file);
+            let end = match target.side {
+                ColumnSide::Old => lines.map(|lines| lines.old),
+                ColumnSide::New => lines.map(|lines| lines.new),
+                ColumnSide::Historical => None,
+            };
+            if anchor
+                .zip(end)
+                .is_some_and(|(anchor, end)| anchor.range().start >= end)
+            {
+                return None;
+            }
+            Some(ResolvedTarget { target, row, after })
         };
         let preferred = match anchor.map(|anchor| anchor.side) {
             Some(Side::Left) => ColumnSide::Old,
@@ -616,12 +634,14 @@ impl Review {
             .iter()
             .copied()
             .filter_map(resolve)
-            .min_by_key(|resolved| match (resolved.target.side, preferred) {
-                (ColumnSide::Old, ColumnSide::Old) | (ColumnSide::New, ColumnSide::New) => 0,
-                _ => 1,
-            });
+            .min_by_key(|resolved| (resolved.after.is_none(), resolved.target.side != preferred));
+        let historical = historical.and_then(resolve);
         CommentTarget {
-            destination: normal.or_else(|| historical.and_then(resolve)),
+            destination: normal
+                .filter(|target| target.after.is_some())
+                .or(historical.filter(|target| target.after.is_some()))
+                .or(normal)
+                .or(historical),
             buried: normal.is_none(),
         }
     }
@@ -740,6 +760,11 @@ impl Review {
         let revealed = match ready.files.get(&target.file) {
             None | Some(FileState::Loading) => return,
             Some(FileState::Shown { view, .. }) => thread.anchor.as_ref().is_none_or(|anchor| {
+                if let Some(row) = self.thread_block_row(view, thread) {
+                    view.scroll(cx)
+                        .scroll_to_item_strict(row, gpui::ScrollStrategy::Top);
+                    return true;
+                }
                 let cached = self
                     .threads()
                     .iter()
@@ -755,7 +780,8 @@ impl Review {
                 let Some(row) =
                     cached.or_else(|| self.anchor_row(view, target, anchor.range().start + 1, cx))
                 else {
-                    return false;
+                    // The blob still matches. Keep its fixed panel when the line is absent.
+                    return true;
                 };
                 let rows = view.diff(cx).rows.len();
                 let drawn = view.drawn_row(row.min(rows.saturating_sub(1)), cx);
@@ -784,7 +810,19 @@ impl Review {
             .reveal
             .as_ref()
             .filter(|reveal| !reveal.pending)?;
-        Some(section::thread_panel(&reveal.thread, None, cx))
+        if let State::Ready(ready) = &self.state
+            && let Some(target) = reveal.target
+            && let Some(FileState::Shown { view, .. }) = ready.files.get(&target.file)
+            && self.thread_block_row(view, &reveal.thread).is_some()
+        {
+            return None;
+        }
+        Some(section::thread_panel(
+            &reveal.thread,
+            None,
+            self.thread_controls(&reveal.thread, false, cx),
+            cx,
+        ))
     }
 
     fn buried_in_file(&self, cx: &App) -> Option<&[usize]> {
@@ -849,6 +887,11 @@ impl Review {
     }
 
     pub(super) fn comment_progress(&self) -> Option<gpui::Div> {
+        self.comment_progress_label()
+            .map(|label| div().child(label))
+    }
+
+    fn comment_progress_label(&self) -> Option<String> {
         let total = self.threads().len();
         let resolved = self
             .threads()
@@ -856,11 +899,11 @@ impl Review {
             .filter(|thread| thread.resolved)
             .count();
         (total > 0).then(|| {
-            div().child(t_plural(
+            t_plural(
                 "comments.progress",
                 total as u64,
                 &[("resolved", &resolved)],
-            ))
+            )
         })
     }
 

@@ -332,20 +332,20 @@ impl Pane {
 
     fn selection(&self, cx: &App) -> Option<(Side, Selection)> {
         match self {
-            Self::Diff(DiffView::Unified(view)) => {
+            Self::Diff(DiffView::Unified(view, ..)) => {
                 view.read(cx).selection().map(|s| (Side::Right, s))
             }
-            Self::Diff(DiffView::Split(view)) => view.read(cx).selection(),
+            Self::Diff(DiffView::Split(view, ..)) => view.read(cx).selection(),
             Self::Outside(view) => view.read(cx).selection().map(|s| (Side::Right, s)),
         }
     }
 
     fn select(&self, selection: Option<Selection>, cx: &mut App) {
         match self {
-            Self::Diff(DiffView::Unified(view)) => {
+            Self::Diff(DiffView::Unified(view, ..)) => {
                 view.update(cx, |view, cx| view.select(selection, cx))
             }
-            Self::Diff(DiffView::Split(view)) => view.update(cx, |view, cx| {
+            Self::Diff(DiffView::Split(view, ..)) => view.update(cx, |view, cx| {
                 view.select(selection.map(|s| (Side::Right, s)), cx)
             }),
             Self::Outside(view) => view.update(cx, |view, cx| view.select(selection, cx)),
@@ -361,21 +361,17 @@ impl Pane {
 
     fn drawn_row(&self, row: usize, cx: &App) -> Option<usize> {
         match self {
-            Self::Diff(DiffView::Split(view)) => view
-                .read(cx)
-                .rows()
-                .iter()
-                .position(|pair| pair.right == Some(row)),
-            _ => Some(row),
+            Self::Diff(view) => view.drawn_row(row, cx),
+            Self::Outside(_) => Some(row),
         }
     }
 
     fn scroll_to_line(&self, row: usize, cx: &mut App) {
         match self {
-            Self::Diff(DiffView::Unified(view)) => {
+            Self::Diff(DiffView::Unified(view, ..)) => {
                 view.update(cx, |view, cx| view.scroll_to_line(row, cx))
             }
-            Self::Diff(DiffView::Split(view)) => {
+            Self::Diff(DiffView::Split(view, ..)) => {
                 view.update(cx, |view, cx| view.scroll_to_line(row, cx))
             }
             Self::Outside(view) => view.update(cx, |view, cx| view.scroll_to_line(row, cx)),
@@ -387,7 +383,7 @@ impl Pane {
         let bounds = scroll.base_handle.bounds();
         let y = scroll.base_handle.offset().y + px(ROW * self.drawn_row(row, cx)? as f32);
         let x = match self {
-            Self::Diff(DiffView::Split(_)) => bounds.size.width / 2.0,
+            Self::Diff(DiffView::Split(..)) => bounds.size.width / 2.0,
             _ => px(0.0),
         };
         Some(point(

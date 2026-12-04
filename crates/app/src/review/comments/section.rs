@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AppContext, AvailableSpace, Context, Entity, InteractiveElement, IntoElement,
+    AnyElement, App, AppContext, AvailableSpace, Context, InteractiveElement, IntoElement,
     ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
     UniformListScrollHandle, canvas, div, point, px, size, uniform_list,
 };
@@ -17,6 +17,7 @@ use lievre_gpui::core::diff::{FileDiff, Kind};
 use lievre_gpui::tokens::{space, text, weight};
 use lievre_gpui::ui::button::{Badge, Button, Size};
 use lievre_gpui::ui::code_view::{NUMBER_GAP, ROW};
+use lievre_gpui::ui::diff::BlockSide;
 use lievre_gpui::ui::markdown::MarkdownText;
 use lievre_gpui::ui::split::SplitDiff;
 use lievre_gpui::ui::{ActiveTheme, hsla, mono};
@@ -24,8 +25,9 @@ use lievre_gpui::ui::{ActiveTheme, hsla, mono};
 use crate::jump::BannerSpec;
 
 use super::super::versions::short_sha;
-use super::super::{Review, Session, State, file_diff};
-use super::warn_comments;
+use super::super::{DiffView, Review, Session, State, file_diff};
+use super::blocks::{PANEL_MAX_HEIGHT, ThreadControls};
+use super::{author, warn_comments};
 
 #[cfg(test)]
 mod tests;
@@ -44,7 +46,7 @@ struct SectionContent {
 }
 
 enum SectionView {
-    Diff(Entity<SplitDiff>),
+    Diff(DiffView),
     Binary,
     Snippet {
         rows: Rc<Fallback>,
@@ -53,6 +55,7 @@ enum SectionView {
     },
 }
 
+#[derive(Clone)]
 pub(super) struct History {
     status: SinceStatus,
     commits: Vec<Change>,
@@ -65,10 +68,17 @@ enum FallbackReason {
     ComparisonUnavailable,
 }
 
+#[derive(Clone)]
 struct Change {
     sha: String,
     message: String,
     time: Option<String>,
+}
+
+impl History {
+    pub(super) fn line_count(&self) -> usize {
+        self.commits.len() + 1 + usize::from(self.fallback == Some(FallbackReason::OriginalMissing))
+    }
 }
 
 enum LoadedView {
@@ -396,7 +406,38 @@ impl Review {
     }
 
     pub(in crate::review) fn comment_section(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        Some(self.comments.section.as_ref()?.element(cx))
+        Some(self.comments.section.as_ref()?.element(self, cx))
+    }
+
+    pub(super) fn sync_section_block(&self, cx: &mut Context<Self>) {
+        let Some(section) = &self.comments.section else {
+            return;
+        };
+        let Some(content) = &section.content else {
+            return;
+        };
+        let SectionView::Diff(view) = &content.view else {
+            return;
+        };
+        let revision = self.comments.block_revision;
+        if view.blocks().borrow().revision == Some(revision) {
+            return;
+        }
+        let block = section
+            .thread
+            .anchor
+            .as_ref()
+            .and_then(|anchor| view.diff(cx).row_of_old(anchor.end))
+            .map(|after| {
+                self.make_thread_block(
+                    after,
+                    BlockSide::Left,
+                    &section.thread,
+                    Some(&content.history),
+                    cx,
+                )
+            });
+        view.set_blocks(revision, block.into_iter().collect(), cx);
     }
 }
 
@@ -425,7 +466,10 @@ impl Section {
                     view.scroll_to_line(row, cx);
                     view
                 });
-                (Some(version), SectionView::Diff(view))
+                (
+                    Some(version),
+                    SectionView::Diff(DiffView::Split(view, Default::default())),
+                )
             }
             LoadedView::Snippet { rows, right } => {
                 let scroll = UniformListScrollHandle::new();
@@ -448,7 +492,7 @@ impl Section {
         });
     }
 
-    fn element(&self, cx: &Context<Review>) -> AnyElement {
+    fn element(&self, review: &Review, cx: &Context<Review>) -> AnyElement {
         let p = *cx.palette();
         let fallback = self
             .content
@@ -576,22 +620,30 @@ impl Section {
                 cx,
             ),
         };
+        let inline = matches!(&content.view, SectionView::Diff(view)
+            if review.thread_block_row(view, &self.thread).is_some());
         root.child(div().flex_1().min_h_0().child(diff))
-            .child(thread_panel(&self.thread, Some(&content.history), cx))
+            .children((!inline).then(|| {
+                thread_panel(
+                    &self.thread,
+                    Some(&content.history),
+                    review.thread_controls(&self.thread, false, cx),
+                    cx,
+                )
+            }))
             .into_any_element()
     }
 }
 
-fn section_diff(
-    view: &Entity<SplitDiff>,
-    anchor: Option<Range<u32>>,
-    cx: &Context<Review>,
-) -> AnyElement {
+fn section_diff(view: &DiffView, anchor: Option<Range<u32>>, cx: &Context<Review>) -> AnyElement {
     let p = *cx.palette();
     let diff = view.clone();
     let numbers = canvas(
         move |_, window, cx| {
-            let view = diff.read(cx);
+            let DiffView::Split(view, blocks) = &diff else {
+                return Vec::new();
+            };
+            let view = view.read(cx);
             let (bounds, offset) = {
                 let scroll = view.scroll.0.borrow();
                 (scroll.base_handle.bounds(), scroll.base_handle.offset().y)
@@ -599,9 +651,14 @@ fn section_diff(
             let top = (-f32::from(offset) / ROW).floor().max(0.0) as usize;
             let visible = (f32::from(bounds.size.height) / ROW).ceil() as usize + 1;
             let width = px(view.number_width());
-            let visible_numbers: Vec<_> = (top..(top + visible).min(view.row_count()))
+            let blocks = blocks.borrow();
+            let visible_numbers: Vec<_> = (top..(top + visible).min(view.display_row_count()))
                 .filter_map(|i| {
-                    let row = &view.diff().rows[view.rows()[i].left?];
+                    let (line, block) = blocks.line_at(i);
+                    if block {
+                        return None;
+                    }
+                    let row = &view.diff().rows[view.rows()[line].left?];
                     Some((i, row.old?, row.kind))
                 })
                 .collect();
@@ -661,7 +718,7 @@ fn section_diff(
         .relative()
         .size_full()
         .overflow_hidden()
-        .child(view.clone())
+        .child(view.element())
         .child(numbers)
         .into_any_element()
 }
@@ -750,9 +807,61 @@ fn snippet_number(row: &FallbackRow, side: Side) -> Option<u32> {
 pub(super) fn thread_panel(
     thread: &Thread,
     history: Option<&History>,
-    cx: &Context<Review>,
+    controls: ThreadControls,
+    cx: &App,
 ) -> AnyElement {
     let p = cx.palette();
+    let inline = controls.inline;
+    let selector = if inline {
+        format!("comment-inline-{}", thread.id)
+    } else {
+        "comment-thread-panel".to_owned()
+    };
+    let panel = div()
+        .id(gpui::SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .flex_none()
+        .w_full()
+        .min_w_0()
+        .bg(hsla(p.surface))
+        .border_t_1()
+        .border_color(hsla(p.border));
+    let id = thread.id.clone();
+    let review = controls.review;
+    if controls.collapsed {
+        let label = format!("{} · {}", t("comments.resolved"), author(thread));
+        let selector = format!("comment-expand-{id}");
+        return panel
+            .flex()
+            .child(
+                div()
+                    .id("comment-expand")
+                    .debug_selector(move || selector.clone())
+                    .flex_none()
+                    .child(Button::new("expand", label).size(Size::Sm).on_click(
+                        move |_, _, cx| {
+                            let _ = review.update(cx, |review, cx| {
+                                review.toggle_resolved_thread(&id, cx);
+                            });
+                        },
+                    )),
+            )
+            .into_any_element();
+    }
+    let label = if thread.resolved {
+        t("comments.unresolve")
+    } else {
+        t("comments.resolve")
+    };
+    let action = Button::new("resolve", label)
+        .size(Size::Sm)
+        .disabled(controls.pending)
+        .on_click({
+            let id = id.clone();
+            move |_, _, cx| {
+                let _ = review.update(cx, |review, cx| review.resolve_thread(&id, cx));
+            }
+        });
     let change = |(index, item): (usize, &Change)| {
         div()
             .id(("comment-change", index))
@@ -827,19 +936,13 @@ pub(super) fn thread_panel(
         }
     }
     entries.extend(changes.map(|item| change(item).into_any_element()));
-    div()
-        .id("comment-thread-panel")
-        .debug_selector(|| "comment-thread-panel".into())
-        .max_h(px(184.0))
-        .flex_none()
+    let body = div()
+        .id("comment-messages")
+        .min_h_0()
         .overflow_y_scroll()
-        .p(px(space::S3))
         .flex()
         .flex_col()
         .gap(px(space::S2))
-        .bg(hsla(p.surface))
-        .border_t_1()
-        .border_color(hsla(p.border))
         .children(entries)
         .children(history.map(|history| {
             div()
@@ -847,6 +950,26 @@ pub(super) fn thread_panel(
                 .debug_selector(|| "comment-since-status".into())
                 .self_start()
                 .child(Badge::new(t(history.status.message_key())))
-        }))
+        }));
+    let body = if inline { body.flex_1() } else { body };
+    let selector = format!("comment-resolve-{id}");
+    let panel = panel.p(px(space::S3)).flex().flex_col();
+    let panel = if inline {
+        panel.h_full()
+    } else {
+        panel.max_h(px(PANEL_MAX_HEIGHT))
+    };
+    panel
+        .text_size(px(text::SM))
+        .line_height(px(lievre_gpui::core::line::body(text::SM)))
+        .child(body)
+        .child(
+            div()
+                .id("comment-resolve-control")
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .self_start()
+                .child(action),
+        )
         .into_any_element()
 }

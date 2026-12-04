@@ -1,6 +1,6 @@
 //! The window: the PR's files on the left (lievre's FileList), the open files as tabs (Tabs),
 //! and the selected file's whole diff on the right, in one or two columns.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -27,6 +27,7 @@ use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{space, text, weight};
 use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::ROW;
+use lievre_gpui::ui::diff::Block as DiffBlock;
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
 use lievre_gpui::ui::segmented::SegmentedControl;
 use lievre_gpui::ui::split::{Side, SplitDiff, SplitDiffEvent};
@@ -61,40 +62,146 @@ fn warn(key: &str, error: &anyhow::Error) {
 
 #[derive(Clone)]
 pub enum DiffView {
-    Unified(Entity<UnifiedDiff>),
-    Split(Entity<SplitDiff>),
+    Unified(Entity<UnifiedDiff>, Rc<RefCell<DiffBlocks>>),
+    Split(Entity<SplitDiff>, Rc<RefCell<DiffBlocks>>),
+}
+
+#[derive(Default)]
+pub struct DiffBlocks {
+    revision: Option<u64>,
+    slots: Vec<BlockSlot>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BlockSlot {
+    id: gpui::ElementId,
+    line: usize,
+    start: usize,
+    end: usize,
+}
+
+impl DiffBlocks {
+    fn display_row(&self, line: usize) -> usize {
+        let before = self.slots.partition_point(|slot| slot.line < line);
+        self.slots[..before]
+            .last()
+            .map_or(line, |slot| line + (slot.end - slot.line - 1))
+    }
+
+    fn line_at(&self, display: usize) -> (usize, bool) {
+        let before = self.slots.partition_point(|slot| slot.end <= display);
+        if let Some(slot) = self.slots.get(before).filter(|slot| slot.start <= display) {
+            return (slot.line, true);
+        }
+        let spacer_rows = self.slots[..before]
+            .last()
+            .map_or(0, |slot| slot.end - slot.line - 1);
+        (display - spacer_rows, false)
+    }
 }
 
 impl DiffView {
     fn element(&self) -> AnyElement {
         match self {
-            Self::Unified(view) => view.clone().into_any_element(),
-            Self::Split(view) => view.clone().into_any_element(),
+            Self::Unified(view, ..) => view.clone().into_any_element(),
+            Self::Split(view, ..) => view.clone().into_any_element(),
         }
     }
 
     fn set_viewed(&self, viewed: Vec<bool>, cx: &mut App) {
         match self {
-            Self::Unified(view) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
-            Self::Split(view) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
+            Self::Unified(view, ..) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
+            Self::Split(view, ..) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
         }
     }
 
     fn scroll<'a>(&self, cx: &'a App) -> &'a UniformListScrollHandle {
         match self {
-            Self::Unified(view) => &view.read(cx).scroll,
-            Self::Split(view) => &view.read(cx).scroll,
+            Self::Unified(view, ..) => &view.read(cx).scroll,
+            Self::Split(view, ..) => &view.read(cx).scroll,
         }
     }
 
     fn drawn_row(&self, row: usize, cx: &App) -> Option<usize> {
+        Some(
+            self.blocks()
+                .borrow()
+                .display_row(self.paired_row(row, cx)?),
+        )
+    }
+
+    fn paired_row(&self, row: usize, cx: &App) -> Option<usize> {
         match self {
-            Self::Unified(view) => (row < view.read(cx).row_count()).then_some(row),
-            Self::Split(view) => view
+            Self::Unified(view, ..) => (row < view.read(cx).row_count()).then_some(row),
+            Self::Split(view, ..) => view
                 .read(cx)
                 .rows()
                 .iter()
                 .position(|pair| pair.left == Some(row) || pair.right == Some(row)),
+        }
+    }
+
+    fn blocks(&self) -> &RefCell<DiffBlocks> {
+        match self {
+            Self::Unified(_, blocks) | Self::Split(_, blocks) => blocks,
+        }
+    }
+
+    fn set_blocks(&self, revision: u64, blocks: Vec<DiffBlock>, cx: &mut App) {
+        let mut slots: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| Some((self.paired_row(block.after, cx)?, block)))
+            .collect();
+        slots.sort_by_key(|(line, _)| *line);
+        let mut extra = 0;
+        let slots: Vec<_> = slots
+            .into_iter()
+            .map(|(line, block)| {
+                let start = line + 1 + extra;
+                // Use the same pixel-to-uniform-row rounding as lievre.
+                extra += (block.height / ROW - 1e-3).ceil().max(1.0) as usize;
+                BlockSlot {
+                    id: block.id.clone(),
+                    line,
+                    start,
+                    end: line + 1 + extra,
+                }
+            })
+            .collect();
+        let scroll = self.scroll(cx);
+        let queued = scroll.0.borrow().deferred_scroll_to_item;
+        let mut layout = self.blocks().borrow_mut();
+        let old_top = queued.map_or_else(|| top_row(scroll), |item| item.item_index);
+        let (line, inside_block) = layout.line_at(old_top);
+        let changed = layout.slots != slots;
+        let new_top = if inside_block {
+            let index = layout.slots.partition_point(|slot| slot.end <= old_top);
+            let old = &layout.slots[index];
+            slots
+                .iter()
+                .find(|slot| slot.id == old.id)
+                .map(|slot| (slot.start + old_top - old.start).min(slot.end - 1))
+        } else {
+            None
+        };
+        *layout = DiffBlocks {
+            revision: Some(revision),
+            slots,
+        };
+        if changed {
+            let (strategy, offset) = queued.map_or((gpui::ScrollStrategy::Top, 0), |item| {
+                (item.strategy, item.offset)
+            });
+            scroll.scroll_to_item_strict_with_offset(
+                new_top.unwrap_or_else(|| layout.display_row(line)),
+                strategy,
+                offset,
+            );
+        }
+        drop(layout);
+        match self {
+            Self::Unified(view, ..) => view.update(cx, |view, cx| view.set_blocks(blocks, cx)),
+            Self::Split(view, ..) => view.update(cx, |view, cx| view.set_blocks(blocks, cx)),
         }
     }
 
@@ -103,10 +210,10 @@ impl DiffView {
         let Some(span) = diff.hunks.get(hunk) else {
             return 0;
         };
-        if let Self::Split(view) = self {
+        if let Self::Split(view, ..) = self {
             let band = view.read(cx).band(hunk);
             if !band.is_empty() {
-                return band.start;
+                return self.blocks().borrow().display_row(band.start);
             }
         }
         // A comparison can replace a PR change with context only.
@@ -136,29 +243,30 @@ impl DiffView {
 
     fn diff<'a>(&self, cx: &'a App) -> &'a FileDiff {
         match self {
-            Self::Unified(view) => view.read(cx).diff(),
-            Self::Split(view) => view.read(cx).diff(),
+            Self::Unified(view, ..) => view.read(cx).diff(),
+            Self::Split(view, ..) => view.read(cx).diff(),
         }
     }
 
     fn top_diff_row(&self, cx: &App) -> usize {
+        let top = self.blocks().borrow().line_at(top_row(self.scroll(cx))).0;
         match self {
-            Self::Unified(view) => top_row(&view.read(cx).scroll),
-            Self::Split(view) => {
+            Self::Unified(..) => top,
+            Self::Split(view, ..) => {
                 let view = view.read(cx);
-                split_top_to_diff_row(view.rows(), top_row(&view.scroll))
+                split_top_to_diff_row(view.rows(), top)
             }
         }
     }
 
     fn scroll_to(&self, scroll: PrScroll, cx: &mut App) {
         match self {
-            Self::Unified(view) => view.update(cx, |view, cx| {
+            Self::Unified(view, ..) => view.update(cx, |view, cx| {
                 if let Some(row) = scroll.row(view.diff()) {
                     view.scroll_to_line(row, cx);
                 }
             }),
-            Self::Split(view) => view.update(cx, |view, cx| {
+            Self::Split(view, ..) => view.update(cx, |view, cx| {
                 if let Some(row) = scroll.row(view.diff()) {
                     view.scroll_to_line(row, cx);
                 }
@@ -169,16 +277,18 @@ impl DiffView {
     #[cfg(feature = "capture")]
     pub fn row_count(&self, cx: &App) -> usize {
         match self {
-            Self::Unified(view) => view.read(cx).row_count(),
-            Self::Split(view) => view.read(cx).row_count(),
+            Self::Unified(view, ..) => view.read(cx).row_count(),
+            Self::Split(view, ..) => view.read(cx).row_count(),
         }
     }
 
     #[cfg(feature = "capture")]
     pub fn scroll_to_end(&self, cx: &mut App) {
         match self {
-            Self::Unified(view) => view.update(cx, |view, cx| view.scroll_to_line(usize::MAX, cx)),
-            Self::Split(view) => view.update(cx, |view, cx| {
+            Self::Unified(view, ..) => {
+                view.update(cx, |view, cx| view.scroll_to_line(usize::MAX, cx))
+            }
+            Self::Split(view, ..) => view.update(cx, |view, cx| {
                 // The last diff row may be paired above the bottom of the longer column.
                 let last = split_top_to_diff_row(view.rows(), view.row_count().saturating_sub(1));
                 view.scroll_to_line(last, cx);
@@ -1134,7 +1244,7 @@ impl Review {
                                             save_viewed(this, unified_viewed(event), cx);
                                         }
                                     });
-                                (DiffView::Unified(view), subscription)
+                                (DiffView::Unified(view, Default::default()), subscription)
                             }
                             DiffMode::Split => {
                                 let view = cx.new(|cx| {
@@ -1203,7 +1313,7 @@ impl Review {
                                             save_viewed(this, split_viewed(event), cx);
                                         }
                                     });
-                                (DiffView::Split(view), subscription)
+                                (DiffView::Split(view, Default::default()), subscription)
                             }
                         };
                         FileState::Shown {
@@ -1613,6 +1723,7 @@ impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_comparison(cx);
         self.sync_comment_placement(cx);
+        self.sync_comment_blocks(cx);
         self.finish_comment_reveal(cx);
         let (focus, _) = self.focus.get_or_insert_with(|| {
             let focus = cx.focus_handle();
@@ -1726,6 +1837,7 @@ impl Render for Review {
                                     .child(header)
                                     .children((!self.in_comment_section()).then_some(tabs))
                                     .children(self.comments_warning(cx))
+                                    .children(self.resolve_warning(cx))
                                     .children(banner.map(|spec| self.banner_element(&spec, cx)))
                                     .child(
                                         div()

@@ -446,15 +446,16 @@ impl Review {
                     .unwrap_or(normal_top)
             })
         };
+        *view.blocks().borrow_mut() = Default::default();
         match &view {
-            DiffView::Unified(view) => view.update(cx, |view, cx| {
+            DiffView::Unified(view, ..) => view.update(cx, |view, cx| {
                 view.set_diff(diff, cx);
                 view.set_viewed(viewed, cx);
                 if let Some((old, new)) = spans {
                     view.set_spans(old, new, cx);
                 }
             }),
-            DiffView::Split(view) => view.update(cx, |view, cx| {
+            DiffView::Split(view, ..) => view.update(cx, |view, cx| {
                 view.set_diff(diff, cx);
                 view.set_viewed(viewed, cx);
                 if let Some((old, new)) = spans {
@@ -667,11 +668,11 @@ impl Review {
         let overlays = canvas(
             move |_, window, cx| {
                 let (scroll, width, pairs) = match &diff_view {
-                    DiffView::Unified(view) => {
+                    DiffView::Unified(view, ..) => {
                         let view = view.read(cx);
                         (&view.scroll, view.number_width(), None)
                     }
-                    DiffView::Split(view) => {
+                    DiffView::Split(view, ..) => {
                         let view = view.read(cx);
                         (&view.scroll, view.number_width(), Some(view.rows()))
                     }
@@ -687,10 +688,15 @@ impl Review {
                 let mut numbers = Vec::new();
                 if let Some(numbers_by_row) = &historical {
                     let count = pairs.map_or(diff.rows.len(), <[_]>::len);
-                    for i in top..(top + visible).min(count) {
+                    let blocks = diff_view.blocks().borrow();
+                    for i in top..top + visible {
+                        let (line, block) = blocks.line_at(i);
+                        if block || line >= count {
+                            continue;
+                        }
                         let row = match pairs {
-                            Some(pairs) => pairs[i].left,
-                            None => Some(i),
+                            Some(pairs) => pairs[line].left,
+                            None => Some(line),
                         };
                         let Some(row) = row else {
                             continue;

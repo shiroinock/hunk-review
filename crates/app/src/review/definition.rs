@@ -1191,7 +1191,7 @@ mod tests {
                             view
                         });
                         let subscription = cx.subscribe(&view, |_, _, _, _| {});
-                        (DiffView::Unified(view), subscription)
+                        (DiffView::Unified(view, Default::default()), subscription)
                     }
                     DiffMode::Split => {
                         let view = cx.new(|cx| {
@@ -1200,7 +1200,7 @@ mod tests {
                             view
                         });
                         let subscription = cx.subscribe(&view, |_, _, _, _| {});
-                        (DiffView::Split(view), subscription)
+                        (DiffView::Split(view, Default::default()), subscription)
                     }
                 };
                 ready.files.insert(
@@ -1691,12 +1691,12 @@ mod tests {
                     DiffMode::Unified => {
                         let view = cx.new(|cx| UnifiedDiff::new(diff, cx));
                         let subscription = cx.subscribe(&view, |_, _, _, _| {});
-                        (DiffView::Unified(view), subscription)
+                        (DiffView::Unified(view, Default::default()), subscription)
                     }
                     DiffMode::Split => {
                         let view = cx.new(|cx| SplitDiff::new(diff, cx));
                         let subscription = cx.subscribe(&view, |_, _, _, _| {});
-                        (DiffView::Split(view), subscription)
+                        (DiffView::Split(view, Default::default()), subscription)
                     }
                 };
                 let State::Ready(ready) = &mut review.state else {
@@ -1784,7 +1784,7 @@ mod tests {
                     let view = cx.new(|cx| UnifiedDiff::new(diff.clone(), cx));
                     let subscription = cx.subscribe(&view, |_, _, _, _| {});
                     FileState::Shown {
-                        view: DiffView::Unified(view),
+                        view: DiffView::Unified(view, Default::default()),
                         normal: None,
                         _subscription: subscription,
                     }
@@ -1830,7 +1830,7 @@ mod tests {
                 unreachable!()
             };
             let Some(FileState::Shown {
-                view: DiffView::Unified(view),
+                view: DiffView::Unified(view, ..),
                 ..
             }) = ready.files.get(&0)
             else {
@@ -1987,8 +1987,8 @@ mod tests {
             };
             cx.update(|window, cx| {
                 let focus = match shown(cx) {
-                    DiffView::Unified(view) => view.focus_handle(cx),
-                    DiffView::Split(view) => view.focus_handle(cx),
+                    DiffView::Unified(view, ..) => view.focus_handle(cx),
+                    DiffView::Split(view, ..) => view.focus_handle(cx),
                 };
                 window.focus(&focus, cx);
             });
@@ -2000,11 +2000,11 @@ mod tests {
 
                 window.draw(cx).clear(cx);
                 let (row, scroll) = match shown(cx) {
-                    DiffView::Unified(view) => {
+                    DiffView::Unified(view, ..) => {
                         let view = view.read(cx);
                         (view.diff().hunks[1].rows.start, view.scroll.clone())
                     }
-                    DiffView::Split(view) => {
+                    DiffView::Split(view, ..) => {
                         let view = view.read(cx);
                         (view.band(1).start, view.scroll.clone())
                     }
@@ -2143,8 +2143,8 @@ mod tests {
                 );
                 assert!(matches!(
                     (wanted, shown(cx)),
-                    (DiffMode::Unified, DiffView::Unified(_))
-                        | (DiffMode::Split, DiffView::Split(_))
+                    (DiffMode::Unified, DiffView::Unified(..))
+                        | (DiffMode::Split, DiffView::Split(..))
                 ));
             });
             cx.simulate_keystrokes("ctrl-shift-tab");

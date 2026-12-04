@@ -287,9 +287,10 @@ fn comments_timeline_threads_and_sections(cx: &mut TestAppContext) {
         (ready.active_tab(), top_row(view.scroll(cx)))
     });
 
-    // A visible comment opens its anchored row in the existing file view.
+    // A visible comment opens its block in the existing file view.
     click(cx, "timeline-comment-3");
-    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+    assert!(cx.debug_bounds("comment-thread-panel").is_none());
     assert!(cx.debug_bounds("since-comment").is_none());
 
     cx.simulate_keystrokes("o");
@@ -299,6 +300,8 @@ fn comments_timeline_threads_and_sections(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("commented-version").is_some());
     assert!(cx.debug_bounds("comment-now").is_some());
     assert!(cx.debug_bounds("comment-old-number-2").is_some());
+    assert!(cx.debug_bounds("comment-inline-buried").is_some());
+    assert!(cx.debug_bounds("comment-thread-panel").is_none());
     assert!(cx.debug_bounds("comment-since-status").is_some());
     let root = cx.debug_bounds("comment-message-0").unwrap().center().y;
     let change = cx.debug_bounds("comment-change-0").unwrap().center().y;
@@ -315,7 +318,7 @@ fn comments_timeline_threads_and_sections(cx: &mut TestAppContext) {
         let SectionView::Diff(view) = &content.view else {
             unreachable!()
         };
-        let diff = view.read(cx).diff();
+        let diff = view.diff(cx);
         assert_eq!(diff.rows[diff.row_of_old(2).unwrap()].text, "anchor");
         assert_eq!(diff.rows[diff.row_of_new(2).unwrap()].text, "after");
         let State::Ready(ready) = &review.state else {
@@ -490,6 +493,7 @@ fn file_comment_keeps_its_column_and_threads_survive_missing_marks(cx: &mut Test
     assert!(cx.debug_bounds("status-open-buried").is_none());
     click(cx, "comment-thread-0");
     assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    assert!(cx.debug_bounds("comment-resolve-file").is_some());
     assert!(cx.debug_bounds("since-comment").is_none());
 
     cx.update(|_, cx| {
@@ -512,13 +516,19 @@ fn file_comment_keeps_its_column_and_threads_survive_missing_marks(cx: &mut Test
 }
 
 #[gpui::test]
-fn multi_line_reveal_scrolls_to_the_start(cx: &mut TestAppContext) {
+fn multi_line_reveal_scrolls_to_its_block_after_the_end(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
+    crate::diff_mode::save(
+        &fixture.session.dirs.state.join("diff-mode"),
+        crate::diff_mode::DiffMode::Split,
+    )
+    .unwrap();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
     cx.run_until_parked();
     draw(cx);
     cx.run_until_parked();
+    draw(cx);
     cx.update(|_, cx| {
         review.update(cx, |review, cx| {
             review.open_thread(3, cx);
@@ -529,11 +539,18 @@ fn multi_line_reveal_scrolls_to_the_start(cx: &mut TestAppContext) {
             let FileState::Shown { view, .. } = &ready.files[&0] else {
                 unreachable!()
             };
-            let start = view.diff(cx).row_of_new(1).unwrap();
             let end = view.diff(cx).row_of_new(2).unwrap();
+            let blocks = review.file_comment_blocks(0, view, cx);
+            let index = blocks.len() - 1;
+            assert_eq!(blocks[index].after, end);
+            assert_eq!(blocks[index].side, BlockSide::Right);
+            assert_eq!(blocks[0].height, 33.0);
             let scroll = view.scroll(cx).0.borrow().deferred_scroll_to_item.unwrap();
-            assert_eq!(scroll.item_index, view.drawn_row(start, cx).unwrap());
-            assert_ne!(scroll.item_index, view.drawn_row(end, cx).unwrap());
+            assert_eq!(
+                scroll.item_index,
+                review.thread_block_row(view, &review.threads()[3]).unwrap()
+            );
+            assert!(scroll.item_index > view.drawn_row(end, cx).unwrap());
         });
     });
 
@@ -547,8 +564,128 @@ fn multi_line_reveal_scrolls_to_the_start(cx: &mut TestAppContext) {
         let SectionView::Diff(view) = &section.content.as_ref().unwrap().view else {
             unreachable!()
         };
-        assert_eq!(top_row(&view.read(cx).scroll), 0);
+        assert_eq!(top_row(view.scroll(cx)), 0);
     });
+}
+
+#[gpui::test]
+fn resolve_button_updates_the_timeline_threads_progress_and_block(cx: &mut TestAppContext) {
+    set_test_locale("en");
+    let fixture = Fixture::new();
+    let root = &fixture.temp.0;
+    let page = fs::read_to_string(root.join("comments.json")).unwrap();
+    let visible = page.rfind(r#""isResolved":false"#).unwrap();
+    let mut resolved_page = page.clone();
+    resolved_page.replace_range(
+        visible..visible + r#""isResolved":false"#.len(),
+        r#""isResolved":true"#,
+    );
+    fs::write(root.join("resolved.json"), resolved_page).unwrap();
+    fs::write(root.join("deny"), "").unwrap();
+    fs::write(
+        &fixture.session.gh.program,
+        r#"#!/bin/sh
+set -eu
+root="${0%/*}/.."
+test "$1 $2 $3 $4 $5" = "api --hostname example.test graphql -f"
+case "$6" in
+  *'reviewThreads(first: 50, after: $cursor)'*)
+    page="$root/comments.json"
+    if [ -s "$root/resolved" ]; then
+      IFS= read -r resolved < "$root/resolved"
+      if [ "$resolved" = true ]; then page="$root/resolved.json"; fi
+    fi
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$page"
+    exit 0 ;;
+  *'unresolveReviewThread(input: {threadId: $threadId})'*) field=unresolveReviewThread; value=false ;;
+  *'resolveReviewThread(input: {threadId: $threadId})'*) field=resolveReviewThread; value=true ;;
+  *) exit 2 ;;
+esac
+test "$#" = 8
+test "$7 $8" = '-f threadId=visible'
+printf '%s\n' "$field" >> "$root/mutations"
+if [ -f "$root/deny" ]; then
+  printf '%s\n' '{"errors":[{"message":"Denied ghp_resolve_token"}]}'
+  exit 1
+fi
+printf '%s\n' "$value" > "$root/resolved"
+printf '{"data":{"%s":{"thread":{"isResolved":%s}}}}\n' "$field" "$value"
+"#,
+    )
+    .unwrap();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    click(cx, "timeline-comment-3");
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+    assert!(cx.debug_bounds("comment-thread-panel").is_none());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            let FileState::Shown { view, .. } = &ready.files[&0] else {
+                unreachable!()
+            };
+            let blocks = review.file_comment_blocks(0, view, cx);
+            assert_eq!(blocks.len(), 2);
+            assert!(blocks.iter().all(|block| block.side == BlockSide::Both));
+        });
+    });
+
+    click(cx, "comment-resolve-visible");
+    assert!(cx.debug_bounds("comment-resolve-failed").is_some());
+    assert!(cx.debug_bounds("comment-thread-3").is_some());
+    assert!(cx.debug_bounds("comment-resolved-3").is_none());
+    assert!(cx.update(|_, cx| {
+        review
+            .read(cx)
+            .comment_progress_label()
+            .unwrap()
+            .starts_with("1/4")
+    }));
+    let log = fs::read_to_string(root.join("commands.log")).unwrap();
+    assert!(log.contains("Denied ghp_"));
+    assert!(!log.contains("ghp_resolve_token"));
+
+    fs::remove_file(root.join("deny")).unwrap();
+    click(cx, "comment-resolve-visible");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comment-resolve-failed").is_none());
+    assert!(cx.debug_bounds("comment-thread-3").is_none());
+    assert!(cx.debug_bounds("comments-resolved-hidden").is_some());
+    assert!(cx.debug_bounds("comment-resolved-3").is_some());
+    assert!(cx.debug_bounds("comment-resolve-visible").is_none());
+    assert!(cx.debug_bounds("comment-expand-visible").is_some());
+    assert!(cx.update(|_, cx| {
+        review
+            .read(cx)
+            .comment_progress_label()
+            .unwrap()
+            .starts_with("2/4")
+    }));
+
+    click(cx, "comment-expand-visible");
+    click(cx, "comment-resolve-visible");
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comment-thread-3").is_some());
+    assert!(cx.debug_bounds("comment-resolved-3").is_none());
+    assert!(cx.update(|_, cx| {
+        review
+            .read(cx)
+            .comment_progress_label()
+            .unwrap()
+            .starts_with("1/4")
+    }));
+    assert_eq!(
+        fs::read_to_string(root.join("mutations")).unwrap(),
+        "resolveReviewThread\nresolveReviewThread\nunresolveReviewThread\n"
+    );
 }
 
 #[test]
@@ -649,6 +786,11 @@ fn historical_columns_reuse_anchor_placement_and_cached_matches(cx: &mut TestApp
 #[gpui::test]
 fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
+    crate::diff_mode::save(
+        &fixture.session.dirs.state.join("diff-mode"),
+        crate::diff_mode::DiffMode::Split,
+    )
+    .unwrap();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
     cx.run_until_parked();
@@ -743,6 +885,12 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
             let FileState::Shown { view, .. } = &ready.files[&0] else {
                 unreachable!()
             };
+            let blocks = review.file_comment_blocks(0, view, cx);
+            assert!(blocks.iter().any(|block| {
+                block.side == BlockSide::Left
+                    && Some(block.after) == review.comment_historical_row(0, 2)
+            }));
+            assert!(review.revealed_thread(cx).is_some());
             assert_eq!(
                 view.scroll(cx)
                     .0
@@ -1089,7 +1237,7 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
     cx.update(|_, cx| review.update(cx, |review, cx| review.open_thread(3, cx)));
     cx.run_until_parked();
     draw(cx);
-    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
 
     fs::rename(git_dir, &moved).unwrap();
     cx.update(|_, cx| {
@@ -1229,10 +1377,13 @@ fn queued_reveal_only_uses_placement_from_its_generation(cx: &mut TestAppContext
         });
         cx.run_until_parked();
         draw(cx);
-        assert_eq!(
-            cx.debug_bounds("comment-thread-panel").is_some(),
-            !superseded
-        );
+        cx.update(|_, cx| {
+            let reveal = &review.read(cx).comments.reveal;
+            assert_eq!(
+                reveal.as_ref().is_some_and(|reveal| !reveal.pending),
+                !superseded
+            );
+        });
     }
 }
 
@@ -1249,7 +1400,9 @@ fn section_keeps_loaded_thread_and_diff_while_waiting_for_a_timeline(cx: &mut Te
     cx.update(|_, cx| {
         review.update(cx, |review, cx| {
             let section = review.comments.section.as_ref().unwrap();
-            let SectionView::Diff(view) = &section.content.as_ref().unwrap().view else {
+            let SectionView::Diff(DiffView::Split(view, ..)) =
+                &section.content.as_ref().unwrap().view
+            else {
                 unreachable!()
             };
             let old_view = view.clone();
@@ -1262,7 +1415,9 @@ fn section_keeps_loaded_thread_and_diff_while_waiting_for_a_timeline(cx: &mut Te
             review.refresh_comment_view(&threads, cx);
             let section = review.comments.section.as_ref().unwrap();
             assert_eq!(section.thread, old_thread);
-            let SectionView::Diff(view) = &section.content.as_ref().unwrap().view else {
+            let SectionView::Diff(DiffView::Split(view, ..)) =
+                &section.content.as_ref().unwrap().view
+            else {
                 unreachable!()
             };
             assert_eq!(view.entity_id(), old_view.entity_id());
@@ -1489,18 +1644,18 @@ fn navigation_preserves_reveal_until_the_file_changes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     draw(cx);
     click(cx, "timeline-comment-3");
-    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
     cx.simulate_keystrokes("j");
     draw(cx);
-    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
     cx.simulate_keystrokes("v");
     cx.run_until_parked();
     draw(cx);
-    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
     cx.simulate_keystrokes("]");
     cx.run_until_parked();
     draw(cx);
-    assert!(cx.debug_bounds("comment-thread-panel").is_none());
+    assert!(cx.debug_bounds("comment-inline-visible").is_none());
     cx.update(|_, cx| {
         let State::Ready(ready) = &review.read(cx).state else {
             unreachable!()
@@ -1732,7 +1887,7 @@ fn refreshed_reveal_moves_to_the_new_target_and_notices_removal(cx: &mut TestApp
     cx.run_until_parked();
     draw(cx);
     click(cx, "timeline-comment-3");
-    assert!(cx.debug_bounds("comment-thread-panel").is_some());
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
 
     let page = fixture.temp.0.join("comments.json");
     let text = fs::read_to_string(&page).unwrap();
