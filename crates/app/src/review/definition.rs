@@ -981,6 +981,408 @@ mod tests {
 
     #[cfg(debug_assertions)]
     #[gpui::test]
+    fn comparison_keys_pin_versions_paint_old_rows_and_mark_at_t(cx: &mut TestAppContext) {
+        use crate::diff_mode::DiffMode;
+        use crate::review::comparison::NormalDiff;
+        use crate::review::{DiffView, FileCatchup, file_diff};
+        use crate::review_progress::Hunks;
+        use hunk_review_core::catchup::HunkState;
+        use hunk_review_core::hunk::{Hunk, Layout, LineKind::*, Text};
+        use hunk_review_core::interdiff::{ChangedHunk, CompareFrom, Note, PreviousDiff};
+        use hunk_review_core::marks::Marks;
+        use hunk_review_core::space::{Commit as ChangeCommit, NotMarkedReason};
+        use hunk_review_core::timeline::{Commit, CommitState, TimelineEntry};
+        use lievre_gpui::ui::{split::SplitDiff, unified::UnifiedDiff};
+
+        let last = "2".repeat(40);
+        let pinned = "3".repeat(40);
+        let gap_lines = 96;
+        let gap = "between\n".repeat(gap_lines);
+        let tail = "after\n".repeat(128);
+        let last_line = 10 + gap_lines as u32;
+        let base = Text::new(
+            format!("base first\na\nb\nc\nd\ne\nf\ng\nh\n{gap}base last\n{tail}").into_bytes(),
+        );
+        let head = Text::new(
+            format!("new first\na\nb\nc\nd\ne\nf\ng\nh\n{gap}new last\n{tail}").into_bytes(),
+        );
+        let layout = Layout::build(
+            b"pr.ts",
+            &base,
+            &head,
+            &[
+                Hunk {
+                    old_start: 1,
+                    old_len: 1,
+                    new_start: 1,
+                    new_len: 1,
+                    lines: vec![Del, Add],
+                },
+                Hunk {
+                    old_start: last_line,
+                    old_len: 1,
+                    new_start: last_line,
+                    new_len: 1,
+                    lines: vec![Del, Add],
+                },
+            ],
+        )
+        .unwrap();
+        let previous = Text::new(
+            format!("extra\nlast first\na\nb\nc\nlast middle\ne\nf\ng\nh\n{gap}last last\n{tail}")
+                .into_bytes(),
+        );
+        let mut previous_lines = vec![Del, Del, Add, Context, Context, Context, Del, Add];
+        previous_lines.extend(std::iter::repeat_n(Context, 4 + gap_lines));
+        previous_lines.extend([Del, Add]);
+        let previous_layout = Layout::build(
+            b"pr.ts",
+            &previous,
+            &head,
+            &[Hunk {
+                old_start: 1,
+                old_len: last_line + 1,
+                new_start: 1,
+                new_len: last_line,
+                lines: previous_lines,
+            }],
+        )
+        .unwrap();
+        let previous = Arc::new(PreviousDiff {
+            head: last.clone(),
+            old: previous,
+            new: head.clone(),
+            layout: previous_layout,
+        });
+        let pinned_text = Text::new(
+            format!("pinned first\na\nb\nc\npinned middle\ne\nf\ng\nh\n{gap}new last\n{tail}")
+                .into_bytes(),
+        );
+        let pinned_layout = Layout::build(
+            b"pr.ts",
+            &pinned_text,
+            &head,
+            &[
+                Hunk {
+                    old_start: 1,
+                    old_len: 1,
+                    new_start: 1,
+                    new_len: 1,
+                    lines: vec![Del, Add],
+                },
+                Hunk {
+                    old_start: 5,
+                    old_len: 1,
+                    new_start: 5,
+                    new_len: 1,
+                    lines: vec![Del, Add],
+                },
+            ],
+        )
+        .unwrap();
+        let pinned_diff = Arc::new(PreviousDiff {
+            head: pinned.clone(),
+            old: pinned_text,
+            new: head.clone(),
+            layout: pinned_layout,
+        });
+
+        for mode in DiffMode::OPTIONS {
+            let temp = TempDir::new();
+            let (worker, _) = Worker::fake_requests();
+            cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+            let (review, cx) = cx.add_window_view(|_, cx| {
+                let mut review = hover_review(&temp.0, worker, cx);
+                review.mode = mode;
+                review.comparison.fixture.entries = Some(vec![
+                    TimelineEntry::Base {
+                        merge_base: "0".repeat(40),
+                    },
+                    TimelineEntry::Commit(Commit {
+                        sha: pinned.clone(),
+                        subject: "Fixture".into(),
+                        state: CommitState::Current,
+                        viewed: 0,
+                        available: true,
+                        rebased_onto_main: false,
+                    }),
+                ]);
+                review.comparison.fixture.pinned =
+                    Some((pinned.clone(), Some(pinned_diff.clone())));
+                review.comparison.fixture.explanation = Some(NotMarkedReason {
+                    introduced: Some(ChangeCommit {
+                        sha: pinned.clone(),
+                        subject: String::new(),
+                    }),
+                    removed: Some(ChangeCommit {
+                        sha: "1".repeat(40),
+                        subject: String::new(),
+                    }),
+                });
+                let State::Ready(ready) = &mut review.state else {
+                    unreachable!()
+                };
+                ready.selected_outside = None;
+                ready.outside.clear();
+                ready.marks = Some(Marks::load(&review.session.dirs, &review.pr).unwrap());
+                ready.resolve_hunks(0, Hunks::Known(layout.hunks.clone()));
+                ready.catchup.insert(
+                    0,
+                    FileCatchup::Hunks(vec![
+                        HunkState::Changed {
+                            from: last.clone(),
+                            gone: false,
+                            change: ChangedHunk {
+                                hunk: 0,
+                                previous: previous.clone(),
+                                interdiff_hunks: vec![0],
+                                current_ranges: std::iter::once(0..1).collect(),
+                            },
+                        },
+                        HunkState::Never,
+                    ]),
+                );
+                let normal = NormalDiff {
+                    diff: file_diff(&layout, &base, &head),
+                    layout: layout.clone(),
+                    spans: None,
+                };
+                let diff = normal.diff.clone();
+                let (view, subscription) = match mode {
+                    DiffMode::Unified => {
+                        let view = cx.new(|cx| {
+                            let mut view = UnifiedDiff::new(diff, cx);
+                            view.show_hunks(true, cx);
+                            view
+                        });
+                        let subscription = cx.subscribe(&view, |_, _, _, _| {});
+                        (DiffView::Unified(view), subscription)
+                    }
+                    DiffMode::Split => {
+                        let view = cx.new(|cx| {
+                            let mut view = SplitDiff::new(diff, cx);
+                            view.show_hunks(true, cx);
+                            view
+                        });
+                        let subscription = cx.subscribe(&view, |_, _, _, _| {});
+                        (DiffView::Split(view), subscription)
+                    }
+                };
+                ready.files.insert(
+                    0,
+                    FileState::Shown {
+                        view,
+                        normal: Some(Arc::new(normal)),
+                        _subscription: subscription,
+                    },
+                );
+                // The file loader puts the initial caret in the first hunk.
+                review.prepare_pr_cursor(0, None, cx);
+                review
+            });
+            let draw = |cx: &mut VisualTestContext| {
+                cx.update(|window, cx| window.draw(cx).clear(cx));
+            };
+            let old_row = |cx: &VisualTestContext, line: Option<u32>, text: &str| {
+                cx.read(|cx| {
+                    let State::Ready(ready) = &review.read(cx).state else {
+                        unreachable!()
+                    };
+                    let FileState::Shown { view, .. } = &ready.files[&0] else {
+                        unreachable!()
+                    };
+                    assert!(view.diff(cx).rows.iter().any(|row| {
+                        row.kind == Kind::Del && row.old == line && row.text == text
+                    }));
+                    assert!(view.diff(cx).rows.iter().any(|row| row.text == "base last"));
+                });
+            };
+            let assert_revealed = |cx: &VisualTestContext, hunk: usize| {
+                cx.read(|cx| {
+                    let review = review.read(cx);
+                    let State::Ready(ready) = &review.state else {
+                        unreachable!()
+                    };
+                    let FileState::Shown { view, .. } = &ready.files[&0] else {
+                        unreachable!()
+                    };
+                    let row = view.hunk_display_row(hunk, cx);
+                    let scroll = view.scroll(cx).0.borrow();
+                    let row_height = super::super::ROW;
+                    let offset = (f32::from(review.body_height.get()) / (row_height * 4.0)).round();
+                    let y = f32::from(scroll.base_handle.offset().y) + row_height * row as f32;
+                    let expected = row_height * offset.min(row as f32);
+                    assert!((y - expected).abs() < 1.0, "hunk {hunk}: {y} vs {expected}");
+                });
+            };
+            let count_marks = |cx: &VisualTestContext, count| {
+                cx.read(|cx| {
+                    let review = review.read(cx);
+                    let State::Ready(ready) = &review.state else {
+                        unreachable!()
+                    };
+                    let marks = Marks::load(&review.session.dirs, &review.pr).unwrap();
+                    assert_eq!(marks.count_at(ready.opened.shown_head()), count);
+                    assert_eq!(marks.count_at(&last), 0);
+                });
+            };
+            draw(cx);
+            old_row(cx, None, "last first");
+            assert!(cx.debug_bounds("compare-old-number-2").is_some());
+            cx.simulate_keystrokes("j");
+            draw(cx);
+            assert_revealed(cx, 1);
+            assert!(cx.debug_bounds("compare-old-number-2").is_none());
+            cx.simulate_keystrokes("k");
+            draw(cx);
+            assert_revealed(cx, 0);
+            assert!(cx.debug_bounds("compare-old-number-2").is_some());
+            cx.simulate_keystrokes("c");
+            draw(cx);
+            old_row(cx, Some(1), "base first");
+            assert!(cx.debug_bounds("compare-old-number-2").is_none());
+            cx.simulate_keystrokes("c space");
+            count_marks(cx, 2);
+            // Catch-up has refreshed to Viewed before the second Space.
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    let State::Ready(ready) = &mut review.state else {
+                        unreachable!()
+                    };
+                    ready.catchup.insert(
+                        0,
+                        FileCatchup::Hunks(vec![
+                            HunkState::Viewed {
+                                last: Some(ready.opened.shown_head().to_owned()),
+                            };
+                            2
+                        ]),
+                    );
+                    cx.notify();
+                })
+            });
+            draw(cx);
+            cx.simulate_keystrokes("space");
+            count_marks(cx, 0);
+
+            draw(cx);
+            let row = cx.debug_bounds("timeline-version-1").unwrap().center();
+            let shift = gpui::Modifiers {
+                shift: true,
+                ..Default::default()
+            };
+            cx.simulate_click(row, shift);
+            draw(cx);
+            assert!(cx.debug_bounds("timeline-pinned").is_some());
+            // Rebuilding the timeline must leave the pinned comparison usable.
+            let entries = cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review.timeline = None;
+                    cx.notify();
+                    review.comparison.fixture.entries.take().unwrap()
+                })
+            });
+            cx.simulate_keystrokes("c");
+            draw(cx);
+            cx.read(|cx| {
+                assert_eq!(
+                    review.read(cx).compare_from,
+                    CompareFrom::Pinned(pinned.clone())
+                )
+            });
+            old_row(cx, None, "pinned first");
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review.set_cursor(TabId::Pr(0), Some(Position::new(4, 0)), cx);
+                })
+            });
+            cx.simulate_keystrokes("space");
+            draw(cx);
+            assert!(cx.debug_bounds("compare-not-marked").is_some());
+            count_marks(cx, 0);
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review.comparison.fixture.entries = Some(entries);
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+            assert!(cx.debug_bounds("compare-not-marked").is_none());
+            // The pinned version already has T's last change. Split renders that
+            // hunk as context, but navigation and marking still use the PR hunk.
+            cx.simulate_keystrokes("n");
+            draw(cx);
+            assert_revealed(cx, 1);
+            cx.simulate_keystrokes("space");
+            count_marks(cx, 1);
+            draw(cx);
+            assert!(cx.debug_bounds("compare-not-marked").is_none());
+            cx.simulate_keystrokes("space k");
+            draw(cx);
+            count_marks(cx, 0);
+            assert_revealed(cx, 0);
+            old_row(cx, None, "pinned first");
+
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    review
+                        .comparison
+                        .fixture
+                        .entries
+                        .as_mut()
+                        .unwrap()
+                        .truncate(1);
+                    review.build_timeline(cx);
+                    assert_eq!(review.pinned, None);
+                    assert_eq!(review.compare_from, CompareFrom::Last);
+                })
+            });
+            draw(cx);
+            assert!(cx.debug_bounds("timeline-pinned").is_none());
+            cx.simulate_keystrokes("c");
+            cx.read(|cx| assert_eq!(review.read(cx).compare_from, CompareFrom::Main));
+            old_row(cx, Some(1), "base first");
+
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    let State::Ready(ready) = &mut review.state else {
+                        unreachable!()
+                    };
+                    ready.catchup.insert(
+                        0,
+                        FileCatchup::Hunks(vec![
+                            HunkState::Note(Note::PreviousVersionUnavailable),
+                            HunkState::Changed {
+                                from: pinned.clone(),
+                                gone: false,
+                                change: ChangedHunk {
+                                    hunk: 1,
+                                    previous: pinned_diff.clone(),
+                                    interdiff_hunks: Vec::new(),
+                                    current_ranges: std::iter::once(last_line - 1..last_line)
+                                        .collect(),
+                                },
+                            },
+                        ]),
+                    );
+                    cx.notify();
+                })
+            });
+            cx.simulate_keystrokes("c");
+            draw(cx);
+            assert!(cx.debug_bounds("compare-unavailable").is_some());
+            old_row(cx, Some(1), "base first");
+            cx.simulate_keystrokes("j space");
+            draw(cx);
+            assert_revealed(cx, 1);
+            count_marks(cx, 1);
+            assert!(cx.debug_bounds("compare-not-marked").is_none());
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[gpui::test]
     fn timeline_switches_hunks_and_suspends_lsp(cx: &mut TestAppContext) {
         use hunk_review_core::catchup::HunkState;
         use hunk_review_core::i18n::t_args;
@@ -1272,6 +1674,7 @@ mod tests {
                     0,
                     FileState::Shown {
                         view,
+                        normal: None,
                         _subscription: subscription,
                     },
                 );
@@ -1347,6 +1750,7 @@ mod tests {
                     let subscription = cx.subscribe(&view, |_, _, _, _| {});
                     FileState::Shown {
                         view: DiffView::Unified(view),
+                        normal: None,
                         _subscription: subscription,
                     }
                 };

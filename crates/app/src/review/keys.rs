@@ -58,6 +58,7 @@ pub(super) enum Command {
     Back,
     Hover,
     Mode,
+    Compare,
     Escape,
     Tab(Direction),
     Close,
@@ -95,6 +96,7 @@ pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Op
         (Character("n"), _, _) => Some(Unviewed),
         (Named("space") | Character(" "), _, _) if state.pr => Some(Mark),
         (Character("v"), _, _) => Some(Mode),
+        (Character("c"), _, _) if state.pr => Some(Compare),
         (Named("left"), _, _) => Some(Move(Motion::Left)),
         (Named("right"), _, _) => Some(Move(Motion::Right)),
         (Named("up"), _, _) => Some(Move(Motion::Up)),
@@ -350,8 +352,7 @@ impl Pane {
 
     fn scroll<'a>(&self, cx: &'a App) -> &'a UniformListScrollHandle {
         match self {
-            Self::Diff(DiffView::Unified(view)) => &view.read(cx).scroll,
-            Self::Diff(DiffView::Split(view)) => &view.read(cx).scroll,
+            Self::Diff(view) => view.scroll(cx),
             Self::Outside(view) => &view.read(cx).scroll,
         }
     }
@@ -558,6 +559,7 @@ impl Review {
             cx.notify();
         }
         match command {
+            Command::Compare => self.cycle_compare_from(cx),
             Command::Definition => self.definition_at_caret(cx),
             Command::Hover => self.hover_at_caret(cx),
             Command::Back => self.go_back(cx),
@@ -579,12 +581,19 @@ impl Review {
         if let Some(hunk) = ready.navigation.get(&index).and_then(|nav| nav.hunk) {
             return HunkPosition::In(hunk);
         }
-        if let Some(FileState::Shown { view, .. }) = ready.files.get(&index)
+        if let Some(FileState::Shown { view, normal, .. }) = ready.files.get(&index)
             && let Some(cursor) = self.cursors.get(&TabId::Pr(index))
         {
-            return hunk_position(view.diff(cx), cursor.position.line);
+            let diff = normal
+                .as_ref()
+                .map_or_else(|| view.diff(cx), |file| &file.diff);
+            return hunk_position(diff, cursor.position.line);
         }
         HunkPosition::BeforeFirst
+    }
+
+    pub(super) fn comparison_hunk(&self, ready: &Ready, file: usize, cx: &App) -> usize {
+        self.current_hunk(ready, file, cx).index().unwrap_or(0)
     }
 
     fn navigate(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -651,7 +660,9 @@ impl Review {
                 if let Some((file, hunk)) = current {
                     let viewed = ready.viewed(file);
                     if let Some(hunk) = clamp_hunk(hunk.index().unwrap_or(0), viewed.len()) {
-                        self.save_mark(file, hunk, !viewed[hunk], cx);
+                        if !self.mark_comparison(cx) {
+                            self.save_mark(file, hunk, !viewed[hunk], cx);
+                        }
                     } else if matches!(ready.files.get(&file), Some(FileState::Loading)) {
                         self.defer_navigation(command, cx);
                     }
@@ -723,7 +734,13 @@ impl Review {
             return;
         };
         let nav = ready.navigation.entry(file).or_default();
-        let diff = view.diff(cx);
+        let diff = match ready.files.get(&file) {
+            Some(FileState::Shown {
+                normal: Some(normal),
+                ..
+            }) if nav.reveal => &normal.diff,
+            _ => view.diff(cx),
+        };
         nav.hunk = nav.hunk.and_then(|hunk| clamp_hunk(hunk, diff.hunks.len()));
         let hunk = nav.hunk.unwrap_or(0);
         let reveal = std::mem::take(&mut nav.reveal);
@@ -739,17 +756,6 @@ impl Review {
         if jump.is_some() {
             nav.hunk = None;
         }
-        if reveal {
-            let offset = (f32::from(self.body_height.get()) / (ROW * 4.0)).round() as usize;
-            let pane = Pane::Diff(view.clone());
-            let row = match &view {
-                DiffView::Unified(_) => diff.hunks.get(hunk).map_or(0, |hunk| hunk.rows.start),
-                DiffView::Split(view) if !diff.hunks.is_empty() => view.read(cx).band(hunk).start,
-                DiffView::Split(_) => 0,
-            };
-            pane.scroll(cx)
-                .scroll_to_item_strict_with_offset(row, ScrollStrategy::Top, offset);
-        }
         if jump.is_some()
             && let Some(pane) = self.pane(&tab)
         {
@@ -759,6 +765,15 @@ impl Review {
             self.set_cursor(tab, caret, cx);
         } else {
             self.draw_cursor(&tab, cx);
+        }
+        if reveal {
+            self.sync_comparison(cx);
+            let offset = (f32::from(self.body_height.get()) / (ROW * 4.0)).round() as usize;
+            view.scroll(cx).scroll_to_item_strict_with_offset(
+                view.hunk_display_row(hunk, cx),
+                ScrollStrategy::Top,
+                offset,
+            );
         }
     }
 
@@ -787,7 +802,7 @@ impl Review {
         ready.pane(tab)
     }
 
-    fn draw_cursor(&mut self, tab: &TabId, cx: &mut Context<Self>) {
+    pub(super) fn draw_cursor(&mut self, tab: &TabId, cx: &mut Context<Self>) {
         let Some(pane) = self.pane(tab) else { return };
         let Some(cursor) = self.cursors.get_mut(tab) else {
             return;
