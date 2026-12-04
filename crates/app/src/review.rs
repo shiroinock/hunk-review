@@ -690,103 +690,7 @@ impl Review {
                 let reloaded = result.is_ok();
                 match result {
                     Ok((head, opened, unavailable)) => {
-                        let comments_changed = this.head.as_ref().is_none_or(|previous| {
-                            previous.info.head_ref_oid != head.info.head_ref_oid
-                                || previous.info.base_ref_oid != head.info.base_ref_oid
-                        }) || matches!(&this.state, State::Ready(ready)
-                            if ready.opened.shown_head() != opened.shown_head()
-                                || ready.opened.merge_base != opened.merge_base);
-                        if !this.cleanup_started {
-                            this.cleanup_started = true;
-                            hunk_review_core::cleanup::start(this.session.clone());
-                        }
-                        this.checkout_trust.clear();
-                        this.history.reload();
-                        this.pressed_caret = None;
-                        this.confirm_trust = false;
-                        this.note = None;
-                        let (tabs, selected, scroll_anchors) = match &mut this.state {
-                            State::Ready(ready) => {
-                                let by_path: HashMap<_, _> = opened
-                                    .files
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, file)| (file.raw.path(), i))
-                                    .collect();
-                                this.history.remap_pr(|i| {
-                                    by_path.get(ready.opened.files.get(i)?.raw.path()).copied()
-                                });
-                                if let Some(worker) = &this.worker {
-                                    for tab in &ready.outside {
-                                        worker
-                                            .send(lsp_worker::Request::DidClose(tab.path.clone()));
-                                    }
-                                }
-                                let (tabs, selected) = restore_tabs(
-                                    &ready.opened.files,
-                                    &opened.files,
-                                    &ready.tabs,
-                                    ready.selected,
-                                );
-                                let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
-                                ready.remap_cursors(&opened, &tabs, &mut this.cursors, cx);
-                                (tabs, selected, scroll_anchors)
-                            }
-                            _ => {
-                                let (tabs, selected) = restore_tabs(&[], &opened.files, &[], None);
-                                (tabs, selected, HashMap::new())
-                            }
-                        };
-                        // Read at the swap, after any clicks on the still-visible previous head.
-                        let marks = match Marks::load(&this.session.dirs, &this.pr) {
-                            Ok(marks) => Some(marks),
-                            Err(e) => {
-                                warn("review.marks_load_error", &e);
-                                None
-                            }
-                        };
-                        let marks_error = marks.is_none().then(|| t("review.marks_load_failed"));
-                        let progress: Vec<_> = opened
-                            .files
-                            .iter()
-                            .map(|change| FileProgress::new(change, marks.as_ref()))
-                            .collect();
-                        let order = pending_order(&progress);
-                        this.generation += 1;
-                        this.viewing = (!opened.is_head()).then(|| opened.shown_head().to_owned());
-                        this.head = Some(head);
-                        this.version_error = unavailable;
-                        this.state = State::Ready(Box::new(Ready {
-                            opened: opened.clone(),
-                            tabs,
-                            selected,
-                            files: HashMap::new(),
-                            outside: Vec::new(),
-                            selected_outside: None,
-                            jump_scroll: HashMap::new(),
-                            navigation: HashMap::new(),
-                            scroll_anchors,
-                            progress,
-                            scanning: !order.is_empty(),
-                            marks,
-                            marks_error,
-                            catchup: HashMap::new(),
-                            catchup_pending: BTreeSet::new(),
-                        }));
-                        this.invalidate_comment_placement();
-                        if comments_changed {
-                            this.leave_comment_view(cx);
-                            this.read_comments(cx);
-                        }
-                        this.build_timeline(cx);
-                        this.classify_hunks(None, cx);
-                        this.start_lsp(cx);
-                        if let Some(selected) = selected {
-                            this.open_file(selected, cx);
-                        }
-                        if !order.is_empty() {
-                            this.scan_progress(opened, order, cx);
-                        }
+                        this.apply_loaded_review(head, opened, unavailable, cx);
                     }
                     Err(e) if matches!(this.state, State::Ready(_)) => {
                         warn("review.reload_error", &e);
@@ -818,6 +722,108 @@ impl Review {
             .ok();
         })
         .detach();
+    }
+
+    fn apply_loaded_review(
+        &mut self,
+        head: Arc<Opened>,
+        opened: Arc<Opened>,
+        unavailable: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let version_changed = matches!(&self.state, State::Ready(ready)
+            if ready.opened.shown_head() != opened.shown_head()
+                || ready.opened.merge_base != opened.merge_base);
+        if !self.cleanup_started {
+            self.cleanup_started = true;
+            hunk_review_core::cleanup::start(self.session.clone());
+        }
+        self.checkout_trust.clear();
+        self.history.reload();
+        self.pressed_caret = None;
+        self.confirm_trust = false;
+        self.note = None;
+        let (tabs, selected, scroll_anchors) = match &mut self.state {
+            State::Ready(ready) => {
+                let by_path: HashMap<_, _> = opened
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, file)| (file.raw.path(), i))
+                    .collect();
+                self.history
+                    .remap_pr(|i| by_path.get(ready.opened.files.get(i)?.raw.path()).copied());
+                if let Some(worker) = &self.worker {
+                    for tab in &ready.outside {
+                        worker.send(lsp_worker::Request::DidClose(tab.path.clone()));
+                    }
+                }
+                let (tabs, selected) = restore_tabs(
+                    &ready.opened.files,
+                    &opened.files,
+                    &ready.tabs,
+                    ready.selected,
+                );
+                let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
+                ready.remap_cursors(&opened, &tabs, &mut self.cursors, cx);
+                (tabs, selected, scroll_anchors)
+            }
+            _ => {
+                let (tabs, selected) = restore_tabs(&[], &opened.files, &[], None);
+                (tabs, selected, HashMap::new())
+            }
+        };
+        // Read at the swap, after any clicks on the still-visible previous head.
+        let marks = match Marks::load(&self.session.dirs, &self.pr) {
+            Ok(marks) => Some(marks),
+            Err(e) => {
+                warn("review.marks_load_error", &e);
+                None
+            }
+        };
+        let marks_error = marks.is_none().then(|| t("review.marks_load_failed"));
+        let progress: Vec<_> = opened
+            .files
+            .iter()
+            .map(|change| FileProgress::new(change, marks.as_ref()))
+            .collect();
+        let order = pending_order(&progress);
+        self.generation += 1;
+        self.viewing = (!opened.is_head()).then(|| opened.shown_head().to_owned());
+        self.head = Some(head);
+        self.version_error = unavailable;
+        self.state = State::Ready(Box::new(Ready {
+            opened: opened.clone(),
+            tabs,
+            selected,
+            files: HashMap::new(),
+            outside: Vec::new(),
+            selected_outside: None,
+            jump_scroll: HashMap::new(),
+            navigation: HashMap::new(),
+            scroll_anchors,
+            progress,
+            scanning: !order.is_empty(),
+            marks,
+            marks_error,
+            catchup: HashMap::new(),
+            catchup_pending: BTreeSet::new(),
+        }));
+        if version_changed {
+            self.leave_comment_view(cx);
+            self.invalidate_comment_placement();
+        }
+        self.retry_comment_placement();
+        self.read_comments(cx);
+        self.build_timeline(cx);
+        self.classify_hunks(None, cx);
+        self.start_lsp(cx);
+        if let Some(selected) = selected {
+            self.load_file_tab(selected, cx);
+        }
+        if !order.is_empty() {
+            self.scan_progress(opened, order, cx);
+        }
     }
 
     fn scan_progress(&self, opened: Arc<Opened>, order: Vec<usize>, cx: &mut Context<Self>) {
@@ -934,6 +940,10 @@ impl Review {
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
         self.leave_comment_view(cx);
+        self.load_file_tab(index, cx);
+    }
+
+    fn load_file_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         self.clear_comparison_feedback(cx);
         self.clear_note(cx);
         self.clear_all_hover(cx);

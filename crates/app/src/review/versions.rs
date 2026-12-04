@@ -113,9 +113,17 @@ impl Review {
                 this.timeline_failed = result.is_err();
                 match result {
                     Ok(timeline) => {
+                        if this
+                            .timeline
+                            .as_ref()
+                            .is_none_or(|previous| previous.entries != timeline.entries)
+                        {
+                            this.refresh_comment_placement();
+                        }
                         this.timeline = Some(timeline);
                         this.timeline_target = Some(target);
                         this.reconcile_pinned(cx);
+                        this.refresh_comment_section(cx);
                     }
                     Err(error) => {
                         if this.timeline_target.as_ref() != Some(&target) {
@@ -128,7 +136,6 @@ impl Review {
                         warn("review.timeline_error", &error);
                     }
                 }
-                this.invalidate_comment_placement();
                 this.start_catchup(cx);
                 cx.notify();
             });

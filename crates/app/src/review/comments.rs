@@ -31,6 +31,7 @@ pub(super) struct ReviewComments {
     placement_task: Option<Task<()>>,
     retry_epoch: u64,
     placement_failed: Option<u64>,
+    placement_stale: bool,
     placed: Option<Placed>,
     historical_task: Option<Task<()>>,
     historical_failed: Option<u64>,
@@ -172,6 +173,7 @@ impl Review {
                 match result {
                     Ok(threads) => {
                         this.comments.read_failed = false;
+                        this.refresh_comment_view(&threads, cx);
                         this.invalidate_comment_placement();
                         this.comments.threads = Some(Arc::new(threads));
                     }
@@ -187,13 +189,26 @@ impl Review {
     }
 
     pub(super) fn invalidate_comment_placement(&mut self) {
+        self.comments.placed = None;
+        self.refresh_comment_placement();
+    }
+
+    pub(super) fn refresh_comment_placement(&mut self) {
         self.comments.placement_generation += 1;
         self.comments.placement_task = None;
         self.comments.placement_failed = None;
-        self.comments.placed = None;
+        self.comments.placement_stale = true;
         self.comments.historical_task = None;
         self.comments.historical_failed = None;
         self.comments.historical_matches.clear();
+    }
+
+    pub(super) fn refresh_comment_section(&mut self, cx: &mut Context<Self>) {
+        if self.in_comment_section()
+            && let Some(threads) = self.comments.threads.clone()
+        {
+            self.refresh_comment_view(&threads, cx);
+        }
     }
 
     pub(super) fn retry_comment_placement(&mut self) {
@@ -211,7 +226,7 @@ impl Review {
             self.comments.comparison_column = comparison.map(|(file, sha)| (file, sha.to_owned()));
             self.retry_comment_placement();
         }
-        if self.comments.placed.is_some() {
+        if self.comments.placed.is_some() && !self.comments.placement_stale {
             self.sync_historical_comments(cx);
             return;
         }
@@ -242,6 +257,7 @@ impl Review {
                 this.comments.placement_task = None;
                 match result {
                     Ok(placed) => {
+                        this.comments.placement_stale = false;
                         this.comments.placement_failed = None;
                         this.comments.placed = Some(placed);
                     }
@@ -515,17 +531,24 @@ impl Review {
             .comment_hunk(ready, file, cx)
             .and_then(|hunk| ready.progress[file].hunks.spans()?.get(hunk));
         let preferred = hunk.and_then(|hunk| {
+            let placed = self.comments.placed.as_ref()?;
             buried.iter().find(|&&index| {
                 let Some(anchor) = &self.threads()[index].anchor else {
                     return false;
                 };
-                let (start, len) = match anchor.side {
-                    Side::Left => (hunk.old_start, hunk.old_len),
-                    Side::Right => (hunk.new_start, hunk.new_len),
-                };
-                let start = start.saturating_sub(1);
                 let anchor = anchor.range();
-                len > 0 && start < anchor.end && anchor.start < start.saturating_add(len)
+                placed.locations[index]
+                    .iter()
+                    .filter(|target| target.file == file)
+                    .any(|target| {
+                        let (start, len) = match target.side {
+                            ColumnSide::Old => (hunk.old_start, hunk.old_len),
+                            ColumnSide::New => (hunk.new_start, hunk.new_len),
+                            ColumnSide::Historical => return false,
+                        };
+                        let start = start.saturating_sub(1);
+                        len > 0 && start < anchor.end && anchor.start < start.saturating_add(len)
+                    })
             })
         });
         if let Some(&index) = preferred.or_else(|| buried.first()) {
@@ -560,11 +583,13 @@ impl Review {
     pub(super) fn comment_progress(&self) -> Option<gpui::Div> {
         let placed = &self.comments.placed.as_ref()?.placement;
         let total = placed.resolved + placed.unresolved;
-        Some(div().child(t_plural(
-            "comments.progress",
-            total as u64,
-            &[("resolved", &placed.resolved)],
-        )))
+        (total > 0).then(|| {
+            div().child(t_plural(
+                "comments.progress",
+                total as u64,
+                &[("resolved", &placed.resolved)],
+            ))
+        })
     }
 
     fn timeline_indices<'a>(&'a self, row: &'a TimelineRow) -> impl Iterator<Item = usize> + 'a {

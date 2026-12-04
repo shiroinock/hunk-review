@@ -7,7 +7,7 @@ use gpui::{
     ParentElement, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
     UniformListScrollHandle, canvas, div, point, px, size, uniform_list,
 };
-use hunk_review_core::comments::{self, Fallback, SinceStatus, Thread};
+use hunk_review_core::comments::{self, Fallback, FallbackRow, Side, SinceStatus, Thread, Threads};
 use hunk_review_core::hunk::{Layout, Mode, Text};
 use hunk_review_core::i18n::t;
 use hunk_review_core::interdiff::PreviousVersion;
@@ -225,7 +225,8 @@ impl Review {
         let timeline = timeline.clone();
         let session = self.session.clone();
         let now = opened.shown_head().to_owned();
-        let generation = self.generation;
+        let expected_now = now.clone();
+        let expected_base = opened.merge_base.clone();
         self.comments.reveal = None;
         self.clear_all_hover(cx);
         self.clear_note(cx);
@@ -254,23 +255,58 @@ impl Review {
             content: None,
             _task: Some(cx.spawn(async move |this, cx| {
                 let (loaded, history) = task.await;
-                let _ = this.update(cx, |this, cx| {
-                    if this.generation != generation {
-                        return;
-                    }
-                    if let Some(section) = this
-                        .comments
-                        .section
-                        .as_mut()
-                        .filter(|section| section.thread.id == id)
-                    {
-                        section.show(loaded, history, cx);
-                        cx.notify();
-                    }
-                });
+                let _ =
+                    this.update(cx, |this, cx| {
+                        if !matches!(&this.state, State::Ready(ready)
+                        if ready.opened.shown_head() == expected_now
+                            && ready.opened.merge_base == expected_base)
+                        {
+                            return;
+                        }
+                        if let Some(section) = this.comments.section.as_mut().filter(|section| {
+                            section.thread.id == id && section.now == expected_now
+                        }) {
+                            section.show(loaded, history, cx);
+                            cx.notify();
+                        }
+                    });
             })),
         });
         cx.notify();
+    }
+
+    pub(in crate::review) fn refresh_comment_view(
+        &mut self,
+        threads: &Threads,
+        cx: &mut Context<Self>,
+    ) {
+        let find = |id: &str| threads.threads.iter().find(|thread| thread.id == id);
+        if let Some(mut section) = self.comments.section.take()
+            && let Some(thread) = find(&section.thread.id)
+        {
+            if section.thread.path == thread.path
+                && section.thread.commit == thread.commit
+                && section.thread.anchor == thread.anchor
+                && section
+                    .thread
+                    .comments
+                    .first()
+                    .map(|comment| &comment.diff_hunk)
+                    == thread.comments.first().map(|comment| &comment.diff_hunk)
+            {
+                section.thread = thread.clone();
+                self.comments.section = Some(section);
+            } else if self.timeline.is_some() {
+                self.open_comment_section(thread.clone(), cx);
+            } else {
+                // The same displayed version can outlive a live-head timeline rebuild.
+                self.comments.section = Some(section);
+            }
+        }
+        self.comments.reveal = self.comments.reveal.take().and_then(|mut reveal| {
+            reveal.thread = find(&reveal.thread.id)?.clone();
+            Some(reveal)
+        });
     }
 
     pub(in crate::review) fn leave_comment_view(&mut self, cx: &mut Context<Self>) {
@@ -443,7 +479,16 @@ impl Section {
                 rows,
                 right,
                 scroll,
-            } => snippet_view(rows, right, scroll, cx),
+            } => snippet_view(
+                rows,
+                right,
+                scroll,
+                self.thread
+                    .anchor
+                    .as_ref()
+                    .map_or(Side::Right, |anchor| anchor.side),
+                cx,
+            ),
         };
         root.child(div().flex_1().min_h_0().child(diff))
             .child(thread_panel(&self.thread, Some(&content.history), cx))
@@ -550,6 +595,7 @@ fn snippet_view(
     rows: &Rc<Fallback>,
     right: &Rc<Text>,
     scroll: &UniformListScrollHandle,
+    side: Side,
     cx: &Context<Review>,
 ) -> AnyElement {
     let p = *cx.palette();
@@ -585,7 +631,7 @@ fn snippet_view(
                 let left = index
                     .checked_sub(left_start)
                     .and_then(|row| rows.rows.get(row))
-                    .map(|row| (row.new.or(row.old), row.text.clone()));
+                    .map(|row| (snippet_number(row, side), row.text.clone()));
                 let new = index
                     .checked_sub(right_start)
                     .filter(|row| *row < right.len())
@@ -606,6 +652,13 @@ fn snippet_view(
     .track_scroll(scroll)
     .size_full()
     .into_any_element()
+}
+
+fn snippet_number(row: &FallbackRow, side: Side) -> Option<u32> {
+    match side {
+        Side::Left => row.old,
+        Side::Right => row.new,
+    }
 }
 
 pub(super) fn thread_panel(

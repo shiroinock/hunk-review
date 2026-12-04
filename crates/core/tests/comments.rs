@@ -876,6 +876,38 @@ fn keeps_force_pushed_commits_and_falls_back_for_unavailable_ones() {
 }
 
 #[test]
+fn a_failed_original_probe_still_returns_a_fallback() {
+    let mut fixture = Fixture::new();
+    let timeline = fixture.timeline(&fixture.head);
+    let wrapper = fixture._tmp.path().join("probe-git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+for arg do
+  if [ "$arg" = '--batch-check=%(objecttype)' ]; then exit 2; fi
+done
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.git.program = wrapper;
+    let unresolved = thread(&"f".repeat(40), Side::Right);
+    let result = since(
+        &unresolved,
+        &timeline,
+        &fixture.review(&fixture.head),
+        &fixture.base,
+    )
+    .unwrap();
+    assert!(!result.original_missing);
+    assert_eq!(result.status, SinceStatus::CheckByComparing);
+    assert!(result.fallback.is_some());
+    let log = fs::read_to_string(dirs(fixture._tmp.path()).log().join("hunk-review.log")).unwrap();
+    assert_eq!(log.matches("Could not load comments").count(), 1);
+}
+
+#[test]
 fn comment_commit_is_retained_after_a_short_cache_lock() {
     use std::sync::mpsc;
     use std::time::Duration;

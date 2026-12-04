@@ -754,20 +754,6 @@ pub fn since(
     let commit = thread.commit.as_deref().filter(|oid| is_oid(oid));
     let original =
         commit.and_then(|commit| review.repo.rev_parse(review.runner, review.git, commit));
-    let original_missing = if let Some(commit) = commit.filter(|_| original.is_none()) {
-        // A batch lookup distinguishes a missing object from a failed git command.
-        let mut env = Git::local_env();
-        env.set.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
-        let mut command = review
-            .repo
-            .git(review.git, "git cat-file")
-            .env(env)
-            .args(["cat-file", "--batch-check=%(objecttype)"]);
-        command.stdin = Some(format!("{commit}\n").into_bytes());
-        review.runner.run(&command)? == format!("{commit} missing\n").as_bytes()
-    } else {
-        false
-    };
     let left = thread
         .anchor
         .as_ref()
@@ -803,7 +789,7 @@ pub fn since(
         commits: Vec::new(),
         status: SinceStatus::Untouched,
         fallback: None,
-        original_missing,
+        original_missing: false,
     };
     if version.is_none() || (thread.anchor.is_some() && old_blob.is_none()) {
         let right = new_blob
@@ -813,6 +799,9 @@ pub fn since(
         result.anchor_version = None;
         result.status = SinceStatus::CheckByComparing;
         result.fallback = Some(fallback_rows(thread, &right));
+        result.original_missing = commit
+            .filter(|_| original.is_none())
+            .is_some_and(|commit| original_is_missing(review, commit));
         return Ok(result);
     }
     let (Some(original), Some(version)) = (original.as_deref(), version.as_deref()) else {
@@ -935,6 +924,28 @@ pub fn since(
         }
     }
     Ok(result)
+}
+
+fn original_is_missing(review: &Review<'_>, commit: &str) -> bool {
+    // A batch lookup distinguishes a missing object from a failed git command.
+    let mut env = Git::local_env();
+    env.set.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+    let mut command = review
+        .repo
+        .git(review.git, "git cat-file")
+        .env(env)
+        .args(["cat-file", "--batch-check=%(objecttype)"]);
+    command.stdin = Some(format!("{commit}\n").into_bytes());
+    match review.runner.run(&command) {
+        Ok(output) => output == format!("{commit} missing\n").as_bytes(),
+        Err(error) => {
+            review.runner.warn(&redact(&t_args(
+                "comments.error",
+                &[("error", &format_args!("{error:#}"))],
+            )));
+            false
+        }
+    }
 }
 
 fn compare_range(old: &Text, new: &Text, range: Range<u32>) -> SinceStatus {

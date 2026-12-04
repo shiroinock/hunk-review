@@ -199,6 +199,11 @@ while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "${0
         review.open_file(0, cx);
         review
     }
+
+    fn apply_successful_reload(&self, review: &mut Review, cx: &mut Context<Review>) {
+        review.cleanup_started = true;
+        review.apply_loaded_review(self.opened.clone(), self.opened.clone(), None, cx);
+    }
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -705,6 +710,16 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
         let row = review.anchor_row(view, outside, 3, cx).unwrap();
         assert_eq!(view.diff(cx).rows[row].old, Some(3));
     });
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.reveal_hunk(0, 0, cx);
+            review.open_buried(cx);
+            assert_eq!(
+                review.comments.section.as_ref().unwrap().thread.id,
+                "left-2"
+            );
+        })
+    });
 }
 
 #[gpui::test]
@@ -741,6 +756,136 @@ fn failed_reload_and_failed_comment_refresh_keep_the_open_section_and_threads(
     assert!(cx.debug_bounds("since-comment").is_some());
     assert!(cx.debug_bounds("comment-threads").is_some());
     assert!(cx.debug_bounds("comments-unavailable").is_some());
+}
+
+#[gpui::test]
+fn same_version_reload_retries_comments_and_reconciles_the_open_comment(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let page = fixture.temp.0.join("comments.json");
+    let initial = fs::read_to_string(&page).unwrap();
+    fs::remove_file(&page).unwrap();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comments-unavailable").is_some());
+    fs::write(&page, &initial).unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| fixture.apply_successful_reload(review, cx)));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("comments-unavailable").is_none());
+    assert!(cx.debug_bounds("comment-threads").is_some());
+
+    click(cx, "timeline-comment-3");
+    fs::write(&page, initial.replace("First line", "Edited line")).unwrap();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert_eq!(
+                review.comments.reveal.as_ref().unwrap().thread.id,
+                "visible"
+            );
+            fixture.apply_successful_reload(review, cx);
+            assert_eq!(
+                review.comments.reveal.as_ref().unwrap().thread.id,
+                "visible"
+            );
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let reveal = review.read(cx).comments.reveal.as_ref().unwrap();
+        assert!(reveal.thread.comments[0].body.starts_with("Edited line"));
+    });
+
+    fs::write(&page, initial.replace("First line", "Latest line")).unwrap();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.open_thread(0, cx);
+            assert!(review.comments.section.as_ref().unwrap().content.is_none());
+            let previous = review.generation;
+            fixture.apply_successful_reload(review, cx);
+            assert_ne!(review.generation, previous);
+            assert!(
+                review.comments.section.as_ref().unwrap().thread.comments[0]
+                    .body
+                    .starts_with("Edited line")
+            );
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.update(|_, cx| {
+        let section = review.read(cx).comments.section.as_ref().unwrap();
+        assert!(section.content.is_some());
+        assert!(section.thread.comments[0].body.starts_with("Latest line"));
+    });
+
+    fs::write(&page, r#"{"data":{"viewer":{"login":"viewer"},"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[]}}}}}"#).unwrap();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            fixture.apply_successful_reload(review, cx);
+            assert!(review.in_comment_section());
+            assert!(review.comments.placed.is_some());
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert!(cx.debug_bounds("since-comment").is_none());
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.threads().is_empty());
+        assert!(review.comments.placed.is_some());
+        assert!(review.comment_progress().is_none());
+    });
+}
+
+#[gpui::test]
+fn buried_order_does_not_treat_unrelated_blob_lines_as_current_hunk_lines(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = review.comments.threads.as_ref().unwrap().as_ref().clone();
+            threads.threads.swap(0, 2);
+            review.comments.threads = Some(Arc::new(threads));
+            review.invalidate_comment_placement();
+            review.sync_comment_placement(cx);
+            review.reveal_hunk(0, 0, cx);
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.simulate_keystrokes("o");
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(
+            review.read(cx).comments.section.as_ref().unwrap().thread.id,
+            "unavailable"
+        )
+    });
+}
+
+#[test]
+fn fallback_snippet_numbers_use_one_side_even_when_the_patch_contains_both() {
+    use hunk_review_core::hunk::LineKind;
+
+    for (kind, old, new) in [
+        (LineKind::Context, Some(10), Some(12)),
+        (LineKind::Del, Some(11), None),
+        (LineKind::Add, None, Some(13)),
+    ] {
+        let row = FallbackRow {
+            kind,
+            old,
+            new,
+            text: String::new(),
+        };
+        assert_eq!(snippet_number(&row, Side::Left), old);
+        assert_eq!(snippet_number(&row, Side::Right), new);
+    }
 }
 
 #[gpui::test]
