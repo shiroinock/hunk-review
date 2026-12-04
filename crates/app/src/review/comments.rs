@@ -590,6 +590,51 @@ impl Review {
             .map_or(&[], |threads| &threads.threads)
     }
 
+    fn unresolved_threads(&self) -> impl Iterator<Item = (usize, &Thread)> {
+        self.threads()
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| !thread.resolved)
+    }
+
+    #[cfg(any(feature = "capture", test))]
+    pub(crate) fn capture_comments_settled(&self) -> bool {
+        self.comments.read_task.is_none()
+            && self.timeline_task.is_none()
+            && (self.comments.threads.is_none()
+                || self.timeline.is_none()
+                || !self.comment_placement_is_loading())
+    }
+
+    #[cfg(any(feature = "capture", test))]
+    pub(crate) fn open_capture_thread(
+        &mut self,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let (thread, _) = self
+            .unresolved_threads()
+            .nth(index)
+            .ok_or_else(|| t_args("capture.missing_thread", &[("thread", &index)]))?;
+        if self.comments.placed.is_none() && self.timeline.is_some() {
+            self.open_comment_section(self.threads()[thread].clone(), cx);
+        } else {
+            self.open_thread(thread, cx);
+        }
+        self.capture_thread_ready()
+            .map(|_| ())
+            .ok_or_else(|| t_args("capture.thread_unavailable", &[("thread", &index)]))
+    }
+
+    /// None if opening the thread failed or the thread view closed.
+    #[cfg(any(feature = "capture", test))]
+    pub(crate) fn capture_thread_ready(&self) -> Option<bool> {
+        if let Some(section) = &self.comments.section {
+            return Some(section.loaded());
+        }
+        self.comments.reveal.as_ref().map(|reveal| !reveal.pending)
+    }
+
     pub(super) fn invalidate_comment_targets(&mut self) {
         self.comments.targets.take();
         self.comments.block_revision += 1;
@@ -1253,43 +1298,37 @@ impl Review {
                         .text_color(hsla(p.muted))
                         .child(t_plural("comments.threads", unresolved as u64, &[])),
                 )
-                .children(
-                    threads
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, thread)| !thread.resolved)
-                        .map(|(index, thread)| {
-                            let location = comment_location_label(thread.anchor.as_ref());
-                            let buried = self
-                                .comment_targets(cx)
-                                .threads
-                                .get(index)
-                                .is_some_and(|location| location.buried);
-                            self.thread_button(
-                                "comment-thread",
-                                index,
-                                self.target(index, cx).is_some() || self.timeline.is_some(),
-                                cx,
-                            )
-                            .px(px(space::S4))
-                            .py(px(space::S1))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(thread.path.clone()),
-                            )
-                            .child(div().flex_none().child(location))
-                            .child(div().flex_none().child(author(thread).to_owned()))
-                            .children(buried.then(|| {
-                                div()
-                                    .id(("comment-buried", index))
-                                    .debug_selector(move || format!("comment-buried-{index}"))
-                                    .child(Badge::new(t("comments.buried")))
-                            }))
-                        }),
-                )
+                .children(self.unresolved_threads().map(|(index, thread)| {
+                    let location = comment_location_label(thread.anchor.as_ref());
+                    let buried = self
+                        .comment_targets(cx)
+                        .threads
+                        .get(index)
+                        .is_some_and(|location| location.buried);
+                    self.thread_button(
+                        "comment-thread",
+                        index,
+                        self.target(index, cx).is_some() || self.timeline.is_some(),
+                        cx,
+                    )
+                    .px(px(space::S4))
+                    .py(px(space::S1))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(thread.path.clone()),
+                    )
+                    .child(div().flex_none().child(location))
+                    .child(div().flex_none().child(author(thread).to_owned()))
+                    .children(buried.then(|| {
+                        div()
+                            .id(("comment-buried", index))
+                            .debug_selector(move || format!("comment-buried-{index}"))
+                            .child(Badge::new(t("comments.buried")))
+                    }))
+                }))
                 .children((resolved > 0).then(|| {
                     div()
                         .id("comments-resolved-hidden")

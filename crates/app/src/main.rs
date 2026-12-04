@@ -45,6 +45,8 @@ fn args() -> Result<Args, String> {
     let mut dry_run = false;
     #[cfg(feature = "capture")]
     let mut marks = Vec::new();
+    #[cfg(feature = "capture")]
+    let mut thread = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || {
@@ -68,6 +70,8 @@ fn args() -> Result<Args, String> {
             "--dry-run" => dry_run = true,
             #[cfg(feature = "capture")]
             "--capture-mark" => marks.push(capture::parse_mark(&value()?)?),
+            #[cfg(feature = "capture")]
+            "--capture-thread" => thread = Some(capture::parse_thread(&value()?)?),
             _ if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("-#") => {
                 return Err(t_args("main.unknown_arg", &[("arg", &arg)]));
             }
@@ -77,8 +81,8 @@ fn args() -> Result<Args, String> {
     }
     #[cfg(feature = "capture")]
     let capture = match capture {
-        Some(dir) => Some(capture::Options { dir, marks }),
-        None if marks.is_empty() => None,
+        Some(dir) => Some(capture::Options { dir, marks, thread }),
+        None if marks.is_empty() && thread.is_none() => None,
         None => return Err(t("main.capture_required").into()),
     };
     if clean && (target.is_some() || theme.is_some() || capture.is_some()) {

@@ -144,6 +144,8 @@ nix develop -c cargo run -p hunk-review --features capture -- owner/repo#123 --c
 
 `--capture-mark 0:1` を `--capture` に添えると、0 番目のファイルの 1 番目の hunk に印を付けてから PNG を書き出す。番号は 0 始まりで、`--capture-mark` は何度でも指定できる。無いファイルや hunk の番号が混ざっていると、印を1つも書かない。最後にファイルごとの進みと PR 全体の進みを標準出力に出す。印を書き換えるのは `--capture-mark` を指定したときだけ。
 
+`--capture-thread 0` を添えると、Threads の先頭（0 始まり）のスレッドを差分内または Since comment で開き、通常の PNG に加えて `01-thread-0-*.png` を書き出す。
+
 ## 要件
 
 GitHub の Pull Request を、手元で自分がレビューするための軽量なデスクトップアプリの要件。

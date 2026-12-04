@@ -561,6 +561,62 @@ fn file_comment_keeps_its_column_and_threads_survive_missing_marks(cx: &mut Test
 }
 
 #[gpui::test]
+fn capture_waits_for_comments_and_opens_threads_in_list_order(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| {
+        let review = fixture.review(cx);
+        assert!(!review.capture_comments_settled());
+        review
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("timeline-comment-0").is_some());
+    assert!(cx.debug_bounds("comment-threads").is_some());
+    cx.update(|_, cx| {
+        review.update(cx, |review, _| {
+            assert!(review.capture_comments_settled());
+            review.invalidate_comment_placement();
+            assert!(!review.capture_comments_settled());
+        })
+    });
+    wait_for_review(cx, &review);
+    for (index, selector) in [(0, "since-comment"), (2, "comment-inline-visible")] {
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                assert!(review.capture_comments_settled());
+                review.open_capture_thread(index, cx).unwrap();
+                assert_eq!(review.capture_thread_ready(), Some(false));
+            })
+        });
+        wait_for_review(cx, &review);
+        assert_eq!(
+            cx.update(|_, cx| review.read(cx).capture_thread_ready()),
+            Some(true)
+        );
+        assert!(cx.debug_bounds(selector).is_some());
+    }
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert!(review.open_capture_thread(3, cx).is_err())
+        })
+    });
+}
+
+#[gpui::test]
+fn capture_stops_waiting_after_a_failed_comment_read(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.temp.0.join("comments.json")).unwrap();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.read_failed);
+        assert!(review.capture_comments_settled());
+    });
+}
+
+#[gpui::test]
 fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     crate::diff_mode::save(

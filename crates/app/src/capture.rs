@@ -15,6 +15,7 @@ use hunk_review_core::session::Context;
 pub struct Options {
     pub dir: PathBuf,
     pub marks: Vec<(usize, usize)>,
+    pub thread: Option<usize>,
 }
 
 #[cfg(not(feature = "capture"))]
@@ -27,6 +28,13 @@ pub fn parse_mark(value: &str) -> Result<(usize, usize), String> {
         Some((file.parse().ok()?, hunk.parse().ok()?))
     };
     parse().ok_or_else(|| t_args("capture.invalid_mark", &[("value", &value)]))
+}
+
+#[cfg(any(feature = "capture", test))]
+pub fn parse_thread(value: &str) -> Result<usize, String> {
+    value
+        .parse()
+        .map_err(|_| t_args("capture.invalid_thread", &[("value", &value)]))
 }
 
 #[cfg(any(feature = "capture", test))]
@@ -64,8 +72,13 @@ fn mark_error(error: &str, file: usize, hunk: usize) -> String {
 }
 
 #[cfg(feature = "capture")]
-pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx: &mut App) {
-    use std::time::Duration;
+pub fn run(
+    Options { dir, marks, thread }: Options,
+    session: Arc<Context>,
+    pr: PrRef,
+    cx: &mut App,
+) {
+    use std::time::{Duration, Instant};
 
     use gpui::{AppContext, Bounds, WindowBounds, WindowOptions, point, px, size};
     use lievre_gpui::core::theme::Mode;
@@ -73,7 +86,8 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
 
     use crate::review::{Review, State};
 
-    std::fs::create_dir_all(&dir).expect(t("capture.create_dir"));
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|error| panic!("{}: {error:?}", t("capture.create_dir")));
     let bounds = Bounds {
         origin: point(px(-10000.0), px(-10000.0)),
         size: size(px(1280.0), px(820.0)),
@@ -88,7 +102,7 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
         .open_window(options, move |_, cx| {
             cx.new(|cx| Review::new(session, pr, false, cx))
         })
-        .expect(t("main.open_window"));
+        .unwrap_or_else(|error| panic!("{}: {error:?}", t("main.open_window")));
     let any: gpui::AnyWindowHandle = handle.into();
     cx.spawn(async move |cx| {
         let wait = async |cx: &mut gpui::AsyncApp| loop {
@@ -100,6 +114,21 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
                 break;
             }
         };
+        let wait_for_view = async |cx: &mut gpui::AsyncApp, ready: fn(&Review) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let ready = cx.update(|cx| {
+                    let _ = cx.update_window(any, |_, window, cx| window.draw(cx).clear(cx));
+                    handle.entity(cx).is_ok_and(|review| ready(review.read(cx)))
+                });
+                if ready || Instant::now() >= deadline {
+                    break ready;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+        };
         let shot = |name: String, cx: &mut App| {
             let path = dir.join(name);
             cx.update_window(any, |_, window, cx| {
@@ -108,12 +137,18 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
                 window.draw(cx).clear(cx);
                 window
                     .render_to_image()
-                    .expect(t("capture.render_failed"))
+                    .unwrap_or_else(|error| panic!("{}: {error:?}", t("capture.render_failed")))
                     .save(&path)
-                    .expect(t("capture.write_png"));
+                    .unwrap_or_else(|error| panic!("{}: {error:?}", t("capture.write_png")));
             })
             .ok();
             println!("{}", path.display());
+        };
+        let shot_both = |stem: &str, cx: &mut App| {
+            for mode in [Mode::Paper, Mode::Ink] {
+                cx.global_mut::<LievreTheme>().0.mode = mode;
+                shot(format!("{stem}-{}.png", mode.name()), cx);
+            }
         };
         wait(cx).await;
         let count = cx.update(|cx| -> Result<usize, String> {
@@ -142,6 +177,9 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
             crate::lsp_worker::shutdown_all();
             std::process::exit(2);
         });
+        if !wait_for_view(cx, Review::capture_comments_settled).await {
+            eprintln!("{}", t("capture.comments_timeout"));
+        }
         for i in 0..count {
             cx.update(|cx| {
                 if let Ok(review) = handle.entity(cx) {
@@ -149,12 +187,7 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
                 }
             });
             wait(cx).await;
-            for mode in [Mode::Paper, Mode::Ink] {
-                cx.update(|cx| {
-                    cx.global_mut::<LievreTheme>().0.mode = mode;
-                    shot(format!("{i:02}-{}.png", mode.name()), cx);
-                });
-            }
+            cx.update(|cx| shot_both(&format!("{i:02}"), cx));
             // The end of a long file too: nothing is cut after the last hunk.
             let long = cx.update(|cx| {
                 let view = handle.entity(cx).ok()?.read(cx).shown()?;
@@ -169,6 +202,35 @@ pub fn run(Options { dir, marks }: Options, session: Arc<Context>, pr: PrRef, cx
         }
         if count == 0 {
             cx.update(|cx| shot("empty.png".into(), cx));
+        }
+        if let Some(index) = thread {
+            let unavailable = || t_args("capture.thread_unavailable", &[("thread", &index)]);
+            let opened = cx.update(|cx| {
+                let review = handle.entity(cx).map_err(|_| unavailable())?;
+                if !review.read(cx).capture_comments_settled() {
+                    return Err(unavailable());
+                }
+                review.update(cx, |review, cx| review.open_capture_thread(index, cx))
+            });
+            let result = match opened {
+                Ok(()) => {
+                    wait_for_view(cx, |review| review.capture_thread_ready() != Some(false)).await;
+                    cx.update(|cx| {
+                        handle
+                            .entity(cx)
+                            .ok()
+                            .filter(|review| review.read(cx).capture_thread_ready() == Some(true))
+                            .ok_or_else(unavailable)
+                            .map(|_| shot_both(&format!("01-thread-{index}"), cx))
+                    })
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = result {
+                eprintln!("{error}");
+                crate::lsp_worker::shutdown_all();
+                std::process::exit(2);
+            }
         }
         cx.update(|cx| {
             if let Ok(review) = handle.entity(cx) {
@@ -192,7 +254,7 @@ pub fn run(_: Options, _: Arc<Context>, _: PrRef, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_marks;
+    use super::{parse_thread, validate_marks};
     use hunk_review_core::i18n::{set_test_locale, t};
 
     #[test]
@@ -227,5 +289,14 @@ mod tests {
             Err(format!("{label}: 0:0"))
         );
         assert_eq!(validate_marks(&[], &[Some(1)], error), Ok(()));
+    }
+
+    #[test]
+    fn capture_thread_numbers_are_zero_based() {
+        assert_eq!(parse_thread("0"), Ok(0));
+        assert_eq!(parse_thread("2"), Ok(2));
+        for invalid in ["", "-1", "0:2", "first"] {
+            assert!(parse_thread(invalid).is_err());
+        }
     }
 }

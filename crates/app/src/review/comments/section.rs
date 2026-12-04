@@ -453,6 +453,11 @@ fn same_anchor(previous: &Thread, current: &Thread) -> bool {
 }
 
 impl Section {
+    #[cfg(any(feature = "capture", test))]
+    pub(super) fn loaded(&self) -> bool {
+        self.content.is_some()
+    }
+
     fn show(&mut self, loaded: LoadedView, history: History, cx: &mut Context<Review>) {
         let (version, view) = match loaded {
             LoadedView::Binary { version } => (version, SectionView::Binary),
