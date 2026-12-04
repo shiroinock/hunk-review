@@ -86,8 +86,8 @@ pub(super) struct ComparisonFixture {
 }
 
 impl Review {
-    pub(super) fn has_comparison_request(&self) -> bool {
-        self.comparison.request.is_some() || self.comparison.pending.is_some()
+    pub(super) fn comparison_is_loading(&self) -> bool {
+        self.comparison.pending.is_some()
     }
 
     pub(super) fn comment_comparison(&self) -> Option<(usize, &str)> {

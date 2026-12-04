@@ -144,7 +144,7 @@ impl Review {
 
     pub(in crate::review) fn sync_comment_blocks(&mut self, cx: &mut Context<Self>) {
         self.sync_section_block(cx);
-        if self.comment_placement_is_loading() {
+        if self.comments.placed.is_none() || self.comment_placement_is_loading() {
             // Keep the last installed rows and their scroll geometry until placement is ready.
             return;
         }

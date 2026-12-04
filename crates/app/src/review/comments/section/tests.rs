@@ -911,7 +911,7 @@ fn thread_actions_require_the_permission_for_the_current_state(cx: &mut TestAppC
                     review.invalidate_comment_targets();
                     review.open_thread(index, cx);
                     if !visible {
-                        review.resolve_thread(id, cx);
+                        review.resolve_thread(id, !resolved, cx);
                         assert!(review.comments.resolving.is_empty());
                     }
                 });
@@ -924,6 +924,68 @@ fn thread_actions_require_the_permission_for_the_current_state(cx: &mut TestAppC
             assert_eq!(cx.debug_bounds(action).is_some(), visible);
         }
     }
+}
+
+#[gpui::test]
+fn successful_resolution_swaps_permissions_even_if_the_readback_fails(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let page = fixture.temp.0.join("comments.json");
+    let json = fs::read_to_string(&page).unwrap();
+    fs::write(
+        &page,
+        json.replace(
+            r#""viewerCanUnresolve":true"#,
+            r#""viewerCanUnresolve":false"#,
+        ),
+    )
+    .unwrap();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    fs::remove_file(page).unwrap();
+    for resolved in [true, false] {
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let thread = &review.threads()[3];
+                assert_ne!(thread.resolved, resolved);
+                assert!(thread.can_toggle_resolution());
+                review.finish_resolve("visible", review.generation, resolved, Ok(resolved), cx);
+            })
+        });
+        wait_for_review(cx, &review);
+        cx.update(|_, cx| {
+            let review = review.read(cx);
+            let thread = &review.threads()[3];
+            assert_eq!(thread.resolved, resolved);
+            assert_eq!(thread.can_resolve, !resolved);
+            assert_eq!(thread.can_unresolve, resolved);
+            assert!(review.comments.read_failed);
+        });
+        if resolved {
+            click(cx, &review, "comment-expand-visible");
+        }
+        assert!(cx.debug_bounds("comment-resolve-visible").is_some());
+    }
+}
+
+#[gpui::test]
+fn a_stale_resolution_action_never_sends_the_opposite_mutation(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            for resolved in [true, false] {
+                let threads = Arc::make_mut(review.comments.threads.as_mut().unwrap());
+                threads.threads[3].resolved = resolved;
+                assert!(threads.threads[3].can_toggle_resolution());
+                review.resolve_thread("visible", resolved, cx);
+                assert!(review.comments.resolving.is_empty());
+                assert!(review.comments.read_task.is_none());
+            }
+        });
+    });
 }
 
 #[gpui::test]
@@ -1322,7 +1384,7 @@ fn historical_reveal_survives_diff_and_placement_rebuilds(cx: &mut TestAppContex
 
             review.set_mode(DiffMode::Split, cx);
             review.sync_comparison(cx);
-            assert!(!review.has_comparison_request());
+            assert!(!review.comparison_is_loading());
             let State::Ready(ready) = &review.state else {
                 unreachable!()
             };
@@ -1345,7 +1407,7 @@ fn historical_reveal_survives_diff_and_placement_rebuilds(cx: &mut TestAppContex
                 unreachable!()
             };
             assert!(matches!(ready.files.get(&0), Some(FileState::Shown { .. })));
-            assert!(review.has_comparison_request());
+            assert!(review.comparison_is_loading());
             assert!(review.comment_comparison().is_none());
             review.finish_comment_reveal(cx);
             assert_eq!(review.comments.reveal.as_ref().unwrap().thread.id, "buried");
@@ -1398,7 +1460,7 @@ fn disappearing_historical_column_opens_the_comment_section(cx: &mut TestAppCont
         old,
         new,
     });
-    for finish_before_switch in [false, true] {
+    for (finish_before_switch, unavailable) in [(false, false), (true, false), (true, true)] {
         cx.update(|_, cx| {
             review.update(cx, |review, cx| {
                 review.back_from_comment(cx);
@@ -1427,6 +1489,13 @@ fn disappearing_historical_column_opens_the_comment_section(cx: &mut TestAppCont
                     assert!(review.revealed_thread(cx).is_none());
                 }
                 review.cycle_compare_from(cx);
+                if unavailable {
+                    review.comparison.fixture.pinned = Some((fixture.commented.clone(), None));
+                    review.cycle_compare_from(cx);
+                    review.cycle_compare_from(cx);
+                    assert!(!review.comparison_is_loading());
+                    assert!(review.comment_comparison().is_none());
+                }
                 review.finish_comment_reveal(cx);
                 assert!(review.comments.reveal.is_none());
                 assert_eq!(
@@ -1710,6 +1779,62 @@ fn fallback_snippet_numbers_use_one_side_even_when_the_patch_contains_both() {
         assert_eq!(snippet_number(&row, Side::Left), old);
         assert_eq!(snippet_number(&row, Side::Right), new);
     }
+}
+
+#[gpui::test]
+fn a_pending_reveal_recovers_from_placement_failure(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    let git_dir = &fixture.opened.repo.git_dir;
+    let moved = git_dir.with_extension("moved");
+    fs::rename(git_dir, &moved).unwrap();
+    for keep_placement in [true, false] {
+        let revision = cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let State::Ready(ready) = &review.state else {
+                    unreachable!()
+                };
+                let FileState::Shown { view, .. } = &ready.files[&0] else {
+                    unreachable!()
+                };
+                let revision = view.blocks().borrow().revision;
+                review.open_thread(3, cx);
+                assert!(review.comments.reveal.as_ref().unwrap().pending);
+                if keep_placement {
+                    review.refresh_comment_placement();
+                } else {
+                    review.invalidate_comment_placement();
+                }
+                review.sync_comment_placement(cx);
+                revision
+            })
+        });
+        wait_for_review(cx, &review);
+        cx.update(|_, cx| {
+            let review = review.read(cx);
+            assert!(review.comment_placement_failed());
+            assert!(!review.comment_placement_is_loading());
+            assert!(!review.in_comment_section());
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            let FileState::Shown { view, .. } = &ready.files[&0] else {
+                unreachable!()
+            };
+            if keep_placement {
+                assert!(!review.comments.reveal.as_ref().unwrap().pending);
+                assert_ne!(view.blocks().borrow().revision, revision);
+            } else {
+                assert!(review.comments.reveal.is_none());
+                assert_eq!(view.blocks().borrow().revision, revision);
+            }
+        });
+        assert!(cx.debug_bounds("comments-unavailable").is_some());
+        assert!(cx.debug_bounds("comment-inline-visible").is_some());
+    }
+    fs::rename(moved, git_dir).unwrap();
 }
 
 #[gpui::test]
@@ -2740,5 +2865,48 @@ fn unchanged_comment_reload_keeps_its_existing_placement(cx: &mut TestAppContext
         let placed = review.read(cx).comments.placed.as_ref().unwrap();
         assert!(Arc::ptr_eq(&anchors, &placed.anchors));
     });
+    assert!(cx.debug_bounds("comments-buried-pill").is_some());
+}
+
+#[gpui::test]
+fn resolution_only_reload_keeps_placement_and_updates_the_counts(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let page = fixture.temp.0.join("comments.json");
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    let (generation, anchors) = cx.update(|_, cx| {
+        let comments = &review.read(cx).comments;
+        (
+            comments.placement_generation,
+            comments.placed.as_ref().unwrap().anchors.clone(),
+        )
+    });
+    let mut json = fs::read_to_string(&page).unwrap();
+    let previous = r#""isResolved":false,"viewerCanResolve":true,"viewerCanUnresolve":true"#;
+    let visible = json.rfind(previous).unwrap();
+    json.replace_range(
+        visible..visible + previous.len(),
+        r#""isResolved":true,"viewerCanResolve":false,"viewerCanUnresolve":true"#,
+    );
+    fs::write(page, json).unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+    wait_for_review(cx, &review);
+
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert_eq!(review.comments.placement_generation, generation);
+        let placed = review.comments.placed.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&anchors, &placed.anchors));
+        assert_eq!(
+            (placed.placement.resolved, placed.placement.unresolved),
+            (2, 2)
+        );
+        let thread = &review.threads()[3];
+        assert!(thread.resolved);
+        assert!(!thread.can_resolve);
+        assert!(thread.can_unresolve);
+    });
+    assert!(cx.debug_bounds("comment-resolved-3").is_some());
     assert!(cx.debug_bounds("comments-buried-pill").is_some());
 }

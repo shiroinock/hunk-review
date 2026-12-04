@@ -324,18 +324,10 @@ impl Review {
                 match result {
                     Ok((threads, versions)) => {
                         this.comments.read_failed = false;
-                        if this.comments.threads.as_deref() != Some(&threads) {
-                            this.comments.expanded_resolved.retain(|id| {
-                                threads
-                                    .threads
-                                    .iter()
-                                    .any(|thread| thread.resolved && &thread.id == id)
-                            });
-                            this.refresh_comment_view(&threads, cx);
-                            this.invalidate_comment_placement();
-                            this.comments.threads = Some(Arc::new(threads));
-                        } else if this.comments.comment_versions != versions {
-                            // The same comments can become placeable after a retention retry.
+                        if !this.update_comment_threads(threads, cx)
+                            && this.comments.comment_versions != versions
+                        {
+                            // Comments can become placeable after a retention retry.
                             this.refresh_comment_placement();
                         }
                         this.comments.comment_versions = versions;
@@ -349,6 +341,57 @@ impl Review {
                 cx.notify();
             });
         }));
+    }
+
+    /// Update thread details and report whether the placement was invalidated.
+    fn update_comment_threads(&mut self, threads: Threads, cx: &mut Context<Self>) -> bool {
+        let previous = self.comments.threads.as_deref();
+        if previous == Some(&threads) {
+            return false;
+        }
+        let same_placement = previous.is_some_and(|previous| {
+            previous.viewer == threads.viewer
+                && previous.threads.len() == threads.threads.len()
+                && previous
+                    .threads
+                    .iter()
+                    .zip(&threads.threads)
+                    .all(|(old, new)| {
+                        old.id == new.id
+                            && old.path == new.path
+                            && old.anchor == new.anchor
+                            && old.commit == new.commit
+                            && old.comments == new.comments
+                    })
+        });
+        self.comments.expanded_resolved.retain(|id| {
+            threads
+                .threads
+                .iter()
+                .any(|thread| thread.resolved && &thread.id == id)
+        });
+        self.refresh_comment_view(&threads, cx);
+        self.comments.threads = Some(Arc::new(threads));
+        if same_placement {
+            self.update_placement_resolution_counts();
+            self.invalidate_comment_targets();
+        } else {
+            self.invalidate_comment_placement();
+        }
+        !same_placement
+    }
+
+    fn update_placement_resolution_counts(&mut self) {
+        let total = self.threads().len();
+        let resolved = self
+            .threads()
+            .iter()
+            .filter(|thread| thread.resolved)
+            .count();
+        if let Some(placed) = &mut self.comments.placed {
+            placed.placement.resolved = resolved;
+            placed.placement.unresolved = total - resolved;
+        }
     }
 
     pub(super) fn comment_version_available(&self, sha: &str) -> Option<bool> {
@@ -398,7 +441,9 @@ impl Review {
             self.comments.comparison_column = comparison.map(|(file, sha)| (file, sha.to_owned()));
             self.retry_historical_comments();
         }
-        if self.comments.placed.is_some() && !self.comments.placement_stale {
+        if self.comments.placed.is_some()
+            && (!self.comments.placement_stale || self.comment_placement_failed())
+        {
             self.sync_historical_comments(cx);
             return;
         }
@@ -432,17 +477,18 @@ impl Review {
                         this.comments.placement_stale = false;
                         this.comments.placement_failed = None;
                         this.comments.placed = Some(placed);
+                        this.update_placement_resolution_counts();
                         this.invalidate_comment_targets();
                     }
                     Err(error) => {
                         this.comments.placement_failed = Some(attempt);
-                        if this.comments.reveal.as_ref().is_some_and(|reveal| {
-                            reveal.pending
-                                && reveal.target.is_none()
-                                && reveal
-                                    .placement_generation
-                                    .is_none_or(|requested| requested == generation)
-                        }) {
+                        if this.comments.placed.is_none()
+                            && this
+                                .comments
+                                .reveal
+                                .as_ref()
+                                .is_some_and(|reveal| reveal.pending)
+                        {
                             this.comments.reveal = None;
                         }
                         warn_comments(&this.session, "comments.place_failed", &error);
@@ -785,7 +831,7 @@ impl Review {
                     ready.files.get(&target.file),
                     None | Some(FileState::Loading)
                 ) || self.historical_reveal_is_loading(target.file)
-                    || self.has_comparison_request()
+                    || self.comparison_is_loading()
                 {
                     return;
                 }
@@ -861,10 +907,15 @@ impl Review {
         }
     }
 
+    fn comment_placement_failed(&self) -> bool {
+        self.comments.placement_failed == Some(self.comments.retry_epoch)
+    }
+
     fn comment_placement_is_loading(&self) -> bool {
-        self.comments.placed.is_none()
-            || self.comments.placement_stale
-            || self.comments.placement_task.is_some()
+        !self.comment_placement_failed()
+            && (self.comments.placed.is_none()
+                || self.comments.placement_stale
+                || self.comments.placement_task.is_some())
     }
 
     fn historical_reveal_is_loading(&self, file: usize) -> bool {
@@ -872,11 +923,13 @@ impl Review {
             compared == file
                 && (self.comment_placement_is_loading()
                     || self.comments.historical_task.is_some()
-                    || !self
-                        .comments
-                        .historical_matches
-                        .get(&file)
-                        .is_some_and(|versions| versions.contains_key(sha)))
+                    || (self.comments.historical_failed
+                        != Some(self.comments.historical_retry_epoch)
+                        && !self
+                            .comments
+                            .historical_matches
+                            .get(&file)
+                            .is_some_and(|versions| versions.contains_key(sha))))
         })
     }
 
@@ -890,7 +943,7 @@ impl Review {
             && let Some(target) = reveal.target
             && let Some(FileState::Shown { view, .. }) = ready.files.get(&target.file)
             && (self.thread_block_rows(view, &reveal.thread).is_some()
-                || (self.comment_placement_is_loading()
+                || ((self.comment_placement_is_loading() || self.comments.placed.is_none())
                     && self
                         .installed_thread_block_rows(view, &reveal.thread)
                         .is_some())

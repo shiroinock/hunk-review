@@ -864,8 +864,10 @@ pub(super) fn thread_panel(
             .on_click({
                 let id = id.clone();
                 let review = review.clone();
+                let resolved = !thread.resolved;
                 move |_, _, cx| {
-                    let _ = review.update(cx, |review, cx| review.resolve_thread(&id, cx));
+                    let _ =
+                        review.update(cx, |review, cx| review.resolve_thread(&id, resolved, cx));
                 }
             })
     });

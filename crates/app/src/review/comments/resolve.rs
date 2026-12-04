@@ -1,5 +1,3 @@
-use std::sync::Arc;
-
 use gpui::{AnyElement, Context, InteractiveElement, IntoElement, ParentElement, Styled, div, px};
 use hunk_review_core::comments::{GhSink, ReviewSink};
 use hunk_review_core::i18n::t;
@@ -23,18 +21,20 @@ impl Review {
         }
     }
 
-    pub(super) fn resolve_thread(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn resolve_thread(&mut self, id: &str, resolved: bool, cx: &mut Context<Self>) {
         let State::Ready(ready) = &self.state else {
             return;
         };
         let Some(thread) = self.threads().iter().find(|thread| thread.id == id) else {
             return;
         };
-        if !thread.can_toggle_resolution() || self.comments.resolving.contains_key(id) {
+        if thread.resolved == resolved
+            || !thread.can_toggle_resolution()
+            || self.comments.resolving.contains_key(id)
+        {
             return;
         }
         let pr = ready.opened.pr.clone();
-        let resolved = !thread.resolved;
         let generation = self.generation;
         let session = self.session.clone();
         let id = id.to_owned();
@@ -109,18 +109,12 @@ impl Review {
         };
         self.comments.expanded_resolved.remove(id);
         let mut threads = self.comments.threads.as_ref().unwrap().as_ref().clone();
-        threads.threads[index].resolved = resolved;
-        self.refresh_comment_view(&threads, cx);
-        if let Some(placed) = &mut self.comments.placed {
-            placed.placement.resolved = threads
-                .threads
-                .iter()
-                .filter(|thread| thread.resolved)
-                .count();
-            placed.placement.unresolved = threads.threads.len() - placed.placement.resolved;
+        let thread = &mut threads.threads[index];
+        if thread.resolved != resolved {
+            std::mem::swap(&mut thread.can_resolve, &mut thread.can_unresolve);
         }
-        self.comments.threads = Some(Arc::new(threads));
-        self.invalidate_comment_targets();
+        thread.resolved = resolved;
+        self.update_comment_threads(threads, cx);
     }
 
     pub(in crate::review) fn resolve_warning(&self, cx: &Context<Self>) -> Option<AnyElement> {
