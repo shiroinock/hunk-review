@@ -13,6 +13,7 @@ use hunk_review_core::pr::{Gh, PrInfo, PrRef};
 use hunk_review_core::proc::Runner;
 use hunk_review_core::repo::{FetchVia, Git, Repo, base_ref, head_ref};
 use hunk_review_core::session::{FileView, load_file};
+use hunk_review_core::timeline::{Commit, CommitState, Timeline, TimelineEntry};
 
 /// git for making the fixture (not the code under test): no user settings, a fixed author.
 fn fixture_git(dir: &Path, args: &[&str]) -> String {
@@ -1948,6 +1949,263 @@ fn set_interdiff_mark_times(f: &InterdiffFixture, marks: &mut Marks, latest: &st
     }
     std::fs::write(saved, serde_json::to_vec(&doc).unwrap()).unwrap();
     marks.reload().unwrap();
+}
+
+#[test]
+fn marks_keep_the_same_hunk_at_multiple_versions() {
+    let f = InterdiffFixture::new();
+    let path = "review.txt";
+    write(&f.source, path, "old\n");
+    let base = f.commit("base");
+    write(&f.source, path, "new\n");
+    let t1 = f.commit("T1");
+    write(&f.source, "second.txt", "second\n");
+    let t2 = f.commit("T2");
+    write(&f.source, "third.txt", "third\n");
+    let t3 = f.commit("T3");
+    f.snapshot(&base, &t3);
+
+    let pr = review_pr(1);
+    let mut marks = Marks::load(&f.dirs, &pr).unwrap();
+    let target = |sha: &str| {
+        let (_, layout) = interdiff_file(&f.review(&base, sha), path);
+        MarkTarget::new(path, &layout.hunks[0])
+    };
+    assert_eq!(target(&t1), target(&t3));
+    let save = |marks: &mut Marks, sha: &str, viewed| {
+        marks
+            .set(&f.runner, &f.git, target(sha), viewed, sha, &base)
+            .unwrap();
+    };
+    save(&mut marks, &t1, true);
+    save(&mut marks, &t3, true);
+
+    let saved = mark_file(&f.dirs, 1);
+    let read = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap()
+    };
+    let mut doc = read();
+    assert_eq!(doc["version"], 1);
+    let rows = doc["marks"].as_array_mut().unwrap();
+    assert_eq!(rows.len(), 2);
+    let t1_row = rows
+        .iter_mut()
+        .find(|mark| mark["head"].as_str() == Some(t1.as_str()))
+        .unwrap();
+    t1_row["viewedAt"] = serde_json::json!("2026-11-29T10:00:00Z");
+    t1_row["future"] = serde_json::json!({"kept": true});
+    let original = doc.clone();
+    let duplicate = doc["marks"][0].clone();
+    doc["marks"].as_array_mut().unwrap().push(duplicate);
+    std::fs::write(&saved, serde_json::to_vec(&doc).unwrap()).unwrap();
+    assert!(Marks::load(&f.dirs, &pr).is_err());
+    std::fs::write(&saved, serde_json::to_vec(&original).unwrap()).unwrap();
+
+    let mut marks = Marks::load(&f.dirs, &pr).unwrap();
+    assert_eq!(marks.count_at(&t1), 1);
+    assert_eq!(marks.count_at(&t3), 1);
+    assert_eq!(marks.marks_at(&t1).next().unwrap().path(), path);
+    let saved_heads: HashSet<_> = marks
+        .viewed_heads(&target(&t2))
+        .into_iter()
+        .map(|(sha, _)| sha)
+        .collect();
+    assert_eq!(saved_heads, HashSet::from([t1.as_str(), t3.as_str()]));
+    let (_, layout) = interdiff_file(&f.review(&base, &t2), path);
+    assert!(marks.uncarried(path, &layout.hunks).is_empty());
+    let mut changed_count = layout.hunks[0].clone();
+    changed_count.count += 1;
+    let uncarried: HashSet<_> = marks
+        .uncarried(path, &[changed_count])
+        .into_iter()
+        .map(|mark| mark.head)
+        .collect();
+    assert_eq!(uncarried, saved_heads);
+    let timeline = Timeline::build(&f.runner, &f.git, &f.repo, &base, &t3, &marks).unwrap();
+    assert_eq!(
+        timeline.entries[0],
+        TimelineEntry::Base {
+            merge_base: base.clone()
+        }
+    );
+    let commits: Vec<_> = timeline.entries[1..]
+        .iter()
+        .map(|entry| match entry {
+            TimelineEntry::Commit(commit) => {
+                assert_eq!(commit.state, CommitState::Current);
+                assert!(commit.available && !commit.rebased_onto_main);
+                (commit.sha.as_str(), commit.subject.as_str(), commit.viewed)
+            }
+            TimelineEntry::Base { .. } => unreachable!(),
+        })
+        .collect();
+    assert_eq!(
+        commits,
+        [
+            (t1.as_str(), "T1", 1),
+            (t2.as_str(), "T2", 0),
+            (t3.as_str(), "T3", 1)
+        ]
+    );
+    let viewed_at = |sha: &str| {
+        let ancestors = timeline.ancestors_of(sha);
+        marks
+            .viewed_heads(&target(sha))
+            .into_iter()
+            .filter_map(|(head, _)| ancestors.contains(head).then_some(head))
+            .collect::<HashSet<_>>()
+    };
+    assert_eq!(viewed_at(&t2), HashSet::from([t1.as_str()]));
+    assert_eq!(viewed_at(&t3), HashSet::from([t1.as_str(), t3.as_str()]));
+
+    save(&mut marks, &t1, true);
+    let replaced = read();
+    let row = |doc: &serde_json::Value, sha: &str| {
+        doc["marks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mark| mark["head"].as_str() == Some(sha))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(replaced["marks"].as_array().unwrap().len(), 2);
+    assert_eq!(row(&replaced, &t3), row(&original, &t3));
+    let replaced_t1 = row(&replaced, &t1);
+    assert_ne!(replaced_t1["viewedAt"], row(&original, &t1)["viewedAt"]);
+    assert_eq!(replaced_t1["future"], serde_json::json!({"kept": true}));
+
+    let clean = || {
+        let mut removed = Vec::new();
+        run(
+            &f.dirs,
+            &Cleanup {
+                unused_days: 0,
+                closed: false,
+            },
+            &f.runner,
+            &f.git,
+            None,
+            RunOptions {
+                now: std::time::SystemTime::now(),
+                dry_run: false,
+            },
+            |path, _| removed.push(path.to_owned()),
+        )
+        .unwrap();
+        removed
+    };
+    let ref_t1 = viewed_ref(1, &t1);
+    let ref_t3 = viewed_ref(1, &t3);
+    assert!(clean().is_empty());
+    assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t1).is_some());
+    assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t3).is_some());
+    save(&mut marks, &t2, false);
+    let marks = Marks::load(&f.dirs, &pr).unwrap();
+    assert_eq!(marks.count_at(&t1), 0);
+    assert_eq!(marks.count_at(&t3), 0);
+    assert!(!marks.is_viewed(&target(&t2)));
+    assert_eq!(
+        clean().into_iter().collect::<HashSet<_>>(),
+        HashSet::from([f.repo.git_dir.join(&ref_t1), f.repo.git_dir.join(&ref_t3)])
+    );
+    assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t1).is_none());
+    assert!(f.repo.rev_parse(&f.runner, &f.git, &ref_t3).is_none());
+}
+
+#[test]
+fn timeline_keeps_force_pushed_marks_and_recognizes_a_rebase() {
+    let f = InterdiffFixture::new();
+    let path = "review.txt";
+    write(&f.source, path, numbered(60, |_| None));
+    let base = f.commit("base");
+    write(&f.source, "first.txt", "first\n");
+    let t1 = f.commit("T1");
+    write(
+        &f.source,
+        path,
+        numbered(60, |line| {
+            matches!(line, 5 | 45).then(|| format!("edit {line}"))
+        }),
+    );
+    let t2 = f.commit("T2");
+    f.snapshot(&base, &t2);
+    let mut marks = Marks::load(&f.dirs, &review_pr(1)).unwrap();
+    let review = f.review(&base, &t2);
+    mark_for_interdiff(&review, &mut marks, path, 0);
+    mark_for_interdiff(&review, &mut marks, path, 1);
+
+    write(&f.source, "unfetched.txt", "not fetched\n");
+    let missing = f.commit("unfetched");
+    let (_, layout) = interdiff_file(&review, path);
+    marks
+        .set(
+            &f.runner,
+            &f.git,
+            MarkTarget::new(path, &layout.hunks[0]),
+            true,
+            &missing,
+            &base,
+        )
+        .unwrap();
+    set_interdiff_mark_times(&f, &mut marks, &t2);
+
+    fixture_git(&f.source, &["reset", "--hard", &t1]);
+    write(&f.source, "replacement.txt", "replacement\n");
+    let replacement = f.commit("replacement");
+    f.snapshot(&base, &replacement);
+    let build = |base: &str, head: &str| {
+        Timeline::build(&f.runner, &f.git, &f.repo, base, head, &marks).unwrap()
+    };
+    let timeline = build(&base, &replacement);
+    let gone = |sha: &str, subject: &str, viewed, available, rebased_onto_main| {
+        TimelineEntry::Commit(Commit {
+            sha: sha.into(),
+            subject: subject.into(),
+            state: CommitState::Gone,
+            viewed,
+            available,
+            rebased_onto_main,
+        })
+    };
+    assert_eq!(
+        timeline.entries[3..],
+        [
+            gone(&missing, "", 1, false, false),
+            gone(&t2, "T2", 2, true, false),
+        ]
+    );
+    assert_eq!(
+        timeline.ancestors_of(&missing),
+        HashSet::from([missing.as_str()])
+    );
+    assert_eq!(
+        timeline.ancestors_of(&t2),
+        HashSet::from([t1.as_str(), t2.as_str()])
+    );
+    assert!(f.repo.rev_parse(&f.runner, &f.git, &missing).is_none());
+
+    fixture_git(&f.source, &["switch", "--detach", &base]);
+    write(&f.source, "main.txt", "new main\n");
+    let new_base = f.commit("new base");
+    fixture_git(&f.source, &["switch", "main"]);
+    fixture_git(&f.source, &["rebase", &new_base]);
+    let rebased = fixture_git(&f.source, &["rev-parse", "HEAD"]);
+    f.snapshot(&new_base, &rebased);
+    let timeline = build(&new_base, &rebased);
+    assert_eq!(
+        timeline.entries[0],
+        TimelineEntry::Base {
+            merge_base: new_base.clone()
+        }
+    );
+    assert_eq!(
+        timeline.entries[3..],
+        [
+            gone(&missing, "", 1, false, true),
+            gone(&t2, "T2", 2, true, true),
+        ]
+    );
 }
 
 #[test]

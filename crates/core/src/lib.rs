@@ -7,8 +7,10 @@
 //! - [`repo`]: the cache clone, the fetch, the worktree and the diff, all from local git.
 //! - [`hunk`]: the `-U3` hunks, their keys, and the rows of the whole file around them.
 //! - [`marks`]: the local review marks and their progress in the current diff.
+//! - [`timeline`]: the PR commits and marked versions kept after a force-push.
 //! - [`session`]: opening a PR from end to end, and loading one file.
 //! - [`lsp`]: language servers for a PR worktree, trust, and definition targets.
+pub mod catchup;
 pub mod cleanup;
 pub mod config;
 pub mod hunk;
@@ -20,3 +22,5 @@ pub mod pr;
 pub mod proc;
 pub mod repo;
 pub mod session;
+pub mod space;
+pub mod timeline;
