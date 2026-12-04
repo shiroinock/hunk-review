@@ -180,6 +180,7 @@ pub fn run(
         if !wait_for_view(cx, Review::capture_comments_settled).await {
             eprintln!("{}", t("capture.comments_timeout"));
         }
+        let mut wait_for_comparison = true;
         for i in 0..count {
             cx.update(|cx| {
                 if let Ok(review) = handle.entity(cx) {
@@ -187,8 +188,10 @@ pub fn run(
                 }
             });
             wait(cx).await;
-            if !wait_for_view(cx, Review::capture_file_settled).await {
+            // A comparison that timed out once is not waited for again in this run.
+            if wait_for_comparison && !wait_for_view(cx, Review::capture_file_settled).await {
                 eprintln!("{}", t("capture.comments_timeout"));
+                wait_for_comparison = false;
             }
             cx.update(|cx| shot_both(&format!("{i:02}"), cx));
             // The end of a long file too: nothing is cut after the last hunk.

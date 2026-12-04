@@ -607,7 +607,8 @@ impl Review {
     }
 
     /// The comparison's column of the shown file and its comments are loaded.
-    /// The PR's comments are waited for once before the files, not here.
+    /// The PR's comments are waited for once before the files, not here: after
+    /// that wait times out, files are shot without their placed threads.
     #[cfg(feature = "capture")]
     pub(crate) fn capture_file_settled(&self) -> bool {
         let catching_up = match &self.state {
