@@ -241,6 +241,15 @@ fn draw(cx: &mut VisualTestContext) {
 
 #[track_caller]
 fn wait_for_review(cx: &mut VisualTestContext, entity: &gpui::Entity<Review>) {
+    wait_for_review_work(cx, entity, true);
+}
+
+#[track_caller]
+fn wait_for_review_work(
+    cx: &mut VisualTestContext,
+    entity: &gpui::Entity<Review>,
+    wait_for_resolves: bool,
+) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.run_until_parked();
@@ -261,7 +270,7 @@ fn wait_for_review(cx: &mut VisualTestContext, entity: &gpui::Entity<Review>) {
                 (comments.read_task.is_some(), "comment read"),
                 (comments.placement_task.is_some(), "comment placement"),
                 (comments.historical_task.is_some(), "historical placement"),
-                (!comments.resolving.is_empty(), "resolve"),
+                (wait_for_resolves && !comments.resolving.is_empty(), "resolve"),
                 (
                     comments.section.as_ref().is_some_and(|section| section.content.is_none()),
                     "comment section",
@@ -606,6 +615,129 @@ fn multi_line_reveal_keeps_the_anchor_above_its_block(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestAppContext) {
+    use super::super::{ColumnSide, Target};
+
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let threads = Arc::make_mut(review.comments.threads.as_mut().unwrap());
+            let anchor = threads.threads[3].anchor.as_mut().unwrap();
+            anchor.side = Side::Left;
+            anchor.start = Some((Side::Left, 1));
+            let placed = review.comments.placed.as_mut().unwrap();
+            placed.locations[3] = [ColumnSide::Old, ColumnSide::New]
+                .map(|side| Target { file: 0, side })
+                .into();
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            let mut shown = ready.files.insert(0, FileState::Loading).unwrap();
+            review.timeline = None;
+            review.invalidate_comment_targets();
+            review.open_thread(3, cx);
+            assert_eq!(
+                review
+                    .comments
+                    .reveal
+                    .as_ref()
+                    .unwrap()
+                    .target
+                    .unwrap()
+                    .side,
+                ColumnSide::Old
+            );
+            review.finish_comment_reveal(cx);
+            assert!(review.comments.reveal.as_ref().unwrap().pending);
+
+            let FileState::Shown {
+                view: DiffView::Unified(view, ..),
+                normal,
+                ..
+            } = &mut shown
+            else {
+                unreachable!()
+            };
+            *normal = None;
+            view.update(cx, |view, cx| {
+                let mut diff = view.diff().clone();
+                let end = diff.row_of_old(2).unwrap();
+                diff.rows[end].old = None;
+                view.set_diff(diff, cx);
+            });
+            let State::Ready(ready) = &mut review.state else {
+                unreachable!()
+            };
+            ready.files.insert(0, shown);
+            review.invalidate_comment_targets();
+            assert_eq!(review.target(3, cx).unwrap().side, ColumnSide::New);
+            review.sync_comment_blocks(cx);
+            review.finish_comment_reveal(cx);
+            let reveal = review.comments.reveal.as_ref().unwrap();
+            assert_eq!(reveal.target.unwrap().side, ColumnSide::New);
+            assert!(!reveal.pending);
+            assert!(review.revealed_thread(cx).is_none());
+            assert!(!review.in_comment_section());
+        });
+    });
+}
+
+#[gpui::test]
+fn switching_versions_reads_comments_while_an_old_resolve_is_pending(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let opened = fixture
+        .opened
+        .at_version(&fixture.session, &fixture.commented)
+        .unwrap();
+    let page = fixture.temp.0.join("comments.json");
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    let updated = fs::read_to_string(&page)
+        .unwrap()
+        .replace("First line", "Updated on GitHub");
+    fs::write(&page, updated).unwrap();
+    let generation = cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let generation = review.generation;
+            review
+                .comments
+                .resolving
+                .insert("visible".into(), (generation, Task::ready(())));
+            let read_generation = review.comments.read_generation;
+            review.read_comments(cx);
+            assert!(review.comments.resolve_read_pending);
+            assert_eq!(review.comments.read_generation, read_generation);
+
+            review.show_version(Arc::new(opened), cx);
+            assert_ne!(review.generation, generation);
+            assert!(review.comments.resolving.contains_key("visible"));
+            assert!(review.comments.read_task.is_some());
+            assert_ne!(review.comments.read_generation, read_generation);
+            assert!(!review.comments.resolve_read_pending);
+            generation
+        })
+    });
+    wait_for_review_work(cx, &review, false);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert!(review.comments.resolving.contains_key("visible"));
+            assert!(
+                review.threads()[3].comments[0]
+                    .body
+                    .starts_with("Updated on GitHub")
+            );
+            review.finish_resolve("visible", generation, true, Ok(true), cx);
+            assert!(!review.threads()[3].resolved);
+        });
+    });
+    wait_for_review(cx, &review);
+}
+
+#[gpui::test]
 fn resolve_button_updates_the_timeline_threads_progress_and_block(cx: &mut TestAppContext) {
     set_test_locale("en");
     let fixture = Fixture::new();
@@ -703,6 +835,15 @@ printf '{"data":{"%s":{"thread":{"isResolved":%s}}}}\n' "$field" "$value"
     }));
 
     click(cx, &review, "comment-expand-visible");
+    fs::write(root.join("deny"), "").unwrap();
+    click(cx, &review, "comment-resolve-visible");
+    assert!(cx.debug_bounds("comment-resolve-failed").is_some());
+    assert_eq!(
+        cx.update(|_, cx| review.read(cx).comments.resolve_failed),
+        Some("comments.unresolve_failed")
+    );
+    assert!(cx.debug_bounds("comment-resolved-3").is_some());
+    fs::remove_file(root.join("deny")).unwrap();
     click(cx, &review, "comment-resolve-visible");
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("comment-thread-3").is_some());
@@ -716,7 +857,7 @@ printf '{"data":{"%s":{"thread":{"isResolved":%s}}}}\n' "$field" "$value"
     }));
     assert_eq!(
         fs::read_to_string(root.join("mutations")).unwrap(),
-        "resolveReviewThread\nresolveReviewThread\nunresolveReviewThread\n"
+        "resolveReviewThread\nresolveReviewThread\nunresolveReviewThread\nunresolveReviewThread\n"
     );
 }
 
@@ -916,7 +1057,7 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
                 block.side == BlockSide::Left
                     && Some(block.after) == review.comment_historical_row(0, 2)
             }));
-            assert!(review.revealed_thread(cx).is_some());
+            assert!(review.revealed_thread(cx).is_none());
             assert_eq!(
                 view.scroll(cx)
                     .0
@@ -996,7 +1137,9 @@ fn disappearing_historical_column_opens_the_comment_section(cx: &mut TestAppCont
 }
 
 #[gpui::test]
-fn visible_pr_range_start_takes_precedence_over_a_historical_range_end(cx: &mut TestAppContext) {
+fn a_left_thread_keeps_its_inline_block_when_comparison_replaces_the_end_row(
+    cx: &mut TestAppContext,
+) {
     let fixture = Fixture::new();
     let page = fixture.temp.0.join("comments.json");
     let json = fs::read_to_string(&page).unwrap();
@@ -1031,11 +1174,18 @@ fn visible_pr_range_start_takes_precedence_over_a_historical_range_end(cx: &mut 
         let destination = location.destination.unwrap();
         assert_eq!(destination.target.side, super::super::ColumnSide::Old);
         assert_eq!(destination.row, Some(0));
-        assert!(destination.after.is_none());
+        let State::Ready(ready) = &review.state else {
+            unreachable!()
+        };
+        let FileState::Shown { view, .. } = &ready.files[&0] else {
+            unreachable!()
+        };
+        assert!(view.diff(cx).row_of_old(2).is_none());
+        assert_eq!(destination.after, Some(view.diff(cx).hunks[0].rows.start));
     });
     click(cx, &review, "comment-thread-0");
-    assert!(cx.debug_bounds("comment-thread-panel").is_some());
-    assert!(cx.debug_bounds("comment-inline-buried").is_none());
+    assert!(cx.debug_bounds("comment-thread-panel").is_none());
+    assert!(cx.debug_bounds("comment-inline-buried").is_some());
 }
 
 #[gpui::test]

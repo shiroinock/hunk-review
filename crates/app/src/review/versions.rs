@@ -396,6 +396,7 @@ impl Review {
             catchup: HashMap::new(),
             catchup_pending: Default::default(),
         }));
+        self.read_comments_during_resolution(cx);
         self.start_lsp(cx);
         if let Some(selected) = selected {
             self.open_file(selected, cx);

@@ -41,7 +41,7 @@ impl Review {
         let request = id.clone();
         self.comments.resolve_read_pending |= self.comments.read_task.is_some();
         self.cancel_comment_read();
-        self.comments.resolve_failed = false;
+        self.comments.resolve_failed = None;
         self.comments.block_revision += 1;
         let task = cx.background_executor().spawn(async move {
             GhSink {
@@ -52,34 +52,52 @@ impl Review {
         });
         self.comments.resolving.insert(
             id.clone(),
-            cx.spawn(async move |this, cx| {
-                let result = task.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.comments.resolving.remove(&id);
-                    this.comments.block_revision += 1;
-                    match result {
-                        Ok(resolved) => {
-                            this.comments.resolve_read_pending = true;
-                            if this.generation == generation {
-                                this.apply_resolved(&id, resolved, cx);
-                            }
-                        }
-                        Err(error) => {
-                            warn_comments(&this.session, "comments.resolve_error", &error);
-                            if this.generation == generation {
-                                this.comments.resolve_failed = true;
-                            }
-                        }
-                    }
-                    if this.comments.resolving.is_empty()
-                        && std::mem::take(&mut this.comments.resolve_read_pending)
-                    {
-                        this.read_comments(cx);
-                    }
-                    cx.notify();
-                });
-            }),
+            (
+                generation,
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.finish_resolve(&id, generation, resolved, result, cx);
+                    });
+                }),
+            ),
         );
+        cx.notify();
+    }
+
+    pub(super) fn finish_resolve(
+        &mut self,
+        id: &str,
+        generation: u64,
+        resolving: bool,
+        result: anyhow::Result<bool>,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.resolving.remove(id);
+        self.comments.block_revision += 1;
+        match result {
+            Ok(resolved) => {
+                // Even an earlier version's successful write can change what GitHub returns.
+                self.comments.resolve_read_pending = true;
+                if self.generation == generation {
+                    self.apply_resolved(id, resolved, cx);
+                }
+            }
+            Err(error) => {
+                let (log, banner) = if resolving {
+                    ("comments.resolve_error", "comments.resolve_failed")
+                } else {
+                    ("comments.unresolve_error", "comments.unresolve_failed")
+                };
+                warn_comments(&self.session, log, &error);
+                if self.generation == generation {
+                    self.comments.resolve_failed = Some(banner);
+                }
+            }
+        }
+        if self.comments.resolve_read_pending {
+            self.read_comments(cx);
+        }
         cx.notify();
     }
 
@@ -104,7 +122,7 @@ impl Review {
     }
 
     pub(in crate::review) fn resolve_warning(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        self.comments.resolve_failed.then(|| {
+        self.comments.resolve_failed.map(|message| {
             let p = cx.palette();
             div()
                 .id("comment-resolve-failed")
@@ -113,7 +131,7 @@ impl Review {
                 .py(px(space::S2))
                 .bg(hsla(p.warning_soft))
                 .text_color(hsla(p.warning))
-                .child(t("comments.resolve_failed"))
+                .child(t(message))
                 .into_any_element()
         })
     }

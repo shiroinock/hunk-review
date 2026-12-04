@@ -76,6 +76,8 @@
   "comments.unavailable": "Comments unavailable",
   "comments.unknown_sha": "—",
   "comments.unresolve": "Unresolve",
+  "comments.unresolve_error": "Unresolve failed ({error})",
+  "comments.unresolve_failed": "Unresolve failed",
   "comments.untouched": "Untouched",
   "comments.version_unavailable": "Commented version unavailable",
   "config.clone_duplicate": "[clones] {key}: duplicate repository",

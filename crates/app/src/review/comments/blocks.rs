@@ -97,7 +97,7 @@ impl Review {
         cx: &App,
     ) -> Option<usize> {
         match target.side {
-            ColumnSide::Old => view.diff(cx).row_of_old(line),
+            ColumnSide::Old => self.anchor_row(view, target, line, cx),
             ColumnSide::New => view.diff(cx).row_of_new(line),
             ColumnSide::Historical => self.comment_historical_row(target.file, line),
         }

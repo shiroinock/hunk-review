@@ -49,8 +49,8 @@ pub(super) struct ReviewComments {
     reveal: Option<Reveal>,
     block_revision: u64,
     expanded_resolved: HashSet<String>,
-    resolving: HashMap<String, Task<()>>,
-    resolve_failed: bool,
+    resolving: HashMap<String, (u64, Task<()>)>,
+    resolve_failed: Option<&'static str>,
     resolve_read_pending: bool,
 }
 
@@ -279,8 +279,19 @@ impl Review {
         self.comments.read_task = None;
     }
 
-    pub(super) fn read_comments(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn read_comments_during_resolution(&mut self, cx: &mut Context<Self>) {
         if !self.comments.resolving.is_empty() {
+            self.read_comments(cx);
+        }
+    }
+
+    pub(super) fn read_comments(&mut self, cx: &mut Context<Self>) {
+        if self
+            .comments
+            .resolving
+            .values()
+            .any(|(generation, _)| *generation == self.generation)
+        {
             self.comments.resolve_read_pending = true;
             return;
         }
@@ -289,6 +300,7 @@ impl Review {
         };
         let opened = ready.opened.clone();
         let session = self.session.clone();
+        self.comments.resolve_read_pending = false;
         self.cancel_comment_read();
         let generation = self.comments.read_generation;
         let task = cx.background_executor().spawn(async move {
@@ -759,12 +771,13 @@ impl Review {
             }
             return;
         };
-        let destination = index
-            .and_then(|index| self.comment_targets(cx).threads.get(index)?.destination)
-            .filter(|destination| destination.target == target);
+        let destination =
+            index.and_then(|index| self.comment_targets(cx).threads.get(index)?.destination);
         let thread = &reveal.thread;
         if !reveal.pending {
-            if target.side == ColumnSide::Historical && destination.is_none() {
+            if target.side == ColumnSide::Historical
+                && !destination.is_some_and(|destination| destination.target == target)
+            {
                 if self.timeline.is_some() {
                     self.open_comment_section(thread.clone(), cx);
                 } else {
@@ -773,28 +786,47 @@ impl Review {
             }
             return;
         }
-        let revealed = match ready.files.get(&target.file) {
+        let latest = destination.map_or(target, |destination| destination.target);
+        if latest.file != target.file {
+            let mut reveal = self.comments.reveal.take().unwrap();
+            self.open_file(latest.file, cx);
+            reveal.target = Some(latest);
+            self.comments.reveal = Some(reveal);
+            cx.notify();
+            return;
+        }
+        let revealed = match ready.files.get(&latest.file) {
             None | Some(FileState::Loading) => return,
-            Some(FileState::Shown { view, .. }) => destination.is_some_and(|destination| {
-                let row = if self.thread_block_row(view, thread).is_some() {
-                    destination.after.or(destination.row)
-                } else {
-                    destination.row.or(destination.after)
-                };
-                if let Some(row) = row {
-                    let rows = view.diff(cx).rows.len();
-                    if let Some(drawn) = view.drawn_row(row.min(rows.saturating_sub(1)), cx) {
+            Some(FileState::Shown { view, .. }) => {
+                let rows = view.diff(cx).rows.len();
+                if let Some(destination) = destination {
+                    let row = if self.thread_block_row(view, thread).is_some() {
+                        destination.after.or(destination.row)
+                    } else {
+                        destination.row.or(destination.after)
+                    };
+                    if let Some(drawn) =
+                        row.and_then(|row| view.drawn_row(row.min(rows.saturating_sub(1)), cx))
+                    {
                         view.scroll(cx)
                             .scroll_to_item_strict(drawn, gpui::ScrollStrategy::Top);
-                        return true;
+                        true
+                    } else {
+                        latest.side != ColumnSide::Historical
                     }
+                } else {
+                    // Matching content can still have an empty displayed diff.
+                    rows == 0
+                        && index
+                            .and_then(|index| self.comments.placed.as_ref()?.locations.get(index))
+                            .is_some_and(|locations| locations.contains(&latest))
                 }
-                target.side != ColumnSide::Historical
-            }),
+            }
             _ => false,
         };
         if revealed {
             if let Some(reveal) = &mut self.comments.reveal {
+                reveal.target = Some(latest);
                 reveal.pending = false;
             }
         } else if self.timeline.is_some() {
