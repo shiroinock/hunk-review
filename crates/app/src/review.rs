@@ -713,6 +713,7 @@ impl Review {
                         }
                         this.start_catchup(cx);
                         this.retry_comment_placement();
+                        this.retry_historical_comments();
                     }
                     Err(e) => this.state = State::Failed(format!("{e:#}").into()),
                 }
@@ -733,7 +734,8 @@ impl Review {
     ) {
         let version_changed = matches!(&self.state, State::Ready(ready)
             if ready.opened.shown_head() != opened.shown_head()
-                || ready.opened.merge_base != opened.merge_base);
+                || ready.opened.merge_base != opened.merge_base
+                || ready.opened.info.base_ref_oid != opened.info.base_ref_oid);
         if !self.cleanup_started {
             self.cleanup_started = true;
             hunk_review_core::cleanup::start(self.session.clone());
@@ -815,6 +817,7 @@ impl Review {
             self.invalidate_comment_placement();
         }
         self.retry_comment_placement();
+        self.retry_historical_comments();
         self.read_comments(cx);
         self.build_timeline(cx);
         self.classify_hunks(None, cx);

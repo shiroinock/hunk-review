@@ -159,7 +159,7 @@ impl Review {
             return;
         }
         self.compare_from = mode;
-        self.retry_comment_placement();
+        self.retry_historical_comments();
         self.clear_comparison_feedback(cx);
         self.sync_comparison(cx);
         cx.notify();

@@ -886,6 +886,67 @@ fn same_version_reload_retries_comments_and_reconciles_the_open_comment(cx: &mut
 }
 
 #[gpui::test]
+fn changing_only_the_base_ref_invalidates_left_comment_placement_and_section(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::new();
+    let page = fixture.temp.0.join("comments.json");
+    let json = fs::read_to_string(&page).unwrap();
+    fs::write(&page, json.replace(r#""RIGHT""#, r#""LEFT""#)).unwrap();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.run_until_parked();
+    let new_base = cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let kept = review.threads()[1].clone();
+            let new_base = kept.commit.clone().unwrap();
+            assert_eq!(kept.anchor.as_ref().unwrap().side, Side::Left);
+            review.open_comment_section(kept, cx);
+            new_base
+        })
+    });
+    cx.run_until_parked();
+
+    let mut opened = (*fixture.opened).clone();
+    assert_ne!(opened.info.base_ref_oid, new_base);
+    opened.info.base_ref_oid = new_base.clone();
+    assert_eq!(opened.shown_head(), fixture.opened.shown_head());
+    assert_eq!(opened.merge_base, fixture.opened.merge_base);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let section = review.comments.section.as_ref().unwrap();
+            assert_eq!(
+                section.content.as_ref().unwrap().version.as_deref(),
+                Some(fixture.opened.info.base_ref_oid.as_str())
+            );
+            assert!(review.comments.placed.is_some());
+            let opened = Arc::new(opened);
+            review.cleanup_started = true;
+            review.apply_loaded_review(opened.clone(), opened, None, cx);
+            assert!(!review.in_comment_section());
+            assert!(review.comments.placed.is_none());
+        })
+    });
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert!(review.comments.placed.is_some());
+            review.open_comment_section(review.threads()[1].clone(), cx);
+        })
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let section = review.read(cx).comments.section.as_ref().unwrap();
+        assert_eq!(
+            section.content.as_ref().unwrap().version.as_deref(),
+            Some(new_base.as_str())
+        );
+    });
+}
+
+#[gpui::test]
 fn buried_order_uses_path_and_line_instead_of_github_order(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
@@ -982,8 +1043,43 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
     assert!(cx.debug_bounds("comments-unavailable").is_some());
     assert!(cx.update(|_, cx| review.read(cx).comments.reveal.is_none()));
 
+    let old = Text::new(b"context\nanchor\nkeep\ntrailing\n".to_vec());
+    let new = Text::new(b"context\nafter\nkeep\ntrailing\n".to_vec());
+    let previous = Arc::new(PreviousDiff {
+        head: fixture.commented.clone(),
+        layout: Layout::whole(b"file.txt", &old, &new),
+        old,
+        new,
+    });
     fs::rename(&moved, git_dir).unwrap();
-    cx.update(|_, cx| review.update(cx, |review, cx| review.cycle_compare_from(cx)));
+    let placement_attempt = cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comparison.fixture.pinned = Some((fixture.commented.clone(), Some(previous)));
+            review.pin_version(&fixture.commented, cx);
+            review.cycle_compare_from(cx);
+            review.comments.retry_epoch
+        })
+    });
+    for comparing in [true, false] {
+        draw(cx);
+        cx.run_until_parked();
+        draw(cx);
+        assert!(cx.debug_bounds("comments-unavailable").is_some());
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                assert_eq!(review.comment_comparison().is_some(), comparing);
+                assert_eq!(review.comments.retry_epoch, placement_attempt);
+                assert_eq!(review.comments.placement_failed, Some(placement_attempt));
+                assert!(review.comments.placement_task.is_none());
+                assert!(review.comments.placed.is_none());
+                if comparing {
+                    review.cycle_compare_from(cx);
+                } else {
+                    review.retry_comment_placement();
+                }
+            })
+        });
+    }
     draw(cx);
     cx.run_until_parked();
     draw(cx);
@@ -995,19 +1091,9 @@ fn failed_placement_waits_for_a_new_attempt_and_failed_columns_are_not_cached(
     draw(cx);
     assert!(cx.debug_bounds("comment-thread-panel").is_some());
 
-    let old = Text::new(b"context\nanchor\nkeep\ntrailing\n".to_vec());
-    let new = Text::new(b"context\nafter\nkeep\ntrailing\n".to_vec());
-    let previous = Arc::new(PreviousDiff {
-        head: fixture.commented.clone(),
-        layout: Layout::whole(b"file.txt", &old, &new),
-        old,
-        new,
-    });
     fs::rename(git_dir, &moved).unwrap();
     cx.update(|_, cx| {
         review.update(cx, |review, cx| {
-            review.comparison.fixture.pinned = Some((fixture.commented.clone(), Some(previous)));
-            review.pin_version(&fixture.commented, cx);
             review.cycle_compare_from(cx);
             review.cycle_compare_from(cx);
         })

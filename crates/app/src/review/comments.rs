@@ -37,6 +37,7 @@ pub(super) struct ReviewComments {
     placement_stale: bool,
     placed: Option<Placed>,
     historical_task: Option<Task<()>>,
+    historical_retry_epoch: u64,
     historical_failed: Option<u64>,
     comparison_column: Option<(usize, String)>,
     historical_matches: HashMap<usize, HashMap<String, Vec<bool>>>,
@@ -348,6 +349,10 @@ impl Review {
         self.comments.retry_epoch += 1;
     }
 
+    pub(super) fn retry_historical_comments(&mut self) {
+        self.comments.historical_retry_epoch += 1;
+    }
+
     pub(super) fn sync_comment_placement(&mut self, cx: &mut Context<Self>) {
         let comparison = self.comment_comparison();
         let previous = self
@@ -357,7 +362,7 @@ impl Review {
             .map(|(file, sha)| (*file, sha.as_str()));
         if comparison != previous {
             self.comments.comparison_column = comparison.map(|(file, sha)| (file, sha.to_owned()));
-            self.retry_comment_placement();
+            self.retry_historical_comments();
         }
         if self.comments.placed.is_some() && !self.comments.placement_stale {
             self.sync_historical_comments(cx);
@@ -422,7 +427,7 @@ impl Review {
         ) else {
             return;
         };
-        let attempt = self.comments.retry_epoch;
+        let attempt = self.comments.historical_retry_epoch;
         if self.comments.historical_task.is_some()
             || self.comments.historical_failed == Some(attempt)
             || self
@@ -474,7 +479,7 @@ impl Review {
     pub(super) fn comments_warning(&self, cx: &Context<Self>) -> Option<AnyElement> {
         (self.comments.read_failed
             || self.comments.placement_failed == Some(self.comments.retry_epoch)
-            || (self.comments.historical_failed == Some(self.comments.retry_epoch)
+            || (self.comments.historical_failed == Some(self.comments.historical_retry_epoch)
                 && self.comment_comparison().is_some())
             || (self.comments.threads.is_some() && self.timeline_failed && self.timeline.is_none()))
         .then(|| {
