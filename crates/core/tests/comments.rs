@@ -130,10 +130,12 @@ case "$2 $4" in
 esac
 shift 6
 case "$#" in
-  0) exec /bin/cat "${0%/*}/page-one" ;;
-  2) test "$1 $2" = "-f cursor=opaque=="; /bin/cat "${0%/*}/page-two"; exit 1 ;;
+  0) page="${0%/*}/page-one"; status=0 ;;
+  2) test "$1 $2" = "-f cursor=opaque=="; page="${0%/*}/page-two"; status=1 ;;
   *) exit 3 ;;
 esac
+while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$page"
+exit "$status"
 "#,
     )
     .unwrap();
