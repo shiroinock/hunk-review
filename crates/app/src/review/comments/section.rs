@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ops::Range;
@@ -28,7 +29,7 @@ use crate::jump::BannerSpec;
 
 use super::super::versions::short_sha;
 use super::super::{DiffView, Review, Session, State, file_diff};
-use super::blocks::{PANEL_MAX_HEIGHT, ThreadControls};
+use super::blocks::{PANEL_MAX_HEIGHT, ThreadControls, thread_reveal_top};
 use super::{author, warn_comments};
 
 #[cfg(test)]
@@ -45,6 +46,7 @@ struct SectionContent {
     version: Option<String>,
     view: SectionView,
     history: History,
+    initial_scroll_done: Rc<Cell<bool>>,
 }
 
 enum SectionView {
@@ -490,6 +492,7 @@ impl Section {
             version,
             view,
             history,
+            initial_scroll_done: Rc::default(),
         });
     }
 
@@ -613,6 +616,10 @@ impl Section {
             SectionView::Diff(view) => section_diff(
                 view,
                 self.thread.anchor.as_ref().map(|anchor| anchor.range()),
+                review
+                    .thread_block_rows(view, &self.thread)
+                    .map(|rows| rows.end),
+                content.initial_scroll_done.clone(),
                 cx,
             ),
             SectionView::Snippet {
@@ -645,8 +652,43 @@ impl Section {
     }
 }
 
-fn section_diff(view: &DiffView, anchor: Option<Range<u32>>, cx: &Context<Review>) -> AnyElement {
+fn section_diff(
+    view: &DiffView,
+    anchor: Option<Range<u32>>,
+    block_end: Option<usize>,
+    initial_scroll_done: Rc<Cell<bool>>,
+    cx: &Context<Review>,
+) -> AnyElement {
     let p = *cx.palette();
+    // Use the measured section viewport before the list consumes its initial scroll.
+    let initial_scroll = anchor
+        .as_ref()
+        .zip(block_end)
+        .filter(|_| !initial_scroll_done.get())
+        .map(|(range, block_end)| {
+            let diff = view.diff(cx);
+            let first = diff
+                .row_of_old(range.start + 1)
+                .and_then(|row| view.drawn_row(row, cx));
+            let after = diff
+                .row_of_old(range.end)
+                .and_then(|row| view.drawn_row(row, cx));
+            let scroll = view.scroll(cx).clone();
+            canvas(
+                move |bounds, _, _| {
+                    if bounds.size.height > px(0.0)
+                        && !initial_scroll_done.replace(true)
+                        && let Some(top) =
+                            thread_reveal_top(first, after, block_end, bounds.size.height)
+                    {
+                        scroll.scroll_to_item_strict(top, ScrollStrategy::Top);
+                    }
+                },
+                |_, (), _, _| {},
+            )
+            .absolute()
+            .size_full()
+        });
     let diff = view.clone();
     let numbers = canvas(
         move |_, window, cx| {
@@ -728,6 +770,7 @@ fn section_diff(view: &DiffView, anchor: Option<Range<u32>>, cx: &Context<Review
         .relative()
         .size_full()
         .overflow_hidden()
+        .children(initial_scroll)
         .child(view.element())
         .child(numbers)
         .into_any_element()

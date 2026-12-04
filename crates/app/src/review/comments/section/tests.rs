@@ -1231,6 +1231,61 @@ fn historical_columns_reuse_anchor_placement_and_cached_matches(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn section_reveals_the_block_for_an_anchor_taller_than_the_viewport(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.simulate_resize(size(px(900.0), px(650.0)));
+    wait_for_review(cx, &review);
+
+    for end in [12, 60] {
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let mut thread = review.threads()[0].clone();
+                let anchor = thread.anchor.as_mut().unwrap();
+                anchor.start = Some((Side::Right, 10));
+                anchor.end = end;
+                let mut section = Section {
+                    thread,
+                    now: fixture.head.clone(),
+                    content: None,
+                    _task: Task::ready(()),
+                };
+                let old = Text::new("context\n".repeat(120).into_bytes());
+                let new = Text::new(format!("changed\n{}", "context\n".repeat(119)).into_bytes());
+                let diff = file_diff(&Layout::whole(b"file.txt", &old, &new), &old, &new);
+                section.show(
+                    LoadedView::Diff {
+                        version: fixture.commented.clone(),
+                        diff,
+                    },
+                    History {
+                        status: SinceStatus::Untouched,
+                        target_path: b"file.txt".to_vec(),
+                        commits: Vec::new(),
+                        fallback: None,
+                    },
+                    cx,
+                );
+                review.comments.section = Some(section);
+                cx.notify();
+            })
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("comment-inline-buried").is_some());
+        cx.update(|_, cx| {
+            let section = review.read(cx).comments.section.as_ref().unwrap();
+            let SectionView::Diff(view) = &section.content.as_ref().unwrap().view else {
+                unreachable!()
+            };
+            let line = if end == 12 { 10 } else { end };
+            let row = view.diff(cx).row_of_old(line).unwrap();
+            assert_eq!(top_row(view.scroll(cx)), view.drawn_row(row, cx).unwrap());
+        });
+    }
+}
+
+#[gpui::test]
 fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     crate::diff_mode::save(
@@ -1355,6 +1410,50 @@ fn base_and_historical_comments_use_the_visible_side_of_the_splice(cx: &mut Test
         })
     });
     wait_for_review(cx, &review);
+}
+
+#[gpui::test]
+fn placement_retry_rebuilds_historical_matches(cx: &mut TestAppContext) {
+    use crate::review::comments::ColumnSide;
+
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.pin_version(&fixture.commented, cx);
+            review.cycle_compare_from(cx);
+        })
+    });
+    wait_for_review(cx, &review);
+    let old_generation = cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert_eq!(review.target(0, cx).unwrap().side, ColumnSide::Historical);
+            review.refresh_comment_placement();
+            // Model the failed placement and the match cached from its retained anchors.
+            review.comments.placement_failed = Some(review.comments.retry_epoch);
+            let threads = review.threads().len();
+            review
+                .comments
+                .historical_matches
+                .entry(0)
+                .or_default()
+                .insert(fixture.commented.clone(), vec![false; threads]);
+            assert!(review.target(0, cx).is_none());
+            review.retry_comment_placement();
+            review.sync_comment_placement(cx);
+            review.comments.placement_generation
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.comment_placement_failed());
+        assert!(review.comments.placement_generation > old_generation);
+        assert!(review.comments.historical_matches[&0][&fixture.commented][0]);
+        assert_eq!(review.target(0, cx).unwrap().side, ColumnSide::Historical);
+    });
 }
 
 #[gpui::test]

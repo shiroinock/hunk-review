@@ -323,6 +323,7 @@ fn line_threads_follow_renames_and_only_count_content_changes() {
     .unwrap();
     assert_eq!(file.target_path, b"moved.txt");
     assert_eq!(file.status, SinceStatus::Untouched);
+    assert!(file.commits.is_empty());
 
     git(&fixture.source, &["mv", "moved.txt", "final.txt"]);
     let renamed_and_changed = fixture.advance(

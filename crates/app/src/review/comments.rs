@@ -16,7 +16,6 @@ use hunk_review_core::proc::redact;
 use hunk_review_core::session::Opened;
 use lievre_gpui::tokens::{radius, space, text};
 use lievre_gpui::ui::button::Badge;
-use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
 use super::versions::short_sha;
@@ -418,6 +417,10 @@ impl Review {
         self.comments.placement_task = None;
         self.comments.placement_failed = None;
         self.comments.placement_stale = true;
+        self.invalidate_historical_matches();
+    }
+
+    fn invalidate_historical_matches(&mut self) {
         self.comments.historical_task = None;
         self.comments.historical_failed = None;
         self.comments.historical_matches.clear();
@@ -475,6 +478,9 @@ impl Review {
                 this.comments.placement_task = None;
                 match result {
                     Ok(placed) => {
+                        // A failed placement can leave historical matches for the old anchors.
+                        this.comments.placement_generation += 1;
+                        this.invalidate_historical_matches();
                         this.comments.placement_stale = false;
                         this.comments.placement_failed = None;
                         this.comments.placed = Some(placed);
@@ -893,12 +899,7 @@ impl Review {
                         } else {
                             self.body_height.get()
                         };
-                        first
-                            .filter(|first| {
-                                px(block.end.saturating_sub(*first) as f32 * ROW) <= height
-                            })
-                            .or_else(|| draw(destination.after))
-                            .or(first)
+                        blocks::thread_reveal_top(first, draw(destination.after), block.end, height)
                     } else {
                         first.or_else(|| draw(destination.after))
                     };

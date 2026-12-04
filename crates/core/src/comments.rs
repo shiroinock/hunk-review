@@ -911,7 +911,9 @@ pub fn since(
                     .repo
                     .diff(review.runner, review.git, parent, &commit.sha)?;
                 let current = if let Some(file) = change_at_path(&diff, path) {
-                    result.commits.push(commit.clone());
+                    if !is_pure_rename(file, path) {
+                        result.commits.push(commit.clone());
+                    }
                     file.raw.path().to_vec()
                 } else {
                     path.clone()
@@ -986,10 +988,7 @@ pub fn since(
                 by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), Vec::new()));
                 continue;
             }
-            if file.raw.has_old()
-                && file.raw.new_path != *path
-                && file.raw.old_oid == file.raw.new_oid
-            {
+            if is_pure_rename(file, path) {
                 by_commit.insert(
                     commit.sha.as_str(),
                     (file.raw.new_path.clone(), ranges.clone()),
@@ -1115,6 +1114,13 @@ fn nearest_match(
         })
         .flatten()
         .find(|&line| matches(line))
+}
+
+fn is_pure_rename(file: &FileChange, path: &[u8]) -> bool {
+    file.raw.has_old()
+        && file.raw.has_new()
+        && file.raw.new_path != path
+        && file.raw.old_oid == file.raw.new_oid
 }
 
 fn change_at_path<'a>(diff: &'a [FileChange], path: &[u8]) -> Option<&'a FileChange> {

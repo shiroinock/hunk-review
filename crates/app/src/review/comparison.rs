@@ -693,10 +693,10 @@ impl Review {
                 let top = (f32::from(-offset) / ROW).floor().max(0.0) as usize;
                 let visible = (f32::from(bounds.size.height) / ROW).ceil() as usize + 1;
                 let diff = diff_view.diff(cx);
+                let count = pairs.map_or(diff.rows.len(), <[_]>::len);
                 let y = |row| bounds.origin.y + offset + px(ROW * row as f32);
                 let mut numbers = Vec::new();
                 if let Some(numbers_by_row) = &historical {
-                    let count = pairs.map_or(diff.rows.len(), <[_]>::len);
                     let blocks = diff_view.blocks().borrow();
                     for i in top..top + visible {
                         let (line, block) = blocks.line_at(i);
@@ -729,7 +729,9 @@ impl Review {
                 let notice = notice.as_ref().and_then(|(hunk, id, message)| {
                     diff.hunks.get(*hunk)?;
                     let start = diff_view.hunk_display_row(*hunk, cx);
-                    Some((start, *id, message))
+                    let blocks = diff_view.blocks().borrow();
+                    let (line, _) = blocks.line_at(start);
+                    Some((blocks.display_row(line + 1), *id, message))
                 });
                 let mut elements = Vec::new();
                 for (i, number, bg) in numbers {
@@ -759,9 +761,31 @@ impl Review {
                     );
                     elements.push(cell);
                 }
-                if let Some((start, id, message)) = notice {
+                if let Some((row, id, message)) = notice {
                     let left = px(GUTTER);
                     let width = (bounds.size.width - left).max(px(0.0));
+                    let bottom = (bounds.size.height - px(ROW)).max(px(0.0));
+                    let position = (y(row) - bounds.origin.y).clamp(px(0.0), bottom);
+                    let blocks = diff_view.blocks().borrow();
+                    let origin = bounds.origin.y + position;
+                    let slot = blocks.slots.partition_point(|slot| y(slot.end) <= origin);
+                    let overlaps = blocks
+                        .slots
+                        .get(slot)
+                        .is_some_and(|slot| y(slot.start) < origin + px(ROW));
+                    let position = if overlaps {
+                        // Clamping at the viewport edge can move the notice back into a block.
+                        (top..(top + visible).min(blocks.display_row(count)))
+                            .filter(|&i| !blocks.line_at(i).1)
+                            .filter(|&i| (px(0.0)..=bottom).contains(&(y(i) - bounds.origin.y)))
+                            .min_by_key(|&i| i.abs_diff(row))
+                            .map(|i| y(i) - bounds.origin.y)
+                    } else {
+                        Some(position)
+                    };
+                    let Some(position) = position else {
+                        return elements;
+                    };
                     let mut strip = div()
                         .id(id)
                         .debug_selector(move || id.into())
@@ -775,10 +799,8 @@ impl Review {
                         .text_size(px(text::SM))
                         .child(div().truncate().child(message.clone()))
                         .into_any_element();
-                    let bottom = (bounds.size.height - px(ROW)).max(px(0.0));
-                    let top = (y(start + 1) - bounds.origin.y).clamp(px(0.0), bottom);
                     strip.prepaint_as_root(
-                        point(bounds.origin.x + left, bounds.origin.y + top),
+                        point(bounds.origin.x + left, bounds.origin.y + position),
                         size(
                             AvailableSpace::Definite(width),
                             AvailableSpace::Definite(px(ROW)),

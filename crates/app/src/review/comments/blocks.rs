@@ -1,10 +1,11 @@
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{App, Context, ElementId, SharedString, WeakEntity};
+use gpui::{App, Context, ElementId, Pixels, SharedString, WeakEntity, px};
 use hunk_review_core::comments::Thread;
 use lievre_gpui::core::line;
 use lievre_gpui::tokens::{space, text};
+use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::diff::{Block, BlockSide};
 
 use super::section::{History, thread_panel};
@@ -14,6 +15,18 @@ use crate::review::FileState;
 const ACTION_HEIGHT: f32 = 32.0;
 const SUMMARY_HEIGHT: f32 = ACTION_HEIGHT + 1.0;
 pub(super) const PANEL_MAX_HEIGHT: f32 = 184.0;
+
+pub(super) fn thread_reveal_top(
+    first: Option<usize>,
+    after: Option<usize>,
+    block_end: usize,
+    height: Pixels,
+) -> Option<usize> {
+    first
+        .filter(|first| px(block_end.saturating_sub(*first) as f32 * ROW) <= height)
+        .or(after)
+        .or(first)
+}
 
 #[derive(Clone)]
 pub(super) struct ThreadControls {
