@@ -305,7 +305,7 @@ fn wait_for_review_work(
                     comments.section.as_ref().is_some_and(|section| section.content.is_none()),
                     "comment section",
                 ),
-                (comments.reveal.as_ref().is_some_and(|reveal| reveal.pending), "comment reveal"),
+                (comments.reveal.as_ref().is_some_and(|reveal| reveal.pending || reveal.realign_after_resize), "comment reveal"),
             ]
             .into_iter()
             .filter_map(|(pending, name)| pending.then_some(name))
@@ -862,7 +862,7 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
-    cx.simulate_resize(size(px(950.0), px(900.0)));
+    cx.simulate_resize(size(px(1140.0), px(900.0)));
     wait_for_review(cx, &review);
     click(cx, &review, "comments-buried-pill");
     wait_for_review(cx, &review);
@@ -870,15 +870,14 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
         review.update(cx, |review, cx| {
             let section = review.comments.section.as_mut().unwrap();
             let history = &mut section.content.as_mut().unwrap().history;
-            // Exercise wrapping while keeping the whole thread below the panel cap.
-            history.commits[0].message = "A long commit subject for the narrow column ".repeat(3);
+            history.commits[0].message = "A long commit subject for the narrow column ".repeat(4);
             review.comments.block_revision += 1;
             cx.notify();
         });
     });
     draw(cx);
     let history = cx.debug_bounds("comment-change-0").unwrap();
-    assert!(history.size.height > px(lievre_gpui::core::line::body(text::SM)));
+    assert!(history.size.height > px(lievre_gpui::core::line::body(text::MONO_MIN)));
     let badge = cx.debug_bounds("comment-since-status").unwrap();
     let body = cx.debug_bounds("comment-messages").unwrap();
     assert!(
@@ -891,6 +890,74 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
         "comment-message-1",
         "comment-resolve-buried",
     );
+
+    cx.simulate_resize(size(px(950.0), px(900.0)));
+    draw(cx);
+    draw(cx);
+    let panel = cx.debug_bounds("comment-inline-buried").unwrap();
+    let badge = cx.debug_bounds("comment-since-status").unwrap();
+    let body = cx.debug_bounds("comment-messages").unwrap();
+    let resolve = cx.debug_bounds("comment-resolve-buried").unwrap();
+    assert_eq!(panel.size.height, px(2.0 * PANEL_MAX_HEIGHT));
+    assert!(badge.bottom() > body.bottom());
+    assert!(body.bottom() <= resolve.top() && resolve.bottom() <= panel.bottom());
+}
+
+#[gpui::test]
+fn measured_panel_height_matches_the_drawn_inline_and_section_panels(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    fixture.set_comment_body("- First line\n- Second line\n\nA short paragraph.");
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.simulate_resize(size(px(1050.0), px(900.0)));
+    wait_for_review(cx, &review);
+
+    for (section_view, panel, message, resolve) in [
+        (
+            false,
+            "comment-inline-visible",
+            "comment-message-0",
+            "comment-resolve-visible",
+        ),
+        (
+            true,
+            "comment-inline-buried",
+            "comment-message-1",
+            "comment-resolve-buried",
+        ),
+    ] {
+        if section_view {
+            click(cx, &review, "comments-buried-pill");
+        } else {
+            cx.update(|_, cx| review.update(cx, |review, cx| review.open_thread(3, cx)));
+        }
+        wait_for_review(cx, &review);
+        draw(cx);
+        let drawn = assert_thread_fits(cx, panel, message, resolve);
+        let measured = with_layout(cx, |window, cx| {
+            review.update(cx, |review, cx| {
+                let (view, thread, history) = if section_view {
+                    let section = review.comments.section.as_ref().unwrap();
+                    let content = section.content.as_ref().unwrap();
+                    let SectionView::Diff(view) = &content.view else {
+                        unreachable!()
+                    };
+                    (view.clone(), &section.thread, Some(&content.history))
+                } else {
+                    (review.shown().unwrap(), &review.threads()[3], None)
+                };
+                let width = view.blocks().borrow().installed_width.unwrap();
+                let controls = review.thread_controls(thread, true, cx);
+                thread_panel_height(thread, history, controls, width, window, cx)
+            })
+        });
+        assert!(measured < px(2.0 * PANEL_MAX_HEIGHT));
+        assert_eq!(
+            drawn,
+            px((f32::from(measured) / ROW).ceil() * ROW),
+            "{panel}"
+        );
+    }
 }
 
 #[gpui::test]
@@ -1039,6 +1106,88 @@ fn pending_reveal_cancels_when_its_file_is_no_longer_active(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn pending_reveal_follows_the_file_index_after_a_head_update(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let root = &fixture.temp.0;
+    fs::write(root.join("aaa.txt"), "new file\n").unwrap();
+    git(root, &["add", "aaa.txt"]);
+    let tree = git(root, &["write-tree"]);
+    let next = git(
+        root,
+        &["commit-tree", &tree, "-p", &fixture.head, "-m", "new head"],
+    );
+    let mut opened = (*fixture.opened).clone();
+    opened.files = opened
+        .repo
+        .diff(
+            &fixture.session.runner,
+            &fixture.session.git,
+            &opened.merge_base,
+            &next,
+        )
+        .unwrap();
+    opened.info.head_ref_oid = next;
+    let opened = Arc::new(opened);
+
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.open_thread(3, cx);
+            let target = review.comments.reveal.as_ref().unwrap().target.unwrap();
+            assert_eq!(target.file, 0);
+            review.cleanup_started = true;
+            review.apply_loaded_review(opened.clone(), opened, None, cx);
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            assert_eq!(ready.active_tab(), Some(TabId::Pr(1)));
+            assert!(review.comment_placement_is_loading());
+            review.finish_comment_reveal(cx);
+            assert!(review.comments.reveal.as_ref().unwrap().pending);
+        });
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let reveal = review.read(cx).comments.reveal.as_ref().unwrap();
+        assert!(!reveal.pending);
+        assert_eq!(reveal.target.unwrap().file, 1);
+    });
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+}
+
+#[gpui::test]
+fn pending_reveal_waits_for_the_current_block_revision(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    draw(cx);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let view = review.shown().unwrap();
+            assert!(view.blocks().borrow().width.is_some());
+            review.open_thread(3, cx);
+            review.invalidate_comment_targets();
+            review.finish_comment_reveal(cx);
+            assert!(review.comments.reveal.as_ref().unwrap().pending);
+            assert!(view.scroll(cx).0.borrow().deferred_scroll_to_item.is_none());
+        });
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.comments.reveal.as_ref().unwrap().pending);
+        assert_eq!(
+            review.shown().unwrap().blocks().borrow().revision,
+            Some(review.comments.block_revision),
+        );
+    });
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+}
+
+#[gpui::test]
 fn pending_reveal_finishes_without_a_positive_diff_width(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
@@ -1094,6 +1243,91 @@ fn pending_reveal_accepts_installed_rows_while_the_width_changes(cx: &mut TestAp
             }
         });
     });
+}
+
+#[gpui::test]
+fn pending_reveal_realigns_the_block_end_after_a_narrower_layout(cx: &mut TestAppContext) {
+    let fixture = Fixture::build(false, false, true);
+    let paragraph = JAPANESE_PHRASE.repeat(6);
+    fixture.set_comment_body(&[paragraph.as_str(); 3].join("\n\n"));
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    let wide = px(1450.0);
+    let narrow = px(790.0);
+    cx.simulate_resize(size(wide, px(850.0)));
+    wait_for_review(cx, &review);
+    draw(cx);
+    let (first, viewport_height, wide_width, wide_blocks) = with_layout(cx, |window, cx| {
+        review.update(cx, |review, cx| {
+            let view = review.shown().unwrap();
+            let first = view
+                .drawn_row(view.diff(cx).row_of_new(1).unwrap(), cx)
+                .unwrap();
+            let block = review
+                .thread_block_rows(&view, &review.threads()[3])
+                .unwrap();
+            let width = view.blocks().borrow().installed_width.unwrap();
+            let blocks = review.file_comment_blocks(0, &view, window, cx);
+            (
+                first,
+                px((block.end - first + 1) as f32 * ROW),
+                width,
+                blocks,
+            )
+        })
+    });
+
+    // At the narrow width, the controls above the diff can take more vertical space.
+    cx.simulate_resize(size(narrow, px(850.0)));
+    draw(cx);
+    let short_height = cx.update(|window, cx| {
+        let view = review.read(cx).shown().unwrap();
+        let height = view.scroll(cx).0.borrow().base_handle.bounds().size.height;
+        window.viewport_size().height - height + viewport_height
+    });
+    cx.simulate_resize(size(narrow, short_height));
+    draw(cx);
+    draw(cx);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let view = review.shown().unwrap();
+            // Reproduce the frame in which the viewport is narrow but the wide rows
+            // are still installed, regardless of how many frames the test window drew.
+            let narrow_width = view.blocks().borrow().width.unwrap();
+            assert!(narrow_width < wide_width);
+            view.blocks().borrow_mut().width = Some(wide_width);
+            view.set_blocks(review.comments.block_revision, wide_blocks, cx);
+            view.blocks().borrow_mut().width = Some(narrow_width);
+            review.open_thread(3, cx);
+            review.finish_comment_reveal(cx);
+            let reveal = review.comments.reveal.as_ref().unwrap();
+            assert!(!reveal.pending && reveal.realign_after_resize);
+            let scroll = view.scroll(cx).0.borrow();
+            assert_eq!(scroll.deferred_scroll_to_item.unwrap().item_index, first);
+        });
+    });
+
+    wait_for_review(cx, &review);
+    let viewport = cx.update(|_, cx| {
+        let review = review.read(cx);
+        let reveal = review.comments.reveal.as_ref().unwrap();
+        assert!(!reveal.realign_after_resize);
+        let view = review.shown().unwrap();
+        let block = review
+            .thread_block_rows(&view, &review.threads()[3])
+            .unwrap();
+        assert!(px((block.end - first) as f32 * ROW) > viewport_height);
+        let top = top_row(view.scroll(cx));
+        assert!(top > first);
+        view.scroll(cx).0.borrow().base_handle.bounds()
+    });
+    let message = cx.debug_bounds("comment-message-0").unwrap();
+    let resolve = cx.debug_bounds("comment-resolve-visible").unwrap();
+    assert!(message.bottom() <= resolve.top());
+    assert!(
+        resolve.bottom() <= viewport.bottom(),
+        "{resolve:?} exceeds {viewport:?}"
+    );
 }
 
 #[gpui::test]

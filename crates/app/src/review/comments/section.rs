@@ -366,6 +366,7 @@ impl Review {
                 if !same_anchor(&reveal.thread, thread) {
                     reveal.target = None;
                     reveal.pending = true;
+                    reveal.realign_after_resize = false;
                 }
                 reveal.thread = thread.clone();
                 self.comments.reveal = Some(reveal);
@@ -876,6 +877,7 @@ pub(super) fn thread_panel_height(
     cx: &mut App,
 ) -> Pixels {
     // Let MarkdownText and the history use their normal layout without the panel's height limit.
+    let inline = controls.inline;
     let contents = thread_panel_element(thread, history, controls, true, cx);
     div()
         .id(if history.is_some() {
@@ -884,6 +886,7 @@ pub(super) fn thread_panel_height(
             "measure-comment-inline"
         })
         .w(width)
+        .when(inline, inline_panel_text_style)
         .child(contents)
         .into_any_element()
         .layout_as_root(
@@ -892,6 +895,13 @@ pub(super) fn thread_panel_height(
             cx,
         )
         .height
+}
+
+fn inline_panel_text_style<E: Styled>(element: E) -> E {
+    element
+        .font(mono(weight::REGULAR))
+        .text_size(px(text::MONO_MIN))
+        .line_height(px(lievre_gpui::core::line::body(text::MONO_MIN)))
 }
 
 fn thread_panel_element(
@@ -914,7 +924,7 @@ fn thread_panel_element(
         .flex_none()
         .w_full()
         .min_w_0()
-        .when(inline, |panel| panel.font(mono(weight::REGULAR)))
+        .when(inline, inline_panel_text_style)
         .bg(hsla(p.surface))
         .border_t_1()
         .border_color(hsla(p.border));
@@ -1070,8 +1080,11 @@ fn thread_panel_element(
         panel.max_h(px(PANEL_MAX_HEIGHT))
     };
     panel
-        .text_size(px(text::SM))
-        .line_height(px(lievre_gpui::core::line::body(text::SM)))
+        .when(!inline, |panel| {
+            panel
+                .text_size(px(text::SM))
+                .line_height(px(lievre_gpui::core::line::body(text::SM)))
+        })
         .children(
             thread
                 .resolved

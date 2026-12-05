@@ -979,8 +979,7 @@ impl Review {
         }));
         self.invalidate_comment_targets();
         if version_changed {
-            self.leave_comment_view(cx);
-            self.invalidate_comment_placement();
+            self.refresh_comments_for_head_change(cx);
         }
         self.retry_comment_placement();
         self.retry_historical_comments();

@@ -36,14 +36,17 @@ struct PanelContent {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct PanelTypography {
     body: f32,
+    leading_body: f32,
     rem: Pixels,
     scale: f32,
 }
 
 impl PanelTypography {
     fn current(window: &Window, cx: &App) -> Self {
+        let typography = &cx.theme().typography;
         Self {
-            body: cx.theme().typography.body,
+            body: typography.body,
+            leading_body: typography.leading_body,
             rem: window.rem_size(),
             scale: window.scale_factor(),
         }
@@ -323,6 +326,7 @@ mod tests {
             pending: false,
             typography: PanelTypography {
                 body: 16.0,
+                leading_body: 1.75,
                 rem: px(16.0),
                 scale: 1.0,
             },
@@ -374,6 +378,18 @@ mod tests {
             },
             measure,
         );
-        assert_eq!(measurements.get(), 5);
+        cache.height(
+            &thread,
+            None,
+            PanelHeightKey {
+                typography: PanelTypography {
+                    leading_body: 1.8,
+                    ..key.typography
+                },
+                ..key
+            },
+            measure,
+        );
+        assert_eq!(measurements.get(), 6);
     }
 }
