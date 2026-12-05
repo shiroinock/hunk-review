@@ -665,6 +665,7 @@ fn preflight_stop_keeps_the_review_summary_and_event(cx: &mut TestAppContext) {
         "comments.pending",
         "comments.head_moved",
         "comments.send_failed",
+        "comments.draft_error",
     ] {
         let fixture = Fixture::new();
         let moved = "1".repeat(40);
@@ -688,6 +689,17 @@ fn preflight_stop_keeps_the_review_summary_and_event(cx: &mut TestAppContext) {
             cx.run_until_parked();
             draw(cx);
         }
+        if expected == "comments.draft_error" {
+            // The summary is saved right before the first request; failing
+            // that save means nothing reached GitHub.
+            let path = fixture
+                .session
+                .dirs
+                .state
+                .join("drafts/example.test/o/r/pr-1.json");
+            let _ = fs::remove_file(&path);
+            fs::create_dir_all(path).unwrap();
+        }
         click(cx, &review, "review-request-changes");
         cx.update(|window, cx| {
             let send = review.read(cx).comments.writing.send.as_ref().unwrap();
@@ -710,7 +722,11 @@ fn preflight_stop_keeps_the_review_summary_and_event(cx: &mut TestAppContext) {
             assert_eq!(send.event, ReviewEvent::RequestChanges);
             assert_eq!(send.input.read(cx).text(), "Please keep this summary");
             assert_eq!(writing.notice.as_ref().unwrap().0, expected);
-            assert!(writing.drafts.as_ref().unwrap().review_body().is_none());
+            // A failed save leaves the summary in memory only.
+            assert_eq!(
+                writing.drafts.as_ref().unwrap().review_body().is_some(),
+                expected == "comments.draft_error"
+            );
         });
         assert!(!fixture.temp.0.join("posts").exists());
     }

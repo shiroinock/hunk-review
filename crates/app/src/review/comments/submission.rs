@@ -373,6 +373,7 @@ impl Review {
                 result.stopped,
                 Some(
                     Stopped::Blocked(_)
+                        | Stopped::Save(_)
                         | Stopped::Send(SendError::Rejected { .. } | SendError::Other(_))
                 )
             );
