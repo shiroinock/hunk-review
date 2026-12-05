@@ -5,15 +5,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use hunk_review_core::comments::{
-    Comment, CommentAnchor, GhSink, ReviewSink, Side, SinceStatus, Thread, Threads, TimelineRow,
-    place, place_with_anchors, read, retain_commits, since,
+    Comment, CommentAnchor, CompareStatus, GhSink, NewComment, Preflight, ReviewEvent, ReviewSink,
+    SendError, Side, SinceStatus, Thread, Threads, TimelineRow, parse_page, place,
+    place_with_anchors, read, retain_commits, since,
 };
 use hunk_review_core::config::Dirs;
+use hunk_review_core::drafts::{Draft, Drafts};
 use hunk_review_core::hunk::LineKind;
 use hunk_review_core::interdiff::Review;
 use hunk_review_core::pr::{Gh, PrRef};
 use hunk_review_core::proc::Runner;
 use hunk_review_core::repo::{FetchVia, Git, Repo};
+use hunk_review_core::send::{Blocked, SendSelection, Step, Stopped, plan_send, send};
 use hunk_review_core::timeline::Timeline;
 use serde_json::{Value, json};
 
@@ -46,7 +49,8 @@ fn response(nodes: &[Value], next: Option<&str>) -> Value {
 
 fn wire_comment(oid: &str, id: u64, author: Value, reply: Value) -> Value {
     json!({
-        "databaseId": id,
+        "fullDatabaseId": id.to_string(),
+        "state": "SUBMITTED",
         "author": author,
         "body": format!("body {id}"),
         "createdAt": format!("2026-12-04T00:00:{id:02}Z"),
@@ -68,6 +72,242 @@ fn wire_thread(id: &str, subject: &str, line: Value, nodes: &[Value]) -> Value {
         "subjectType": subject,
         "comments": {"pageInfo": {"hasNextPage": id == "LINE"}, "nodes": nodes}
     })
+}
+
+#[test]
+fn pending_review_without_comments_and_ghost_pr_author() {
+    let mut page = response(&[], None);
+    for author in [Value::Null, json!({"login":"ghost"})] {
+        page["data"]["repository"]["pullRequest"]["author"] = author;
+        page["data"]["repository"]["pullRequest"]["reviews"] = json!({"totalCount":1});
+        let result = parse_page(&serde_json::to_vec(&page).unwrap()).unwrap();
+        assert!(result.threads.threads.is_empty());
+        assert!(result.threads.pending_review);
+        assert_eq!(result.threads.author, None);
+    }
+}
+
+struct FakeGh {
+    temp: tempfile::TempDir,
+    runner: Runner,
+    gh: Gh,
+}
+
+impl FakeGh {
+    fn new() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let executable = root.join("gh");
+        fs::write(
+            &executable,
+            r#"#!/bin/sh
+set -eu
+# The Nix build sandbox has /bin/sh but no cat.
+copy() { while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done; }
+root=${0%/*}
+at=0
+if [ -f "$root/count" ]; then read -r at < "$root/count"; fi
+at=$((at+1))
+printf '%s\n' "$at" > "$root/count"
+printf '%s\n' "$@" > "$root/$at.args"
+if [ -f "$root/drafts-path" ]; then
+    read -r drafts < "$root/drafts-path"
+    copy < "$drafts" > "$root/$at.drafts"
+fi
+if [ "$4" = "-X" ] && [ -f "$root/expected-ref" ]; then
+    read -r ref < "$root/expected-ref"
+    copy < "$ref" > "$root/$at.ref"
+fi
+if [ "$4" = "-X" ]; then copy > "$root/$at.input"; fi
+if [ -f "$root/$at.out" ]; then copy < "$root/$at.out"; fi
+if [ -f "$root/$at.err" ]; then copy < "$root/$at.err" >&2; fi
+read -r status < "$root/$at.status"
+exit "$status"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(executable, fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = Runner::with(Some(root.as_os_str()), &[], root.into(), None);
+        let gh = Gh::new(&runner, &[]).unwrap();
+        Self { temp, runner, gh }
+    }
+
+    fn sink(&self) -> GhSink<'_> {
+        GhSink {
+            runner: &self.runner,
+            gh: &self.gh,
+        }
+    }
+
+    fn put(&self, name: &str, value: impl AsRef<[u8]>) {
+        fs::write(self.temp.path().join(name), value).unwrap();
+    }
+
+    fn get(&self, name: &str) -> String {
+        fs::read_to_string(self.temp.path().join(name)).unwrap()
+    }
+
+    fn input(&self, at: usize) -> Value {
+        serde_json::from_str(&self.get(&format!("{at}.input"))).unwrap()
+    }
+
+    fn response(&self, at: usize, status: u8, stdout: Value, stderr: &str) {
+        self.put(&format!("{at}.status"), format!("{status}\n"));
+        self.put(&format!("{at}.out"), stdout.to_string());
+        self.put(&format!("{at}.err"), stderr);
+    }
+
+    fn preflight(&self, at: usize, head: &str, pending: bool) {
+        self.response(
+            at,
+            0,
+            json!({"data":{"repository":{"pullRequest":{
+                "headRefOid":head, "reviews":{"totalCount":u32::from(pending)}
+            }}}}),
+            "",
+        );
+    }
+
+    fn ok(&self, at: usize) {
+        self.response(at, 0, json!({}), "");
+    }
+}
+
+const OLD: &str = "1111111111111111111111111111111111111111";
+const HEAD: &str = "2222222222222222222222222222222222222222";
+
+#[test]
+fn gh_posts_review_and_reply_bodies_only_on_stdin() {
+    let fake = FakeGh::new();
+    let sink = fake.sink();
+    let comments = [
+        NewComment {
+            path: "file.txt".into(),
+            side: Side::Right,
+            line: 3,
+            start: Some((Side::Right, 3)),
+            body: "本文\nfirst".into(),
+        },
+        NewComment {
+            path: "other.txt".into(),
+            side: Side::Right,
+            line: 9,
+            start: Some((Side::Left, 9)),
+            body: "range".into(),
+        },
+    ];
+    for (at, event, expected) in [
+        (1, ReviewEvent::Comment, "COMMENT"),
+        (2, ReviewEvent::Approve, "APPROVE"),
+        (3, ReviewEvent::RequestChanges, "REQUEST_CHANGES"),
+    ] {
+        fake.ok(at);
+        sink.submit(&pr(), HEAD, event, "まとめ", &comments)
+            .unwrap();
+        assert_eq!(
+            fake.get(&format!("{at}.args")).lines().collect::<Vec<_>>(),
+            [
+                "api",
+                "--hostname",
+                "example.test",
+                "-X",
+                "POST",
+                "repos/owner/repo/pulls/24/reviews",
+                "--input",
+                "-"
+            ]
+        );
+        assert_eq!(
+            fake.input(at),
+            json!({
+                "commit_id":HEAD, "event":expected, "body":"まとめ",
+                "comments":[
+                    {"path":"file.txt","side":"RIGHT","line":3,"body":"本文\nfirst"},
+                    {"path":"other.txt","side":"RIGHT","line":9,"start_side":"LEFT","start_line":9,"body":"range"}
+                ]
+            })
+        );
+    }
+    fake.ok(4);
+    sink.reply(&pr(), u64::MAX, "返信").unwrap();
+    assert_eq!(
+        fake.get("4.args").lines().collect::<Vec<_>>(),
+        [
+            "api",
+            "--hostname",
+            "example.test",
+            "-X",
+            "POST",
+            "repos/owner/repo/pulls/24/comments/18446744073709551615/replies",
+            "--input",
+            "-"
+        ]
+    );
+    assert_eq!(fake.input(4), json!({"body":"返信"}));
+}
+
+#[test]
+fn gh_preflight_and_compare_decode_remote_state() {
+    let fake = FakeGh::new();
+    let sink = fake.sink();
+    fake.preflight(1, HEAD, true);
+    assert_eq!(
+        sink.preflight(&pr()).unwrap(),
+        Preflight {
+            head: HEAD.into(),
+            pending_review: true
+        }
+    );
+    let args = fake.get("1.args");
+    assert!(args.starts_with("api\n--hostname\nexample.test\ngraphql\n-f\nquery="));
+    assert!(args.contains("headRefOid"));
+    assert!(args.contains("reviews(states: PENDING, first: 1) { totalCount }"));
+    assert!(args.ends_with("-f\nowner=owner\n-f\nname=repo\n-F\nnumber=24\n"));
+    for (at, state, expected) in [
+        (2, "ahead", CompareStatus::Descendant),
+        (3, "identical", CompareStatus::Descendant),
+        (4, "behind", CompareStatus::NotDescendant),
+        (5, "diverged", CompareStatus::NotDescendant),
+    ] {
+        fake.response(at, 0, json!({"status":state}), "");
+        assert_eq!(sink.compare(&pr(), OLD, HEAD).unwrap(), expected);
+        assert_eq!(
+            fake.get(&format!("{at}.args")),
+            format!("api\n--hostname\nexample.test\nrepos/owner/repo/compare/{OLD}...{HEAD}\n")
+        );
+    }
+    fake.response(6, 0, json!({"status":"unknown"}), "");
+    assert!(sink.compare(&pr(), OLD, HEAD).is_err());
+    fake.response(7, 1, json!({}), "gh: connection failure");
+    assert!(sink.compare(&pr(), OLD, HEAD).is_err());
+}
+
+#[test]
+fn gh_classifies_and_redacts_rejection_uncertain_delivery_and_missing_program() {
+    let fake = FakeGh::new();
+    let sink = fake.sink();
+    for (at, diagnostic) in [
+        (1, "gh: validation failed ghp_private777 (HTTP 422)"),
+        (2, "gh: server error ghp_private777 (HTTP 503)"),
+        (3, "gh: request timed out: ghp_private777"),
+        (4, "gh: connection reset ghp_private777"),
+        (5, "gh: unknown failure near fake HTTP 422 ghp_private777"),
+    ] {
+        fake.response(at, 1, json!({}), diagnostic);
+        let error = sink.reply(&pr(), 1, "reply").unwrap_err();
+        assert!(error.to_string().contains("ghp_…"));
+        assert!(!error.to_string().contains("private777"));
+        if at == 1 {
+            assert!(matches!(error, SendError::Rejected { status: 422, .. }));
+        } else {
+            assert!(matches!(error, SendError::Unknown { .. }));
+        }
+    }
+    fs::remove_file(&fake.gh.program).unwrap();
+    assert!(matches!(
+        sink.reply(&pr(), 1, "reply"),
+        Err(SendError::Other(_))
+    ));
 }
 
 #[test]
@@ -148,24 +388,27 @@ exit "$status"
 fn reads_graphql_pages_and_keeps_root_first() {
     let fixture = Fixture::new();
     let root = fixture._tmp.path();
+    let root_id = "18446744073709551615";
+    let mut root_comment = wire_comment(&fixture.head, 2, json!({"login":"author"}), Value::Null);
+    root_comment["fullDatabaseId"] = json!(root_id);
+    let reply_to = json!({"fullDatabaseId":root_id});
+    let mut pending_reply = wire_comment(&fixture.head, 7, Value::Null, reply_to.clone());
+    pending_reply["state"] = json!("PENDING");
     let mut first = wire_thread(
         "LINE",
         "LINE",
         json!(2),
         &[
             Value::Null,
-            wire_comment(&fixture.base, 6, Value::Null, json!({"databaseId":2})),
-            wire_comment(&fixture.head, 2, json!({"login":"author"}), Value::Null),
-            wire_comment(
-                &fixture.base,
-                5,
-                json!({"login":"reply"}),
-                json!({"databaseId":2}),
-            ),
+            wire_comment(&fixture.base, 6, Value::Null, reply_to.clone()),
+            root_comment,
+            wire_comment(&fixture.base, 5, json!({"login":"reply"}), reply_to),
+            pending_reply,
         ],
     );
     first["viewerCanResolve"] = json!(true);
     first["viewerCanUnresolve"] = json!(false);
+    first["viewerCanReply"] = json!(true);
     let mut second = wire_thread(
         "FILE",
         "FILE",
@@ -179,11 +422,19 @@ fn reads_graphql_pages_and_keeps_root_first() {
     let cursor = "opaque==";
     let repeated_error = "Partial GitHub reply ghp_example_token";
     let mut first_page = response(&[first], Some(cursor));
+    first_page["data"]["repository"]["pullRequest"]["author"] = json!({"login":"pr-author"});
+    first_page["data"]["repository"]["pullRequest"]["reviews"] = json!({"totalCount": 0});
     first_page["errors"] = json!([{"message": repeated_error, "path": ["first"]}]);
     fs::write(root.join("page-one"), first_page.to_string()).unwrap();
     let mut missing = wire_thread("ghp_missing_connection_token", "FILE", Value::Null, &[]);
     missing["comments"] = Value::Null;
-    let mut partial = response(&[second, Value::Null, third, missing, unknown], None);
+    let mut pending_root = wire_comment(&fixture.head, 8, Value::Null, Value::Null);
+    pending_root["state"] = json!("PENDING");
+    let pending_thread = wire_thread("PENDING", "LINE", json!(1), &[pending_root]);
+    let mut partial = response(
+        &[second, Value::Null, third, missing, unknown, pending_thread],
+        None,
+    );
     partial["errors"] = json!([
         {"message": repeated_error, "path": ["second"]},
         {"message": "Another partial error"},
@@ -197,8 +448,14 @@ set -eu
 test -z "${GH_REPO+x}${GH_HOST+x}"
 test "$1 $2 $3 $4 $5" = "api --hostname example.test graphql -f"
 case "$6" in
-  *'reviewThreads(first: 50, after: $cursor)'*'viewerCanResolve viewerCanUnresolve'*'comments(first: 100)'*'replyTo { databaseId }'*) ;;
+  *'reviewThreads(first: 50, after: $cursor)'*'viewerCanResolve viewerCanUnresolve viewerCanReply'*'comments(first: 100)'*'fullDatabaseId state'*'replyTo { fullDatabaseId }'*) ;;
   *) exit 2 ;;
+esac
+case "$#:$6" in
+  12:*'author { login } reviews(states: PENDING, first: 1) { totalCount }'*) ;;
+  14:*'reviews(states: PENDING'*) exit 9 ;;
+  14:*) ;;
+  *) exit 9 ;;
 esac
 shift 6
 test "$1 $3 $5 $6" = "-f -f -F number=24"
@@ -247,8 +504,11 @@ exit "$status"
     let review = fixture.review(&fixture.head);
     let threads = read(&sink, &pr(), &review, &mut HashSet::new()).unwrap();
     assert_eq!(threads.viewer, "viewer");
+    assert_eq!(threads.author.as_deref(), Some("pr-author"));
+    assert!(threads.pending_review);
     let line = &threads.threads[0];
     assert!(line.can_resolve);
+    assert!(line.can_reply);
     assert!(!line.can_unresolve);
     assert_eq!(line.anchor.as_ref().unwrap().start, Some((Side::Left, 1)));
     assert_eq!(line.commit.as_deref(), Some(fixture.head.as_str()));
@@ -257,10 +517,10 @@ exit "$status"
             .iter()
             .map(|comment| comment.database_id)
             .collect::<Vec<_>>(),
-        [Some(2), Some(5), Some(6)]
+        [Some(u64::MAX), Some(5), Some(6)]
     );
     assert_eq!(line.comments[2].author, None);
-    assert_eq!(line.comments[2].reply_to, Some(2));
+    assert_eq!(line.comments[2].reply_to, Some(u64::MAX));
     assert!(threads.threads[1].resolved);
     assert!(!threads.threads[1].can_resolve);
     assert!(threads.threads[1].can_unresolve);
@@ -476,6 +736,363 @@ fn comment_ref(commit: &str) -> String {
     format!("refs/hunk-review/comments/pr-24/{commit}")
 }
 
+fn draft_comment(id: &str, commit: &str, line: u32) -> Draft {
+    Draft::Comment {
+        id: id.into(),
+        commit: commit.into(),
+        body: id.into(),
+        created_at: String::new(),
+        anchor: CommentAnchor {
+            path: "file.txt".into(),
+            start: None,
+            side: Side::Right,
+            end: line,
+        },
+    }
+}
+
+fn draft_reply(id: &str, reply_to: u64) -> Draft {
+    Draft::Reply {
+        id: id.into(),
+        reply_to,
+        body: id.into(),
+        created_at: String::new(),
+    }
+}
+
+#[test]
+fn plans_replies_then_oldest_reviews_and_places_summary_last() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut drafts = Drafts::load(&dirs(temp.path()), &pr()).unwrap();
+    for draft in [
+        draft_comment("head", HEAD, 2),
+        draft_reply("first reply", 42),
+        draft_comment("old", OLD, 1),
+        draft_comment("gone", "gone", 2),
+        draft_reply("missing root", 99),
+        draft_comment("outside", HEAD, 3),
+        draft_reply("second reply", 42),
+    ] {
+        drafts.add(draft).unwrap();
+    }
+    let versions = [OLD.into(), HEAD.into()];
+    let mut selection = SendSelection {
+        event: ReviewEvent::Approve,
+        summary: "summary",
+        loaded_head: HEAD,
+        versions: &versions,
+        reply_roots: &HashSet::from([42]),
+        in_hunk: &|_, anchor| anchor.end <= 2,
+        empty_comment_fallback: false,
+    };
+    let preflight = Preflight {
+        head: HEAD.into(),
+        pending_review: false,
+    };
+    let plan = plan_send(&drafts, &selection, &preflight).unwrap();
+    assert_eq!(plan.unsendable, ["gone", "missing root", "outside"]);
+    assert!(matches!(
+        plan.steps.as_slice(),
+        [
+            Step::Reply { id: first, .. }, Step::Reply { id: second, .. },
+            Step::Review { commit: old, event: ReviewEvent::Comment, body: empty, ids: old_ids, carries_summary: false, .. },
+            Step::Review { commit: head, event: ReviewEvent::Approve, body: summary, ids: head_ids, carries_summary: true, .. },
+        ] if first == "first reply" && second == "second reply" && old == OLD && head == HEAD
+            && empty.is_empty() && summary == "summary" && old_ids == &["old"] && head_ids == &["head"]
+    ));
+    selection.event = ReviewEvent::Comment;
+    selection.empty_comment_fallback = true;
+    let plan = plan_send(&drafts, &selection, &preflight).unwrap();
+    assert!(matches!(
+        &plan.steps[2..], [
+            Step::Review { body: fallback, event: ReviewEvent::Comment, .. },
+            Step::Review { body: summary, event: ReviewEvent::Comment, carries_summary: true, .. }
+        ] if fallback == "Comments on 1111111" && summary == "summary"
+    ));
+    drafts.remove("head");
+    drafts.remove("old");
+    let live = Preflight {
+        head: OLD.into(),
+        pending_review: false,
+    };
+    let plan = plan_send(&drafts, &selection, &live).unwrap();
+    assert!(matches!(plan.steps.last(), Some(Step::Review {
+        commit, event: ReviewEvent::Comment, body, comments, ids, carries_summary: true
+    }) if commit == OLD && body == "summary" && comments.is_empty() && ids.is_empty()));
+    selection.summary = "";
+    let plan = plan_send(&drafts, &selection, &live).unwrap();
+    assert_eq!(plan.steps.len(), 2);
+    assert!(
+        plan.steps
+            .iter()
+            .all(|step| matches!(step, Step::Reply { .. }))
+    );
+    selection.event = ReviewEvent::RequestChanges;
+    let plan = plan_send(&drafts, &selection, &preflight).unwrap();
+    assert!(matches!(plan.steps.last(), Some(Step::Review {
+        commit, event: ReviewEvent::RequestChanges, comments, ..
+    }) if commit == HEAD && comments.is_empty()));
+}
+
+#[test]
+fn send_blocks_pending_moved_approvals_and_unconfirmed_comment_ancestry() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    let versions = [fixture.head.clone()];
+    let mut selection = SendSelection {
+        event: ReviewEvent::Comment,
+        summary: "summary",
+        loaded_head: &fixture.head,
+        versions: &versions,
+        reply_roots: &HashSet::from([42]),
+        in_hunk: &|_, _| true,
+        empty_comment_fallback: false,
+    };
+    for (event, live, pending, compare, expected) in [
+        (
+            ReviewEvent::Comment,
+            fixture.head.as_str(),
+            true,
+            None,
+            Some(Blocked::PendingReview),
+        ),
+        (
+            ReviewEvent::Approve,
+            OLD,
+            false,
+            None,
+            Some(Blocked::HeadMoved),
+        ),
+        (
+            ReviewEvent::RequestChanges,
+            OLD,
+            false,
+            None,
+            Some(Blocked::HeadMoved),
+        ),
+        (
+            ReviewEvent::Comment,
+            OLD,
+            false,
+            Some((0, "diverged")),
+            Some(Blocked::HeadMoved),
+        ),
+        (
+            ReviewEvent::Comment,
+            OLD,
+            false,
+            Some((1, "unavailable")),
+            Some(Blocked::HeadMoved),
+        ),
+        (ReviewEvent::Comment, OLD, false, Some((0, "ahead")), None),
+    ] {
+        let fake = FakeGh::new();
+        let dirs = dirs(fake.temp.path());
+        let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+        drafts
+            .add(draft_comment("draft", &fixture.head, 2))
+            .unwrap();
+        drafts.save().unwrap();
+        fake.preflight(1, live, pending);
+        if let Some((exit, status)) = compare {
+            fake.response(2, exit, json!({"status":status}), "");
+        }
+        fake.ok(3);
+        selection.event = event;
+        let result = send(
+            &fake.sink(),
+            &mut drafts,
+            &selection,
+            &review,
+            &mut HashSet::new(),
+        );
+        if let Some(expected) = expected {
+            assert!(matches!(result.stopped, Some(Stopped::Blocked(actual)) if actual == expected));
+            assert_eq!(
+                fake.get("count").trim(),
+                if compare.is_some() { "2" } else { "1" }
+            );
+            assert_eq!(result.sent, 0);
+            let persisted = Drafts::load(&dirs, &pr()).unwrap();
+            assert_eq!(persisted.count(), 1);
+            assert_eq!(persisted.review_body(), None);
+        } else {
+            assert!(result.stopped.is_none(), "{result:?}");
+            assert_eq!(result.sent, 1);
+            assert_eq!(fake.get("count").trim(), "3");
+            assert_eq!(fake.input(3)["commit_id"], fixture.head);
+            assert_eq!(Drafts::load(&dirs, &pr()).unwrap().count(), 0);
+        }
+    }
+}
+
+#[test]
+fn send_saves_each_acknowledged_step_and_stops_before_the_next_review() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    let versions = [fixture.base.clone(), fixture.head.clone()];
+    let selection = SendSelection {
+        event: ReviewEvent::Approve,
+        summary: "summary",
+        loaded_head: &fixture.head,
+        versions: &versions,
+        reply_roots: &HashSet::from([42]),
+        in_hunk: &|_, _| true,
+        empty_comment_fallback: false,
+    };
+    for scenario in [
+        "moved",
+        "failure",
+        "cleared summary",
+        "rejected",
+        "pending after 422",
+        "success",
+    ] {
+        let fake = FakeGh::new();
+        let dirs = dirs(fake.temp.path());
+        let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+        let summary = if scenario == "cleared summary" {
+            drafts.set_review_body("old summary");
+            ""
+        } else {
+            "summary"
+        };
+        let selection = SendSelection {
+            summary,
+            ..selection
+        };
+        for draft in [
+            draft_comment("head", &fixture.head, 2),
+            draft_reply("reply", 42),
+            draft_comment("old", &fixture.base, 2),
+        ] {
+            drafts.add(draft).unwrap();
+        }
+        drafts.save().unwrap();
+        fake.put(
+            "drafts-path",
+            format!(
+                "{}\n",
+                dirs.state
+                    .join("drafts/example.test/owner/repo/pr-24.json")
+                    .display()
+            ),
+        );
+        fake.put(
+            "expected-ref",
+            format!(
+                "{}\n",
+                fixture
+                    .repo
+                    .git_dir
+                    .join(comment_ref(&fixture.base))
+                    .display()
+            ),
+        );
+        fake.preflight(1, &fixture.head, false);
+        fake.ok(2);
+        match scenario {
+            "failure" | "cleared summary" => fake.response(3, 1, json!({}), "gh: lost connection"),
+            "rejected" | "pending after 422" => {
+                fake.response(3, 1, json!({}), "gh: validation failed (HTTP 422)");
+                fake.preflight(4, &fixture.head, scenario == "pending after 422");
+            }
+            _ => {
+                fake.ok(3);
+                fake.preflight(
+                    4,
+                    if scenario == "moved" {
+                        HEAD
+                    } else {
+                        &fixture.head
+                    },
+                    false,
+                );
+                fake.ok(5);
+            }
+        }
+        let result = send(
+            &fake.sink(),
+            &mut drafts,
+            &selection,
+            &review,
+            &mut HashSet::new(),
+        );
+        let prior = |at| serde_json::from_str::<Value>(&fake.get(&format!("{at}.drafts"))).unwrap();
+        assert_eq!(fake.input(2), json!({"body":"reply"}));
+        assert_eq!(fake.get("2.ref").trim(), fixture.base);
+        assert_eq!(prior(2)["drafts"].as_array().unwrap().len(), 3);
+        assert_eq!(prior(2)["review"]["body"], summary);
+        assert_eq!(
+            prior(3)["drafts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|draft| draft["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["head", "old"]
+        );
+        assert_eq!(fake.input(3)["commit_id"], fixture.base);
+        assert_eq!(fake.input(3)["event"], "COMMENT");
+        assert_eq!(fake.input(3)["body"], "");
+        let persisted = Drafts::load(&dirs, &pr()).unwrap();
+        match scenario {
+            "moved" => {
+                assert!(matches!(
+                    result.stopped,
+                    Some(Stopped::Blocked(Blocked::HeadMoved))
+                ));
+                assert_eq!(result.sent, 2);
+                assert_eq!(fake.get("count").trim(), "4");
+                assert_eq!(persisted.count(), 1);
+            }
+            "failure" | "cleared summary" => {
+                assert!(matches!(
+                    result.stopped,
+                    Some(Stopped::Send(SendError::Unknown { .. }))
+                ));
+                assert_eq!(result.sent, 1);
+                assert_eq!(fake.get("count").trim(), "3");
+                assert_eq!(persisted.count(), 2);
+            }
+            "rejected" | "pending after 422" => {
+                assert_eq!(
+                    result.rejected_commit.as_deref(),
+                    Some(fixture.base.as_str())
+                );
+                assert_eq!(fake.get("count").trim(), "4");
+                if scenario == "rejected" {
+                    assert!(matches!(
+                        result.stopped,
+                        Some(Stopped::Send(SendError::Rejected { status: 422, .. }))
+                    ));
+                } else {
+                    assert!(matches!(
+                        result.stopped,
+                        Some(Stopped::Blocked(Blocked::PendingReview))
+                    ));
+                }
+                assert_eq!(result.sent, 1);
+                assert_eq!(persisted.count(), 2);
+            }
+            _ => {
+                assert!(result.stopped.is_none(), "{result:?}");
+                assert_eq!(result.sent, 3);
+                assert_eq!(result.reviews_sent, 2);
+                assert_eq!(fake.get("count").trim(), "5");
+                assert_eq!(prior(5)["drafts"].as_array().unwrap().len(), 1);
+                assert_eq!(fake.input(5)["event"], "APPROVE");
+                assert_eq!(fake.input(5)["body"], "summary");
+                assert_eq!(persisted.count(), 0);
+            }
+        }
+        assert_eq!(
+            persisted.review_body(),
+            (scenario != "success").then_some(summary)
+        );
+    }
+}
+
 fn thread(commit: &str, side: Side) -> Thread {
     Thread {
         id: "thread".into(),
@@ -490,6 +1107,7 @@ fn thread(commit: &str, side: Side) -> Thread {
         resolved: false,
         can_resolve: false,
         can_unresolve: false,
+        can_reply: false,
         comments: vec![Comment {
             database_id: Some(10),
             author: Some("author".into()),
@@ -506,6 +1124,8 @@ fn thread(commit: &str, side: Side) -> Thread {
 fn threads(threads: Vec<Thread>) -> Threads {
     Threads {
         viewer: "viewer".into(),
+        author: None,
+        pending_review: false,
         threads,
     }
 }

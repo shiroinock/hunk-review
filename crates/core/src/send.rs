@@ -1,0 +1,288 @@
+//! Plan and submit one batch while its PR worktree lease is held.
+use std::collections::HashSet;
+
+use crate::comments::{
+    CommentAnchor, CompareStatus, NewComment, Preflight, ReviewEvent, ReviewSink, SendError,
+    retain_versions,
+};
+use crate::drafts::{Draft, Drafts};
+use crate::interdiff::Review;
+use crate::proc::redact;
+
+pub const COMMENTS_ON: &str = "Comments on {sha}";
+
+pub struct SendSelection<'a> {
+    pub event: ReviewEvent,
+    pub summary: &'a str,
+    pub loaded_head: &'a str,
+    /// Sendable T, ordered from oldest to newest in the PR timeline.
+    pub versions: &'a [String],
+    pub reply_roots: &'a HashSet<u64>,
+    pub in_hunk: &'a dyn Fn(&str, &CommentAnchor) -> bool,
+    /// Compatibility fallback for hosts that reject comment reviews with an empty body.
+    pub empty_comment_fallback: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    Reply {
+        id: String,
+        reply_to: u64,
+        body: String,
+    },
+    Review {
+        commit: String,
+        event: ReviewEvent,
+        body: String,
+        comments: Vec<NewComment>,
+        ids: Vec<String>,
+        carries_summary: bool,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct SendPlan {
+    pub steps: Vec<Step>,
+    pub unsendable: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Blocked {
+    PendingReview,
+    HeadMoved,
+}
+
+fn check(preflight: &Preflight, selection: &SendSelection<'_>) -> Result<(), Blocked> {
+    if preflight.pending_review {
+        Err(Blocked::PendingReview)
+    } else if selection.event != ReviewEvent::Comment && preflight.head != selection.loaded_head {
+        Err(Blocked::HeadMoved)
+    } else {
+        Ok(())
+    }
+}
+
+/// Plan without I/O. When the head changed, a Comment plan also needs a
+/// successful ancestry check before it can run.
+pub fn plan_send(
+    drafts: &Drafts,
+    selection: &SendSelection<'_>,
+    preflight: &Preflight,
+) -> Result<SendPlan, Blocked> {
+    check(preflight, selection)?;
+    let mut steps = Vec::new();
+    let mut unsendable = Vec::new();
+    let versions: HashSet<_> = selection.versions.iter().map(String::as_str).collect();
+    let mut grouped = std::collections::HashMap::<_, (Vec<_>, Vec<_>)>::new();
+    for draft in drafts.iter() {
+        match draft {
+            Draft::Reply {
+                id, reply_to, body, ..
+            } if selection.reply_roots.contains(reply_to) => {
+                steps.push(Step::Reply {
+                    id: id.clone(),
+                    reply_to: *reply_to,
+                    body: body.clone(),
+                });
+            }
+            Draft::Comment {
+                id,
+                commit,
+                anchor,
+                body,
+                ..
+            } if versions.contains(commit.as_str()) && (selection.in_hunk)(commit, anchor) => {
+                let (ids, comments) = grouped.entry(commit.as_str()).or_default();
+                ids.push(id.clone());
+                comments.push(NewComment::from_anchor(anchor, body.as_str()));
+            }
+            _ => unsendable.push(draft.id().into()),
+        }
+    }
+    for commit in selection.versions {
+        if selection.event != ReviewEvent::Comment && commit == &preflight.head {
+            continue;
+        }
+        if let Some((ids, comments)) = grouped.remove(commit.as_str()) {
+            steps.push(Step::Review {
+                commit: commit.clone(),
+                event: ReviewEvent::Comment,
+                body: String::new(),
+                comments,
+                ids,
+                carries_summary: false,
+            });
+        }
+    }
+    if selection.event != ReviewEvent::Comment {
+        let (ids, comments) = grouped.remove(preflight.head.as_str()).unwrap_or_default();
+        steps.push(Step::Review {
+            commit: preflight.head.clone(),
+            event: selection.event,
+            body: selection.summary.into(),
+            comments,
+            ids,
+            carries_summary: true,
+        });
+    } else if let Some(Step::Review {
+        body,
+        carries_summary,
+        ..
+    }) = steps.last_mut()
+    {
+        *body = selection.summary.into();
+        *carries_summary = true;
+    } else if !selection.summary.is_empty() {
+        steps.push(Step::Review {
+            commit: preflight.head.clone(),
+            event: ReviewEvent::Comment,
+            body: selection.summary.into(),
+            comments: Vec::new(),
+            ids: Vec::new(),
+            carries_summary: true,
+        });
+    }
+    if selection.empty_comment_fallback {
+        for step in &mut steps {
+            if let Step::Review {
+                commit,
+                event: ReviewEvent::Comment,
+                body,
+                ..
+            } = step
+                && body.is_empty()
+            {
+                *body = COMMENTS_ON.replace("{sha}", commit.get(..7).unwrap_or(commit));
+            }
+        }
+    }
+    Ok(SendPlan { steps, unsendable })
+}
+
+#[derive(Debug)]
+pub enum Stopped {
+    Blocked(Blocked),
+    Send(SendError),
+    Save(anyhow::Error),
+}
+
+#[derive(Debug, Default)]
+pub struct SendResult {
+    /// Number of drafts acknowledged as sent, excluding the summary.
+    pub sent: usize,
+    pub reviews_sent: usize,
+    pub unsendable: Vec<String>,
+    pub stopped: Option<Stopped>,
+    pub rejected_commit: Option<String>,
+}
+
+fn other(error: anyhow::Error) -> Stopped {
+    Stopped::Send(SendError::Other(anyhow::anyhow!(
+        "{}",
+        redact(&format!("{error:#}"))
+    )))
+}
+
+/// Read the live state, pin the versions in the plan, and save after every
+/// acknowledged request. The caller reloads GitHub comments after the attempt.
+pub fn send(
+    sink: &dyn ReviewSink,
+    drafts: &mut Drafts,
+    selection: &SendSelection<'_>,
+    review: &Review<'_>,
+    attempted: &mut HashSet<String>,
+) -> SendResult {
+    let mut result = SendResult::default();
+    result.stopped = execute(sink, drafts, selection, review, attempted, &mut result).err();
+    result
+}
+
+fn execute(
+    sink: &dyn ReviewSink,
+    drafts: &mut Drafts,
+    selection: &SendSelection<'_>,
+    review: &Review<'_>,
+    attempted: &mut HashSet<String>,
+    result: &mut SendResult,
+) -> Result<(), Stopped> {
+    let pr = drafts.pr().clone();
+    let preflight = sink.preflight(&pr).map_err(other)?;
+    let plan = plan_send(drafts, selection, &preflight).map_err(Stopped::Blocked)?;
+    result.unsendable = plan.unsendable;
+    if preflight.head != selection.loaded_head
+        && !matches!(
+            sink.compare(&pr, selection.loaded_head, &preflight.head),
+            Ok(CompareStatus::Descendant)
+        )
+    {
+        return Err(Stopped::Blocked(Blocked::HeadMoved));
+    }
+    retain_versions(
+        plan.steps.iter().filter_map(|step| match step {
+            Step::Review { commit, .. } => Some(commit.as_str()),
+            Step::Reply { .. } => None,
+        }),
+        review,
+        attempted,
+    );
+
+    let mut summary_saved = false;
+    for step in plan.steps {
+        if matches!(
+            &step,
+            Step::Review {
+                event: ReviewEvent::Approve | ReviewEvent::RequestChanges,
+                ..
+            }
+        ) {
+            let current = sink.preflight(&pr).map_err(other)?;
+            check(&current, selection).map_err(Stopped::Blocked)?;
+        }
+        if !summary_saved {
+            // Save only once we are about to make the first mutation. Keep it
+            // available if a reply or an earlier review fails.
+            if !selection.summary.is_empty()
+                || drafts.review_body().is_some_and(|body| !body.is_empty())
+            {
+                drafts.set_review_body(selection.summary);
+                drafts.save().map_err(Stopped::Save)?;
+            }
+            summary_saved = true;
+        }
+        match step {
+            Step::Reply { id, reply_to, body } => {
+                sink.reply(&pr, reply_to, &body).map_err(Stopped::Send)?;
+                result.sent += 1;
+                drafts.remove(&id);
+            }
+            Step::Review {
+                commit,
+                event,
+                body,
+                comments,
+                ids,
+                carries_summary,
+            } => {
+                if let Err(error) = sink.submit(&pr, &commit, event, &body, &comments) {
+                    if matches!(error, SendError::Rejected { status: 422, .. }) {
+                        result.rejected_commit = Some(commit);
+                        if sink.preflight(&pr).is_ok_and(|state| state.pending_review) {
+                            return Err(Stopped::Blocked(Blocked::PendingReview));
+                        }
+                    }
+                    return Err(Stopped::Send(error));
+                }
+                result.reviews_sent += 1;
+                result.sent += ids.len();
+                for id in ids {
+                    drafts.remove(&id);
+                }
+                if carries_summary {
+                    drafts.clear_review();
+                }
+            }
+        }
+        drafts.save().map_err(Stopped::Save)?;
+    }
+    Ok(())
+}

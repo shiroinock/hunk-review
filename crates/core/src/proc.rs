@@ -111,6 +111,19 @@ pub struct Runner {
     stop: Option<Arc<AtomicBool>>,
 }
 
+pub(crate) enum OutputError {
+    BeforeStart(anyhow::Error),
+    AfterStart(anyhow::Error),
+}
+
+impl OutputError {
+    pub fn into_inner(self) -> anyhow::Error {
+        match self {
+            Self::BeforeStart(error) | Self::AfterStart(error) => error,
+        }
+    }
+}
+
 impl Runner {
     /// For the app: `PATH` from the environment, the cache forbidden, the log in the state
     /// directory. Makes the cache's empty directory.
@@ -261,6 +274,83 @@ impl Runner {
         }
         self.log(&command.label, output.status.code());
         Ok(output)
+    }
+
+    /// Bound calls whose remote result can be uncertain once the process has started.
+    pub(crate) fn run_output_timeout(
+        &self,
+        command: &Command,
+        timeout: Duration,
+    ) -> Result<std::process::Output, OutputError> {
+        use OutputError::{AfterStart, BeforeStart};
+
+        // Files avoid pipe backpressure and keep polling independent of child I/O.
+        let capture = || tempfile::tempfile().with_context(|| t("proc.output_temp"));
+        let mut stdout = capture().map_err(BeforeStart)?;
+        let mut stderr = capture().map_err(BeforeStart)?;
+        let duplicate = |file: &std::fs::File| {
+            file.try_clone()
+                .with_context(|| t("proc.output_temp"))
+                .map_err(BeforeStart)
+        };
+        let stdin = if let Some(input) = &command.stdin {
+            let mut file = capture().map_err(BeforeStart)?;
+            file.write_all(input)
+                .and_then(|()| file.rewind())
+                .with_context(|| t("proc.input_temp"))
+                .map_err(BeforeStart)?;
+            Stdio::from(file)
+        } else {
+            Stdio::null()
+        };
+        let mut child = self
+            .process(command)
+            .map_err(BeforeStart)?
+            .process_group(0)
+            .stdin(stdin)
+            .stdout(duplicate(&stdout)?)
+            .stderr(duplicate(&stderr)?)
+            .spawn()
+            .with_context(|| t_args("proc.spawn", &[("command", &command.label)]))
+            .map_err(BeforeStart)?;
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Ok(None) => {
+                    kill_group(&mut child);
+                    self.log(&command.label, None);
+                    return Err(AfterStart(anyhow::anyhow!(t_args(
+                        "proc.timeout",
+                        &[("command", &command.label)]
+                    ))));
+                }
+                Err(error) => {
+                    kill_group(&mut child);
+                    return Err(AfterStart(
+                        anyhow::Error::from(error)
+                            .context(t_args("proc.wait", &[("command", &command.label)])),
+                    ));
+                }
+            }
+        };
+        self.log(&command.label, status.code());
+        let read = |file: &mut std::fs::File| {
+            let mut bytes = Vec::new();
+            file.rewind()
+                .and_then(|()| file.read_to_end(&mut bytes))
+                .with_context(|| t("proc.output_temp"))
+                .map_err(AfterStart)?;
+            Ok(bytes)
+        };
+        Ok(std::process::Output {
+            status,
+            stdout: read(&mut stdout)?,
+            stderr: read(&mut stderr)?,
+        })
     }
 
     fn process(&self, command: &Command) -> Result<std::process::Command> {
@@ -643,6 +733,18 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert_eq!(err, crate::i18n::test_messages::SH_FAILURE);
+    }
+
+    #[test]
+    fn a_timed_out_process_has_already_started() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner = Runner::with(None, &[], tmp.path().into(), None);
+        let command =
+            Command::new("gh api POST", "/bin/sh".into()).args(["-c", "while :; do :; done"]);
+        assert!(matches!(
+            runner.run_output_timeout(&command, Duration::from_millis(50)),
+            Err(OutputError::AfterStart(_))
+        ));
     }
 
     #[test]

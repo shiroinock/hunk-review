@@ -183,6 +183,8 @@ GitHub の Web 画面や既存のエディタの PR レビュー機能では、�
 
 - レビューしながら、PR の行にコメントを付けられる（GitHub に書き込む）
 - GitHub への読み書きは `gh` コマンドに任せる
+- 送れたか分からない失敗（`Unknown`）では下書きが残る。GitHub で届いたかを確かめてから送り直す。すでに届いていた場合は二重に届く。
+- GitHub Enterprise Server では、GraphQL のレビューコメントに `fullDatabaseId` がある版が必要。
 - `gh` の呼び出しを、任意のコマンドで包めるようにする（例: `ghtkn exec -e GH_TOKEN:<app> -- gh ...`）
   - アプリは GitHub のトークンを持たず、画面にもログにも出さない
   - 包み方は設定で変えられる
