@@ -795,7 +795,7 @@ closed = true      # false で、閉じた・マージした PR を理由には�
 
 ### 5. 書く:行を選んで下書きに置き、まとめて送る
 
-- **付け先**:差分の行の範囲(`path`、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写す(`path` は名前を変えたファイルでも PR の差分の新しい名前。旧い名前で送るとレビューごと 422 になる。1 行だけ(始まりと終わりの側と番号がどちらも同じ)のときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる。`LEFT` n → `RIGHT` n は 2 行の範囲として送る。④ で GitHub が受けることを確かめた。差分の並びで逆向きの範囲(消した旧 7 の行が足した新 5 の行より後ろに来る `LEFT` 7 → `RIGHT` 5)は 422(`Start position could not be resolved`)で断られた。範囲の選び方は差分の並びで前向きのものだけを作るので、アプリからは送らない。差分の並びで前向きで番号が a > b の範囲(前で行を消した hunk の `LEFT` 7 → `RIGHT` 5 など)は受けることを ④ で確かめた)。
+- **付け先**:差分の行の範囲(`path`、始まりと終わりの行と、それぞれの `LEFT`/`RIGHT`)。GitHub の review comment の `path`・`side`・`line`・`start_line`・`start_side` に写す(`path` は名前を変えたファイルでも PR の差分の新しい名前。旧い名前で送るとレビューごと 422 になる。1 行だけ(始まりと終わりの側と番号がどちらも同じ)のときは `start_line`・`start_side` を送らない。`line` と同じだと 422 になる。`LEFT` n → `RIGHT` n は 2 行の範囲として送る。④ で GitHub が受けることを確かめた。差分の並びで逆向きの範囲(消した旧 7 の行が足した新 5 の行より後ろに来る `LEFT` 7 → `RIGHT` 5)は 422(`Start position could not be resolved`)で断られた。範囲の選び方は差分の並びで前向きのものだけを作る。ただし送る前に下書きを当て直す判定(`in_hunk`)は向きを見ないので、base の付け替えで並びが変わった下書きなどは 422 で `Send failed` になりうる。差分の並びで前向きで番号が a > b の範囲(消した行が足した行より前に並ぶ hunk(-5 -6 -7 +5)の `LEFT` 7 → `RIGHT` 5 など)は受けることを ④ で確かめた)。
 - **付けられる行**:表示中の T の PR の差分(merge-base(T)..T)の hunk の中の行だけ(GitHub は差分の外の行を受け付けず、レビューごと 422 で断る)。
   - `RIGHT`:T の側の行(1列では文脈の行と足した行、左右では右の欄、比べでは右の欄)で、hunk の中のもの。
   - `LEFT`:左の欄が merge-base(T) のときだけ(1列の消した行、左右の左の欄、`Compare from` が `main` のときの左の欄。1列・左右とも、比べの中では差し替えた範囲の外の、merge-base(T) の行だけ)。`Last viewed`・`Pinned`・断面の左の欄(T の差分の旧側でない版)からは付けられない。
