@@ -2,7 +2,9 @@
 
 GitHub の Pull Request を、手元で自分がレビューするための軽量なデスクトップアプリ。GPUI と [lievre](https://github.com/shiroinock/lievre) の部品で作る。設計は [docs/design.md](docs/design.md)。
 
-いまは段 4(ファーストパイロット)。PR の全ファイルを省略せずに差分で読み、hunk ごとに見た印を付けられる。見せ方は1列と左右を切り替えられる。キーで hunk を送り、定義へのジャンプと hover を、キャレットの位置から使える。手元の clone から object を借りる設定と、古い worktree の掃除もある。コメントは、これからの段で足す。
+PR の全ファイルを省略せずに差分で読み、hunk ごとに見た印を付けられる。見せ方は1列と左右を切り替えられる。キーで hunk を送り、定義へのジャンプと hover を、キャレットの位置から使える。手元の clone から object を借りる設定と、古い worktree の掃除もある。
+
+レビューのスレッドは年表と Threads に並ぶ。差分に出せるものはアンカーの終わりの行の下に表示し、埋もれたコメントは書いた版と表示中の版の断面で読める。解決済みのスレッドは畳んで表示する。Resolve と Unresolve は GitHub のスレッドに反映される。
 
 ## 使い方
 
@@ -99,6 +101,7 @@ Linux では `⌃` は `Ctrl`。
 | `K` | キャレットの位置の hover |
 | `⌃-` | 定義へ飛ぶ前のタブと行へ戻る |
 | `v` | 1列と左右の表示を切り替える |
+| `o` | 描けない(`buried`)コメントの、書いた版 → いまの版の断面を開く。`⌃-` で戻る |
 | `Esc` | hover と操作結果の帯を消す |
 | `⌃Tab` / `⌃⇧Tab` | 左の一覧の順で、開いているタブを前後に切り替える |
 | `⌃W` | PR 外のタブを閉じる |
@@ -140,6 +143,8 @@ nix develop -c cargo run -p hunk-review --features capture -- owner/repo#123 --c
 ```
 
 `--capture-mark 0:1` を `--capture` に添えると、0 番目のファイルの 1 番目の hunk に印を付けてから PNG を書き出す。番号は 0 始まりで、`--capture-mark` は何度でも指定できる。無いファイルや hunk の番号が混ざっていると、印を1つも書かない。最後にファイルごとの進みと PR 全体の進みを標準出力に出す。印を書き換えるのは `--capture-mark` を指定したときだけ。
+
+`--capture-thread 0` を添えると、Threads の先頭（0 始まり）のスレッドを差分内または Since comment で開き、通常の PNG に加えて `01-thread-0-*.png` を書き出す。
 
 ## 要件
 

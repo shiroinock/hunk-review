@@ -386,7 +386,17 @@ impl<'a> Review<'a> {
         from: &str,
         attempted: &mut HashSet<String>,
     ) -> Result<PreviousVersion> {
-        match self.try_diff_from(path, from, attempted) {
+        self.diff_from_paths(path, path, from, attempted)
+    }
+
+    pub fn diff_from_paths(
+        &self,
+        old_path: &[u8],
+        path: &[u8],
+        from: &str,
+        attempted: &mut HashSet<String>,
+    ) -> Result<PreviousVersion> {
+        match self.try_diff_from(old_path, path, from, attempted) {
             Ok(previous) => Ok(previous),
             Err(error) => {
                 self.warn_compare(&error);
@@ -397,6 +407,7 @@ impl<'a> Review<'a> {
 
     fn try_diff_from(
         &self,
+        old_path: &[u8],
         path: &[u8],
         from: &str,
         attempted: &mut HashSet<String>,
@@ -409,10 +420,13 @@ impl<'a> Review<'a> {
         if !self.ensure_version(from, attempted) {
             return Ok(PreviousVersion::Unavailable);
         }
-        let old_object = file_object(from, path);
+        let old_object = file_object(from, old_path);
         let old_object = OsStr::from_bytes(&old_object);
         if self.has_blob(old_object)? {
             return Ok(self.compare_blobs(path, from, old_object, current_object));
+        }
+        if old_path != path {
+            return Ok(PreviousVersion::NoBlob);
         }
         // An explicit comparison can show a file added since its starting version.
         // Use the full tree diff to distinguish an addition from a rename.

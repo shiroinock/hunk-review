@@ -26,6 +26,7 @@ fn configured_locale_and_overrides_apply_to_public_lookups() {
     .unwrap();
 
     assert_eq!(t("cleanup.closed"), "Closed");
+    assert_eq!(t("comments.file"), "file");
     let summary = |n| t_plural("cleanup.summary", n, &[("marks", &0), ("refs", &2)]);
     assert_eq!(summary(1), "Cleaned 1 worktree, marks 0, refs 2");
     assert_eq!(summary(2), "Cleaned 2 worktrees, marks 0, refs 2");
@@ -34,6 +35,7 @@ fn configured_locale_and_overrides_apply_to_public_lookups() {
 
     assert_eq!(t("cleanup.closed"), "クローズ済み");
     assert_eq!(t("cleanup.merged"), "マージ済み");
+    assert_eq!(t("comments.file"), "ファイル");
     assert_eq!(
         t(Note::PreviousVersionUnavailable.message_key()),
         "前回の版なし"

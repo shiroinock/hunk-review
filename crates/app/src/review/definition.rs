@@ -508,8 +508,18 @@ impl Review {
         self.clear_all_hover(cx);
         self.deferred_navigation = None;
         match tab {
-            TabId::Pr(index) => self.open_file(index, cx),
+            TabId::Pr(index) => {
+                if matches!(&self.state, State::Ready(ready) if index < ready.opened.files.len()) {
+                    self.leave_comment_view(cx);
+                }
+                self.open_file(index, cx);
+            }
             TabId::Outside(path) => {
+                if matches!(&self.state, State::Ready(ready)
+                    if ready.outside.iter().any(|tab| tab.path == path))
+                {
+                    self.leave_comment_view(cx);
+                }
                 if let State::Ready(ready) = &mut self.state
                     && ready.outside.iter().any(|tab| tab.path == path)
                 {
@@ -541,7 +551,8 @@ impl Review {
         if let Some(worker) = &self.worker {
             worker.send(Request::DidClose(path.clone()));
         }
-        if ready.selected_outside.as_ref() == Some(&path) {
+        let closed_active = ready.selected_outside.as_ref() == Some(&path);
+        if closed_active {
             invalidate_on_tab_change(
                 &self.request_id,
                 Some(TabId::Outside(path)),
@@ -551,6 +562,9 @@ impl Review {
             if let Some(index) = ready.selected {
                 self.open_file(index, cx);
             }
+        }
+        if closed_active {
+            self.leave_comment_view(cx);
         }
         cx.notify();
     }
@@ -697,11 +711,26 @@ impl Review {
                 Tone::Danger,
             ));
         }
+        let active_tab = ready.active_tab();
+        let in_section = self.in_comment_section();
+        if !in_section && self.has_openable_comment(cx) {
+            bar = bar.end(
+                div()
+                    .id("status-open-buried")
+                    .debug_selector(|| "status-open-buried".into())
+                    .child(KeyHint::new("o", t("comments.open_buried"))),
+            );
+        }
         for (key, label) in status_hints(
-            ready.active_tab().as_ref(),
+            active_tab.as_ref().filter(|_| !in_section),
             self.worker.is_some() && historical.is_none(),
-            !self.history.is_empty(),
+            in_section || !self.history.is_empty(),
         ) {
+            let label = if key == Hint::Back && in_section {
+                t("comments.back")
+            } else {
+                label
+            };
             let hint = KeyHint::new(key_label(key), label);
             bar = match key {
                 Hint::Back => bar.end(
@@ -714,7 +743,13 @@ impl Review {
                         .tab_stop(true)
                         .cursor_pointer()
                         .child(hint)
-                        .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.in_comment_section() {
+                                this.back_from_comment(cx);
+                            } else {
+                                this.go_back(cx);
+                            }
+                        })),
                 ),
                 _ => bar.end(hint),
             };
@@ -1156,7 +1191,7 @@ mod tests {
                             view
                         });
                         let subscription = cx.subscribe(&view, |_, _, _, _| {});
-                        (DiffView::Unified(view), subscription)
+                        (DiffView::Unified(view, Default::default()), subscription)
                     }
                     DiffMode::Split => {
                         let view = cx.new(|cx| {
@@ -1165,7 +1200,7 @@ mod tests {
                             view
                         });
                         let subscription = cx.subscribe(&view, |_, _, _, _| {});
-                        (DiffView::Split(view), subscription)
+                        (DiffView::Split(view, Default::default()), subscription)
                     }
                 };
                 ready.files.insert(
@@ -1656,12 +1691,12 @@ mod tests {
                     DiffMode::Unified => {
                         let view = cx.new(|cx| UnifiedDiff::new(diff, cx));
                         let subscription = cx.subscribe(&view, |_, _, _, _| {});
-                        (DiffView::Unified(view), subscription)
+                        (DiffView::Unified(view, Default::default()), subscription)
                     }
                     DiffMode::Split => {
                         let view = cx.new(|cx| SplitDiff::new(diff, cx));
                         let subscription = cx.subscribe(&view, |_, _, _, _| {});
-                        (DiffView::Split(view), subscription)
+                        (DiffView::Split(view, Default::default()), subscription)
                     }
                 };
                 let State::Ready(ready) = &mut review.state else {
@@ -1749,7 +1784,7 @@ mod tests {
                     let view = cx.new(|cx| UnifiedDiff::new(diff.clone(), cx));
                     let subscription = cx.subscribe(&view, |_, _, _, _| {});
                     FileState::Shown {
-                        view: DiffView::Unified(view),
+                        view: DiffView::Unified(view, Default::default()),
                         normal: None,
                         _subscription: subscription,
                     }
@@ -1795,7 +1830,7 @@ mod tests {
                 unreachable!()
             };
             let Some(FileState::Shown {
-                view: DiffView::Unified(view),
+                view: DiffView::Unified(view, ..),
                 ..
             }) = ready.files.get(&0)
             else {
@@ -1952,8 +1987,8 @@ mod tests {
             };
             cx.update(|window, cx| {
                 let focus = match shown(cx) {
-                    DiffView::Unified(view) => view.focus_handle(cx),
-                    DiffView::Split(view) => view.focus_handle(cx),
+                    DiffView::Unified(view, ..) => view.focus_handle(cx),
+                    DiffView::Split(view, ..) => view.focus_handle(cx),
                 };
                 window.focus(&focus, cx);
             });
@@ -1965,11 +2000,11 @@ mod tests {
 
                 window.draw(cx).clear(cx);
                 let (row, scroll) = match shown(cx) {
-                    DiffView::Unified(view) => {
+                    DiffView::Unified(view, ..) => {
                         let view = view.read(cx);
                         (view.diff().hunks[1].rows.start, view.scroll.clone())
                     }
-                    DiffView::Split(view) => {
+                    DiffView::Split(view, ..) => {
                         let view = view.read(cx);
                         (view.band(1).start, view.scroll.clone())
                     }
@@ -2108,8 +2143,8 @@ mod tests {
                 );
                 assert!(matches!(
                     (wanted, shown(cx)),
-                    (DiffMode::Unified, DiffView::Unified(_))
-                        | (DiffMode::Split, DiffView::Split(_))
+                    (DiffMode::Unified, DiffView::Unified(..))
+                        | (DiffMode::Split, DiffView::Split(..))
                 ));
             });
             cx.simulate_keystrokes("ctrl-shift-tab");

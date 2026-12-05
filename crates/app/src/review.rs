@@ -1,16 +1,17 @@
 //! The window: the PR's files on the left (lievre's FileList), the open files as tabs (Tabs),
 //! and the selected file's whole diff on the right, in one or two columns.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Render, SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window, div, px,
+    Pixels, Render, SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window,
+    canvas, div, px,
 };
 use hunk_review_core::catchup::HunkState;
 use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
@@ -27,6 +28,7 @@ use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{space, text, weight};
 use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::ROW;
+use lievre_gpui::ui::diff::{Block as DiffBlock, DIVIDER, GUTTER};
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
 use lievre_gpui::ui::segmented::SegmentedControl;
 use lievre_gpui::ui::split::{Side, SplitDiff, SplitDiffEvent};
@@ -44,6 +46,7 @@ use crate::review_progress::{
 };
 use crate::scroll_anchor::ScrollAnchor;
 
+mod comments;
 mod comparison;
 mod definition;
 mod hover;
@@ -60,40 +63,260 @@ fn warn(key: &str, error: &anyhow::Error) {
 
 #[derive(Clone)]
 pub enum DiffView {
-    Unified(Entity<UnifiedDiff>),
-    Split(Entity<SplitDiff>),
+    Unified(Entity<UnifiedDiff>, Rc<RefCell<DiffBlocks>>),
+    Split(Entity<SplitDiff>, Rc<RefCell<DiffBlocks>>),
+}
+
+#[derive(Default)]
+pub struct DiffBlocks {
+    revision: Option<u64>,
+    width: Option<Pixels>,
+    installed_width: Option<Pixels>,
+    slots: Vec<BlockSlot>,
+    last_width: Rc<Cell<Option<Pixels>>>,
+    observed_width: Option<Pixels>,
+    resize_task: Option<Task<()>>,
+}
+
+#[derive(Default)]
+struct CommentWidths {
+    unified: Rc<Cell<Option<Pixels>>>,
+    split: Rc<Cell<Option<Pixels>>>,
+    section: Rc<Cell<Option<Pixels>>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct BlockSlot {
+    id: gpui::ElementId,
+    line: usize,
+    start: usize,
+    end: usize,
+}
+
+fn comment_measurement_width(width: Pixels) -> Pixels {
+    const STEP: f32 = 16.0;
+    // A narrower measurement avoids clipping. Extra wrapped lines can leave more space
+    // at the drawn width than rounding the height to one row would add on its own.
+    px((f32::from(width) / STEP).floor().max(1.0) * STEP)
+}
+
+impl DiffBlocks {
+    fn clear_width_observation(&mut self) {
+        self.observed_width = None;
+        self.resize_task = None;
+    }
+
+    fn display_row(&self, line: usize) -> usize {
+        let before = self.slots.partition_point(|slot| slot.line < line);
+        self.slots[..before]
+            .last()
+            .map_or(line, |slot| line + (slot.end - slot.line - 1))
+    }
+
+    fn line_at(&self, display: usize) -> (usize, bool) {
+        let before = self.slots.partition_point(|slot| slot.end <= display);
+        if let Some(slot) = self.slots.get(before).filter(|slot| slot.start <= display) {
+            return (slot.line, true);
+        }
+        let spacer_rows = self.slots[..before]
+            .last()
+            .map_or(0, |slot| slot.end - slot.line - 1);
+        (display - spacer_rows, false)
+    }
 }
 
 impl DiffView {
-    fn element(&self) -> AnyElement {
-        match self {
-            Self::Unified(view) => view.clone().into_any_element(),
-            Self::Split(view) => view.clone().into_any_element(),
+    fn element(&self, hunks: bool, cx: &Context<Review>) -> AnyElement {
+        let element = match self {
+            Self::Unified(view, ..) => view.clone().into_any_element(),
+            Self::Split(view, ..) => view.clone().into_any_element(),
+        };
+        let diff = self.clone();
+        let review = cx.weak_entity();
+        let measure = canvas(
+            move |_, _, cx| {
+                // The list has prepainted. Its viewport excludes the diff frame's border.
+                let viewport = diff.scroll(cx).0.borrow().base_handle.bounds().size.width;
+                if viewport <= px(0.0) {
+                    diff.blocks().borrow_mut().clear_width_observation();
+                    return;
+                }
+                let width = viewport - px(if hunks { GUTTER } else { 0.0 });
+                let width = match diff {
+                    Self::Unified(..) => width,
+                    Self::Split(..) => (width - px(DIVIDER)) / 2.0,
+                };
+                diff.update_comment_width(width.max(px(0.0)), &review, cx);
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full();
+        div()
+            .relative()
+            .size_full()
+            .child(element)
+            .child(measure)
+            .into_any_element()
+    }
+
+    fn update_comment_width(
+        &self,
+        observed: Pixels,
+        review: &gpui::WeakEntity<Review>,
+        cx: &mut App,
+    ) {
+        const RESIZE_DELAY: Duration = Duration::from_millis(150);
+        let mut blocks = self.blocks().borrow_mut();
+        let shared_changed = blocks.observed_width.is_some_and(|previous| {
+            blocks.last_width.get() != Some(comment_measurement_width(previous))
+        });
+        if blocks.observed_width == Some(observed) && !shared_changed {
+            return;
         }
+        let first = blocks.observed_width.replace(observed).is_none();
+        blocks.resize_task = None;
+        let width = comment_measurement_width(observed);
+        blocks.last_width.set(Some(width));
+        if blocks.width == Some(width) {
+            return;
+        }
+        if first || shared_changed || blocks.slots.is_empty() {
+            blocks.width = Some(width);
+            if !blocks.slots.is_empty() {
+                let review = review.clone();
+                cx.defer(move |cx| {
+                    let _ = review.update(cx, |_, cx| cx.notify());
+                });
+            }
+            return;
+        }
+
+        // Observe raw changes even within a bucket so the delay starts at the last resize.
+        let state = Rc::downgrade(self.blocks());
+        let review = review.clone();
+        let timer = cx.background_executor().timer(RESIZE_DELAY);
+        blocks.resize_task = Some(cx.spawn(async move |cx| {
+            timer.await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let mut blocks = state.borrow_mut();
+            if blocks.observed_width != Some(observed) {
+                return;
+            }
+            blocks.width = Some(width);
+            let has_blocks = !blocks.slots.is_empty();
+            drop(blocks);
+            if has_blocks {
+                let _ = review.update(cx, |_, cx| cx.notify());
+            }
+        }));
     }
 
     fn set_viewed(&self, viewed: Vec<bool>, cx: &mut App) {
         match self {
-            Self::Unified(view) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
-            Self::Split(view) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
+            Self::Unified(view, ..) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
+            Self::Split(view, ..) => view.update(cx, |view, cx| view.set_viewed(viewed, cx)),
         }
     }
 
     fn scroll<'a>(&self, cx: &'a App) -> &'a UniformListScrollHandle {
         match self {
-            Self::Unified(view) => &view.read(cx).scroll,
-            Self::Split(view) => &view.read(cx).scroll,
+            Self::Unified(view, ..) => &view.read(cx).scroll,
+            Self::Split(view, ..) => &view.read(cx).scroll,
         }
     }
 
     fn drawn_row(&self, row: usize, cx: &App) -> Option<usize> {
+        Some(
+            self.blocks()
+                .borrow()
+                .display_row(self.paired_row(row, cx)?),
+        )
+    }
+
+    fn paired_row(&self, row: usize, cx: &App) -> Option<usize> {
         match self {
-            Self::Unified(view) => (row < view.read(cx).row_count()).then_some(row),
-            Self::Split(view) => view
+            Self::Unified(view, ..) => (row < view.read(cx).row_count()).then_some(row),
+            Self::Split(view, ..) => view
                 .read(cx)
                 .rows()
                 .iter()
                 .position(|pair| pair.left == Some(row) || pair.right == Some(row)),
+        }
+    }
+
+    fn blocks(&self) -> &Rc<RefCell<DiffBlocks>> {
+        match self {
+            Self::Unified(_, blocks) | Self::Split(_, blocks) => blocks,
+        }
+    }
+
+    fn blocks_are_current(&self, revision: u64) -> bool {
+        let blocks = self.blocks().borrow();
+        blocks.revision == Some(revision) && blocks.installed_width == blocks.width
+    }
+
+    fn set_blocks(&self, revision: u64, blocks: Vec<DiffBlock>, cx: &mut App) {
+        let mut slots: Vec<_> = blocks
+            .iter()
+            .filter_map(|block| Some((self.paired_row(block.after, cx)?, block)))
+            .collect();
+        slots.sort_by_key(|(line, _)| *line);
+        let mut extra = 0;
+        let slots: Vec<_> = slots
+            .into_iter()
+            .map(|(line, block)| {
+                let start = line + 1 + extra;
+                // Use the same pixel-to-uniform-row rounding as lievre.
+                extra += (block.height / ROW - 1e-3).ceil().max(1.0) as usize;
+                BlockSlot {
+                    id: block.id.clone(),
+                    line,
+                    start,
+                    end: line + 1 + extra,
+                }
+            })
+            .collect();
+        let scroll = self.scroll(cx);
+        let queued = scroll.0.borrow().deferred_scroll_to_item;
+        let mut layout = self.blocks().borrow_mut();
+        let changed = layout.slots != slots;
+        if !changed && layout.revision == Some(revision) {
+            layout.installed_width = layout.width;
+            return;
+        }
+        let old_top = queued.map_or_else(|| top_row(scroll), |item| item.item_index);
+        let (line, inside_block) = layout.line_at(old_top);
+        let new_top = if inside_block {
+            let index = layout.slots.partition_point(|slot| slot.end <= old_top);
+            let old = &layout.slots[index];
+            slots
+                .iter()
+                .find(|slot| slot.id == old.id)
+                .map(|slot| (slot.start + old_top - old.start).min(slot.end - 1))
+        } else {
+            None
+        };
+        layout.revision = Some(revision);
+        layout.installed_width = layout.width;
+        layout.slots = slots;
+        if changed {
+            let new_top = new_top.unwrap_or_else(|| layout.display_row(line));
+            if let Some(item) = queued {
+                scroll.scroll_to_item_strict_with_offset(new_top, item.strategy, item.offset);
+            } else {
+                let handle = scroll.0.borrow().base_handle.clone();
+                let mut offset = handle.offset();
+                offset.y -= px((new_top as f32 - old_top as f32) * ROW);
+                handle.set_offset(offset);
+            }
+        }
+        drop(layout);
+        match self {
+            Self::Unified(view, ..) => view.update(cx, |view, cx| view.set_blocks(blocks, cx)),
+            Self::Split(view, ..) => view.update(cx, |view, cx| view.set_blocks(blocks, cx)),
         }
     }
 
@@ -102,10 +325,10 @@ impl DiffView {
         let Some(span) = diff.hunks.get(hunk) else {
             return 0;
         };
-        if let Self::Split(view) = self {
+        if let Self::Split(view, ..) = self {
             let band = view.read(cx).band(hunk);
             if !band.is_empty() {
-                return band.start;
+                return self.blocks().borrow().display_row(band.start);
             }
         }
         // A comparison can replace a PR change with context only.
@@ -135,29 +358,30 @@ impl DiffView {
 
     fn diff<'a>(&self, cx: &'a App) -> &'a FileDiff {
         match self {
-            Self::Unified(view) => view.read(cx).diff(),
-            Self::Split(view) => view.read(cx).diff(),
+            Self::Unified(view, ..) => view.read(cx).diff(),
+            Self::Split(view, ..) => view.read(cx).diff(),
         }
     }
 
     fn top_diff_row(&self, cx: &App) -> usize {
+        let top = self.blocks().borrow().line_at(top_row(self.scroll(cx))).0;
         match self {
-            Self::Unified(view) => top_row(&view.read(cx).scroll),
-            Self::Split(view) => {
+            Self::Unified(..) => top,
+            Self::Split(view, ..) => {
                 let view = view.read(cx);
-                split_top_to_diff_row(view.rows(), top_row(&view.scroll))
+                split_top_to_diff_row(view.rows(), top)
             }
         }
     }
 
     fn scroll_to(&self, scroll: PrScroll, cx: &mut App) {
         match self {
-            Self::Unified(view) => view.update(cx, |view, cx| {
+            Self::Unified(view, ..) => view.update(cx, |view, cx| {
                 if let Some(row) = scroll.row(view.diff()) {
                     view.scroll_to_line(row, cx);
                 }
             }),
-            Self::Split(view) => view.update(cx, |view, cx| {
+            Self::Split(view, ..) => view.update(cx, |view, cx| {
                 if let Some(row) = scroll.row(view.diff()) {
                     view.scroll_to_line(row, cx);
                 }
@@ -168,16 +392,18 @@ impl DiffView {
     #[cfg(feature = "capture")]
     pub fn row_count(&self, cx: &App) -> usize {
         match self {
-            Self::Unified(view) => view.read(cx).row_count(),
-            Self::Split(view) => view.read(cx).row_count(),
+            Self::Unified(view, ..) => view.read(cx).row_count(),
+            Self::Split(view, ..) => view.read(cx).row_count(),
         }
     }
 
     #[cfg(feature = "capture")]
     pub fn scroll_to_end(&self, cx: &mut App) {
         match self {
-            Self::Unified(view) => view.update(cx, |view, cx| view.scroll_to_line(usize::MAX, cx)),
-            Self::Split(view) => view.update(cx, |view, cx| {
+            Self::Unified(view, ..) => {
+                view.update(cx, |view, cx| view.scroll_to_line(usize::MAX, cx))
+            }
+            Self::Split(view, ..) => view.update(cx, |view, cx| {
                 // The last diff row may be paired above the bottom of the longer column.
                 let last = split_top_to_diff_row(view.rows(), view.row_count().saturating_sub(1));
                 view.scroll_to_line(last, cx);
@@ -438,6 +664,9 @@ pub struct Review {
     catchup_task: Option<CatchupTask>,
     compare_from: CompareFrom,
     comparison: comparison::Comparison,
+    comments: comments::ReviewComments,
+    comment_widths: CommentWidths,
+    visible_comment_diff: Option<Weak<RefCell<DiffBlocks>>>,
     pinned: Option<String>,
     cleanup_started: bool,
     worker: Option<Worker>,
@@ -549,6 +778,19 @@ pub fn file_diff(layout: &Layout, old: &Text, new: &Text) -> FileDiff {
 }
 
 impl Review {
+    fn new_diff_blocks(&self, mode: DiffMode, hunks: bool) -> Rc<RefCell<DiffBlocks>> {
+        let last_width = match (mode, hunks) {
+            (DiffMode::Unified, true) => self.comment_widths.unified.clone(),
+            (DiffMode::Split, true) => self.comment_widths.split.clone(),
+            (_, false) => self.comment_widths.section.clone(),
+        };
+        Rc::new(RefCell::new(DiffBlocks {
+            width: last_width.get(),
+            last_width,
+            ..DiffBlocks::default()
+        }))
+    }
+
     pub fn new(
         session: Arc<Session>,
         pr: PrRef,
@@ -584,6 +826,9 @@ impl Review {
             catchup_task: None,
             compare_from: CompareFrom::Last,
             comparison: comparison::Comparison::default(),
+            comments: comments::ReviewComments::default(),
+            comment_widths: Default::default(),
+            visible_comment_diff: None,
             pinned: None,
             cleanup_started: false,
             worker: None,
@@ -687,92 +932,7 @@ impl Review {
                 let reloaded = result.is_ok();
                 match result {
                     Ok((head, opened, unavailable)) => {
-                        if !this.cleanup_started {
-                            this.cleanup_started = true;
-                            hunk_review_core::cleanup::start(this.session.clone());
-                        }
-                        this.checkout_trust.clear();
-                        this.history.reload();
-                        this.pressed_caret = None;
-                        this.confirm_trust = false;
-                        this.note = None;
-                        let (tabs, selected, scroll_anchors) = match &mut this.state {
-                            State::Ready(ready) => {
-                                let by_path: HashMap<_, _> = opened
-                                    .files
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, file)| (file.raw.path(), i))
-                                    .collect();
-                                this.history.remap_pr(|i| {
-                                    by_path.get(ready.opened.files.get(i)?.raw.path()).copied()
-                                });
-                                if let Some(worker) = &this.worker {
-                                    for tab in &ready.outside {
-                                        worker
-                                            .send(lsp_worker::Request::DidClose(tab.path.clone()));
-                                    }
-                                }
-                                let (tabs, selected) = restore_tabs(
-                                    &ready.opened.files,
-                                    &opened.files,
-                                    &ready.tabs,
-                                    ready.selected,
-                                );
-                                let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
-                                ready.remap_cursors(&opened, &tabs, &mut this.cursors, cx);
-                                (tabs, selected, scroll_anchors)
-                            }
-                            _ => {
-                                let (tabs, selected) = restore_tabs(&[], &opened.files, &[], None);
-                                (tabs, selected, HashMap::new())
-                            }
-                        };
-                        // Read at the swap, after any clicks on the still-visible previous head.
-                        let marks = match Marks::load(&this.session.dirs, &this.pr) {
-                            Ok(marks) => Some(marks),
-                            Err(e) => {
-                                warn("review.marks_load_error", &e);
-                                None
-                            }
-                        };
-                        let marks_error = marks.is_none().then(|| t("review.marks_load_failed"));
-                        let progress: Vec<_> = opened
-                            .files
-                            .iter()
-                            .map(|change| FileProgress::new(change, marks.as_ref()))
-                            .collect();
-                        let order = pending_order(&progress);
-                        this.generation += 1;
-                        this.viewing = (!opened.is_head()).then(|| opened.shown_head().to_owned());
-                        this.head = Some(head);
-                        this.version_error = unavailable;
-                        this.state = State::Ready(Box::new(Ready {
-                            opened: opened.clone(),
-                            tabs,
-                            selected,
-                            files: HashMap::new(),
-                            outside: Vec::new(),
-                            selected_outside: None,
-                            jump_scroll: HashMap::new(),
-                            navigation: HashMap::new(),
-                            scroll_anchors,
-                            progress,
-                            scanning: !order.is_empty(),
-                            marks,
-                            marks_error,
-                            catchup: HashMap::new(),
-                            catchup_pending: BTreeSet::new(),
-                        }));
-                        this.build_timeline(cx);
-                        this.classify_hunks(None, cx);
-                        this.start_lsp(cx);
-                        if let Some(selected) = selected {
-                            this.open_file(selected, cx);
-                        }
-                        if !order.is_empty() {
-                            this.scan_progress(opened, order, cx);
-                        }
+                        this.apply_loaded_review(head, opened, unavailable, cx);
                     }
                     Err(e) if matches!(this.state, State::Ready(_)) => {
                         warn("review.reload_error", &e);
@@ -794,6 +954,8 @@ impl Review {
                             }
                         }
                         this.start_catchup(cx);
+                        this.retry_comment_placement();
+                        this.retry_historical_comments();
                     }
                     Err(e) => this.state = State::Failed(format!("{e:#}").into()),
                 }
@@ -803,6 +965,111 @@ impl Review {
             .ok();
         })
         .detach();
+    }
+
+    fn apply_loaded_review(
+        &mut self,
+        head: Arc<Opened>,
+        opened: Arc<Opened>,
+        unavailable: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let version_changed = matches!(&self.state, State::Ready(ready)
+            if ready.opened.shown_head() != opened.shown_head()
+                || ready.opened.merge_base != opened.merge_base
+                || ready.opened.info.base_ref_oid != opened.info.base_ref_oid);
+        if !self.cleanup_started {
+            self.cleanup_started = true;
+            hunk_review_core::cleanup::start(self.session.clone());
+        }
+        self.checkout_trust.clear();
+        self.history.reload();
+        self.pressed_caret = None;
+        self.confirm_trust = false;
+        self.note = None;
+        let (tabs, selected, scroll_anchors) = match &mut self.state {
+            State::Ready(ready) => {
+                let by_path: HashMap<_, _> = opened
+                    .files
+                    .iter()
+                    .enumerate()
+                    .map(|(i, file)| (file.raw.path(), i))
+                    .collect();
+                self.history
+                    .remap_pr(|i| by_path.get(ready.opened.files.get(i)?.raw.path()).copied());
+                if let Some(worker) = &self.worker {
+                    for tab in &ready.outside {
+                        worker.send(lsp_worker::Request::DidClose(tab.path.clone()));
+                    }
+                }
+                let (tabs, selected) = restore_tabs(
+                    &ready.opened.files,
+                    &opened.files,
+                    &ready.tabs,
+                    ready.selected,
+                );
+                let scroll_anchors = ready.take_scroll_anchors(&opened, &tabs, cx);
+                ready.remap_cursors(&opened, &tabs, &mut self.cursors, cx);
+                (tabs, selected, scroll_anchors)
+            }
+            _ => {
+                let (tabs, selected) = restore_tabs(&[], &opened.files, &[], None);
+                (tabs, selected, HashMap::new())
+            }
+        };
+        // Read at the swap, after any clicks on the still-visible previous head.
+        let marks = match Marks::load(&self.session.dirs, &self.pr) {
+            Ok(marks) => Some(marks),
+            Err(e) => {
+                warn("review.marks_load_error", &e);
+                None
+            }
+        };
+        let marks_error = marks.is_none().then(|| t("review.marks_load_failed"));
+        let progress: Vec<_> = opened
+            .files
+            .iter()
+            .map(|change| FileProgress::new(change, marks.as_ref()))
+            .collect();
+        let order = pending_order(&progress);
+        self.generation += 1;
+        self.viewing = (!opened.is_head()).then(|| opened.shown_head().to_owned());
+        self.head = Some(head);
+        self.version_error = unavailable;
+        self.state = State::Ready(Box::new(Ready {
+            opened: opened.clone(),
+            tabs,
+            selected,
+            files: HashMap::new(),
+            outside: Vec::new(),
+            selected_outside: None,
+            jump_scroll: HashMap::new(),
+            navigation: HashMap::new(),
+            scroll_anchors,
+            progress,
+            scanning: !order.is_empty(),
+            marks,
+            marks_error,
+            catchup: HashMap::new(),
+            catchup_pending: BTreeSet::new(),
+        }));
+        self.invalidate_comment_targets();
+        if version_changed {
+            self.leave_comment_view(cx);
+            self.invalidate_comment_placement();
+        }
+        self.retry_comment_placement();
+        self.retry_historical_comments();
+        self.read_comments(cx);
+        self.build_timeline(cx);
+        self.classify_hunks(None, cx);
+        self.start_lsp(cx);
+        if let Some(selected) = selected {
+            self.load_file_tab(selected, cx);
+        }
+        if !order.is_empty() {
+            self.scan_progress(opened, order, cx);
+        }
     }
 
     fn scan_progress(&self, opened: Arc<Opened>, order: Vec<usize>, cx: &mut Context<Self>) {
@@ -892,6 +1159,7 @@ impl Review {
         self.clear_all_hover(cx);
         self.mode = mode;
         self.view_generation += 1;
+        self.invalidate_comment_targets();
         let path = self.session.dirs.state.join("diff-mode");
         if let Err(e) = diff_mode::save(&path, mode) {
             eprintln!(
@@ -918,6 +1186,15 @@ impl Review {
 
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if matches!(&self.state, State::Ready(ready)
+            if index < ready.opened.files.len() && ready.active_tab() != Some(TabId::Pr(index)))
+        {
+            self.leave_comment_view(cx);
+        }
+        self.load_file_tab(index, cx);
+    }
+
+    fn load_file_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         self.clear_comparison_feedback(cx);
         self.clear_note(cx);
         self.clear_all_hover(cx);
@@ -996,6 +1273,7 @@ impl Review {
                 if this.generation != generation || this.view_generation != view_generation {
                     return;
                 }
+                let blocks = this.new_diff_blocks(this.mode, true);
                 let State::Ready(ready) = &mut this.state else {
                     return;
                 };
@@ -1099,7 +1377,7 @@ impl Review {
                                             save_viewed(this, unified_viewed(event), cx);
                                         }
                                     });
-                                (DiffView::Unified(view), subscription)
+                                (DiffView::Unified(view, blocks), subscription)
                             }
                             DiffMode::Split => {
                                 let view = cx.new(|cx| {
@@ -1168,7 +1446,7 @@ impl Review {
                                             save_viewed(this, split_viewed(event), cx);
                                         }
                                     });
-                                (DiffView::Split(view), subscription)
+                                (DiffView::Split(view, blocks), subscription)
                             }
                         };
                         FileState::Shown {
@@ -1181,6 +1459,7 @@ impl Review {
                 let path = ready.opened.files[index].path();
                 ready.files.insert(index, state);
                 let active = ready.active_tab() == Some(TabId::Pr(index));
+                this.invalidate_comment_targets();
                 this.prepare_pr_cursor(index, jump_scroll, cx);
                 if active {
                     this.did_open_pr(index);
@@ -1280,8 +1559,8 @@ impl Review {
             .collect()
     }
 
-    /// The selected file's diff, when it is shown (for --capture).
-    #[cfg(feature = "capture")]
+    /// The selected file's diff, when it is shown.
+    #[cfg(any(feature = "capture", test))]
     pub fn shown(&self) -> Option<DiffView> {
         let State::Ready(ready) = &self.state else {
             return None;
@@ -1340,8 +1619,10 @@ impl Review {
                             .flex()
                             .items_center()
                             .gap(px(space::S2))
-                            .child(self.compare_control(cx))
-                            .child(
+                            .children(
+                                (!self.in_comment_section()).then(|| self.compare_control(cx)),
+                            )
+                            .children((!self.in_comment_section()).then(|| {
                                 SegmentedControl::new(
                                     "diff-mode",
                                     t("review.diff_mode"),
@@ -1353,8 +1634,8 @@ impl Review {
                                     if let Some(&mode) = DiffMode::OPTIONS.get(index) {
                                         mode_view.update(cx, |this, cx| this.set_mode(mode, cx));
                                     }
-                                }),
-                            )
+                                })
+                            }))
                             .child(
                                 Button::new("reload", t("review.reload"))
                                     .disabled(self.reloading)
@@ -1473,11 +1754,14 @@ impl Review {
             .child(
                 div()
                     .flex_none()
+                    .flex()
+                    .flex_col()
                     .px(px(space::S4))
                     .py(px(space::S3))
                     .font(mono(weight::REGULAR))
                     .text_size(px(text::MONO_MIN))
-                    .child(total_label(ready.total())),
+                    .child(total_label(ready.total()))
+                    .children(self.comment_progress()),
             )
             .into_any_element()
     }
@@ -1529,6 +1813,9 @@ impl Review {
     }
 
     fn body(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
+        if let Some(section) = self.comment_section(cx) {
+            return section;
+        }
         if let Some(tab) = ready.selected_outside() {
             return tab.view.clone().into_any_element();
         }
@@ -1542,13 +1829,49 @@ impl Review {
                 .child(s)
                 .into_any_element()
         };
-        match ready.selected.and_then(|i| ready.files.get(&i)) {
+        let body = match ready.selected.and_then(|i| ready.files.get(&i)) {
             None if ready.opened.files.is_empty() => note(t("review.no_changes").into()),
             None | Some(FileState::Loading) => note("…".into()),
             Some(FileState::Binary) => note(t("review.binary").into()),
             Some(FileState::Failed(e)) => note(e.clone()),
             Some(FileState::Shown { view, .. }) => self.comparison_body(view, cx),
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2))
+            .children(self.buried_pill(cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .children(self.revealed_thread(cx))
+            .into_any_element()
+    }
+
+    fn update_comment_diff_visibility(&mut self) {
+        let visible = if self.in_comment_section() {
+            self.section_diff_view()
+        } else if let State::Ready(ready) = &self.state
+            && let Some(TabId::Pr(file)) = ready.active_tab()
+            && let Some(FileState::Shown { view, .. }) = ready.files.get(&file)
+        {
+            Some(view)
+        } else {
+            None
+        };
+        let visible = visible.map(|view| Rc::downgrade(view.blocks()));
+        if self
+            .visible_comment_diff
+            .as_ref()
+            .zip(visible.as_ref())
+            .is_some_and(|(previous, current)| previous.ptr_eq(current))
+        {
+            return;
         }
+        let previous = self.visible_comment_diff.as_ref().and_then(Weak::upgrade);
+        if let Some(previous) = previous {
+            previous.borrow_mut().clear_width_observation();
+        }
+        self.visible_comment_diff = visible;
     }
 }
 
@@ -1559,6 +1882,10 @@ fn file_name(path: &str) -> String {
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_comparison(cx);
+        self.sync_comment_placement(cx);
+        self.sync_comment_blocks(window, cx);
+        self.finish_comment_reveal(cx);
+        self.update_comment_diff_visibility();
         let (focus, _) = self.focus.get_or_insert_with(|| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
@@ -1669,7 +1996,9 @@ impl Render for Review {
                                     .gap(px(space::S3))
                                     .p(px(space::S4))
                                     .child(header)
-                                    .child(tabs)
+                                    .children((!self.in_comment_section()).then_some(tabs))
+                                    .children(self.comments_warning(cx))
+                                    .children(self.resolve_warning(cx))
                                     .children(banner.map(|spec| self.banner_element(&spec, cx)))
                                     .child(
                                         div()

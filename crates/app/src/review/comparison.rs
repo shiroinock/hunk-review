@@ -57,6 +57,7 @@ struct Notice {
 #[derive(Clone)]
 struct HistoricalNumbers {
     start: usize,
+    replaced_len: usize,
     old: Vec<Option<u32>>,
 }
 
@@ -85,6 +86,54 @@ pub(super) struct ComparisonFixture {
 }
 
 impl Review {
+    pub(super) fn comparison_is_loading(&self) -> bool {
+        self.comparison.pending.is_some()
+    }
+
+    pub(super) fn selected_comparison_hunk(&self, cx: &App) -> Option<usize> {
+        self.comparison_selection(cx)
+            .map(|selection| selection.hunk)
+    }
+
+    pub(super) fn comment_comparison(&self) -> Option<(usize, &str)> {
+        let (at, _) = self.comparison.painted.as_ref()?;
+        let previous = self.comparison.previous.as_ref()?;
+        (at.generation == self.generation && at.view_generation == self.view_generation)
+            .then_some((at.file, previous.head.as_str()))
+    }
+
+    pub(super) fn comment_historical_row(&self, file: usize, line: u32) -> Option<usize> {
+        let (at, numbers) = self.comparison.painted.as_ref()?;
+        if self.comment_comparison()?.0 != file || at.file != file {
+            return None;
+        }
+        numbers
+            .old
+            .iter()
+            .position(|number| *number == Some(line))
+            .map(|row| numbers.start + row)
+    }
+
+    pub(super) fn comment_base_row(&self, file: usize, row: usize) -> usize {
+        match self.comparison.painted.as_ref() {
+            Some((_, numbers))
+                if self
+                    .comment_comparison()
+                    .is_some_and(|(active, _)| active == file) =>
+            {
+                let end = numbers.start + numbers.replaced_len;
+                if row < numbers.start {
+                    row
+                } else if row >= end {
+                    row - numbers.replaced_len + numbers.old.len()
+                } else {
+                    numbers.start
+                }
+            }
+            _ => row,
+        }
+    }
+
     pub(super) fn compare_control(&self, cx: &Context<Self>) -> impl IntoElement {
         let mut options = vec![(CompareFrom::Last, t("review.compare_last"))];
         if let Some(sha) = &self.pinned {
@@ -119,6 +168,7 @@ impl Review {
             return;
         }
         self.compare_from = mode;
+        self.retry_historical_comments();
         self.clear_comparison_feedback(cx);
         self.sync_comparison(cx);
         cx.notify();
@@ -247,6 +297,9 @@ impl Review {
         self.comparison.unavailable = false;
         self.comparison.request = request.clone();
         let painted = self.comparison.painted.take();
+        if painted.is_some() {
+            self.invalidate_comment_targets();
+        }
         // Replace in one pass if the new result is already available for the same view.
         let same_view = previous.is_some()
             && painted
@@ -350,6 +403,9 @@ impl Review {
         });
         self.comparison.previous = diff;
         self.comparison.unavailable = unavailable;
+        if self.comparison.painted.is_some() {
+            self.invalidate_comment_targets();
+        }
     }
 
     fn redraw_comparison(
@@ -399,15 +455,16 @@ impl Review {
                     .unwrap_or(normal_top)
             })
         };
+        *view.blocks().borrow_mut() = Default::default();
         match &view {
-            DiffView::Unified(view) => view.update(cx, |view, cx| {
+            DiffView::Unified(view, ..) => view.update(cx, |view, cx| {
                 view.set_diff(diff, cx);
                 view.set_viewed(viewed, cx);
                 if let Some((old, new)) = spans {
                     view.set_spans(old, new, cx);
                 }
             }),
-            DiffView::Split(view) => view.update(cx, |view, cx| {
+            DiffView::Split(view, ..) => view.update(cx, |view, cx| {
                 view.set_diff(diff, cx);
                 view.set_viewed(viewed, cx);
                 if let Some((old, new)) = spans {
@@ -611,7 +668,7 @@ impl Review {
             .as_ref()
             .map(|(_, rows)| rows.clone());
         if notice.is_none() && historical.is_none() {
-            return view.element();
+            return view.element(true, cx);
         }
         let p = *cx.palette();
         let diff_view = view.clone();
@@ -620,11 +677,11 @@ impl Review {
         let overlays = canvas(
             move |_, window, cx| {
                 let (scroll, width, pairs) = match &diff_view {
-                    DiffView::Unified(view) => {
+                    DiffView::Unified(view, ..) => {
                         let view = view.read(cx);
                         (&view.scroll, view.number_width(), None)
                     }
-                    DiffView::Split(view) => {
+                    DiffView::Split(view, ..) => {
                         let view = view.read(cx);
                         (&view.scroll, view.number_width(), Some(view.rows()))
                     }
@@ -636,14 +693,19 @@ impl Review {
                 let top = (f32::from(-offset) / ROW).floor().max(0.0) as usize;
                 let visible = (f32::from(bounds.size.height) / ROW).ceil() as usize + 1;
                 let diff = diff_view.diff(cx);
+                let count = pairs.map_or(diff.rows.len(), <[_]>::len);
                 let y = |row| bounds.origin.y + offset + px(ROW * row as f32);
                 let mut numbers = Vec::new();
                 if let Some(numbers_by_row) = &historical {
-                    let count = pairs.map_or(diff.rows.len(), <[_]>::len);
-                    for i in top..(top + visible).min(count) {
+                    let blocks = diff_view.blocks().borrow();
+                    for i in top..top + visible {
+                        let (line, block) = blocks.line_at(i);
+                        if block || line >= count {
+                            continue;
+                        }
                         let row = match pairs {
-                            Some(pairs) => pairs[i].left,
-                            None => Some(i),
+                            Some(pairs) => pairs[line].left,
+                            None => Some(line),
                         };
                         let Some(row) = row else {
                             continue;
@@ -667,7 +729,9 @@ impl Review {
                 let notice = notice.as_ref().and_then(|(hunk, id, message)| {
                     diff.hunks.get(*hunk)?;
                     let start = diff_view.hunk_display_row(*hunk, cx);
-                    Some((start, *id, message))
+                    let blocks = diff_view.blocks().borrow();
+                    let (line, _) = blocks.line_at(start);
+                    Some((blocks.display_row(line + 1), *id, message))
                 });
                 let mut elements = Vec::new();
                 for (i, number, bg) in numbers {
@@ -697,9 +761,31 @@ impl Review {
                     );
                     elements.push(cell);
                 }
-                if let Some((start, id, message)) = notice {
+                if let Some((row, id, message)) = notice {
                     let left = px(GUTTER);
                     let width = (bounds.size.width - left).max(px(0.0));
+                    let bottom = (bounds.size.height - px(ROW)).max(px(0.0));
+                    let position = (y(row) - bounds.origin.y).clamp(px(0.0), bottom);
+                    let blocks = diff_view.blocks().borrow();
+                    let origin = bounds.origin.y + position;
+                    let slot = blocks.slots.partition_point(|slot| y(slot.end) <= origin);
+                    let overlaps = blocks
+                        .slots
+                        .get(slot)
+                        .is_some_and(|slot| y(slot.start) < origin + px(ROW));
+                    let position = if overlaps {
+                        // Clamping at the viewport edge can move the notice back into a block.
+                        (top..(top + visible).min(blocks.display_row(count)))
+                            .filter(|&i| !blocks.line_at(i).1)
+                            .filter(|&i| (px(0.0)..=bottom).contains(&(y(i) - bounds.origin.y)))
+                            .min_by_key(|&i| i.abs_diff(row))
+                            .map(|i| y(i) - bounds.origin.y)
+                    } else {
+                        Some(position)
+                    };
+                    let Some(position) = position else {
+                        return elements;
+                    };
                     let mut strip = div()
                         .id(id)
                         .debug_selector(move || id.into())
@@ -713,10 +799,8 @@ impl Review {
                         .text_size(px(text::SM))
                         .child(div().truncate().child(message.clone()))
                         .into_any_element();
-                    let bottom = (bounds.size.height - px(ROW)).max(px(0.0));
-                    let top = (y(start + 1) - bounds.origin.y).clamp(px(0.0), bottom);
                     strip.prepaint_as_root(
-                        point(bounds.origin.x + left, bounds.origin.y + top),
+                        point(bounds.origin.x + left, bounds.origin.y + position),
                         size(
                             AvailableSpace::Definite(width),
                             AvailableSpace::Definite(px(ROW)),
@@ -742,7 +826,7 @@ impl Review {
             .relative()
             .size_full()
             .overflow_hidden()
-            .child(view.element())
+            .child(view.element(true, cx))
             .child(overlays)
             .into_any_element()
     }
@@ -867,6 +951,7 @@ fn splice_comparison(
     // numbers in the overlay so these rows never index the PR base's colors.
     let numbers = HistoricalNumbers {
         start: historical.start,
+        replaced_len: replaced.len(),
         old: rows.iter_mut().map(|row| row.old.take()).collect(),
     };
     let replaced_len = replaced.len();

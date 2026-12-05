@@ -6,7 +6,7 @@ use std::process::Command;
 
 use hunk_review_core::comments::{
     Comment, CommentAnchor, GhSink, ReviewSink, Side, SinceStatus, Thread, Threads, TimelineRow,
-    place, read, retain_commits, since,
+    place, place_with_anchors, read, retain_commits, since,
 };
 use hunk_review_core::config::Dirs;
 use hunk_review_core::hunk::LineKind;
@@ -71,10 +71,84 @@ fn wire_thread(id: &str, subject: &str, line: Value, nodes: &[Value]) -> Value {
 }
 
 #[test]
+fn resolves_review_threads_with_literal_graphql_arguments() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let executable = root.join("gh");
+    fs::write(
+        &executable,
+        r#"#!/bin/sh
+set -eu
+test "$#" = 8
+test "$1 $2 $3 $4 $5 $7" = "api --hostname example.test graphql -f -f"
+test -z "${GH_HOST+x}${GH_REPO+x}"
+test "$GH_PROMPT_DISABLED" = 1
+case "$6" in
+  *'unresolveReviewThread(input: {threadId: $threadId})'*) response=unresolved ;;
+  *'resolveReviewThread(input: {threadId: $threadId})'*) response=resolved ;;
+  *) exit 2 ;;
+esac
+case "$8" in
+  'threadId=opaque; $(exit 42)') status=0 ;;
+  'threadId=denied') response=denied; status=1 ;;
+  'threadId=malformed') response=malformed; status=0 ;;
+  'threadId=process-failure') printf '%s\n' 'failed ghp_process_token' >&2; exit 3 ;;
+  *) exit 4 ;;
+esac
+while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "${0%/*}/$response"
+exit "$status"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+    for (file, reply) in [
+        (
+            "resolved",
+            json!({"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}),
+        ),
+        (
+            "unresolved",
+            json!({"data":{"unresolveReviewThread":{"thread":{"isResolved":false}}}}),
+        ),
+        (
+            "denied",
+            json!({"errors":[{"message":"Denied ghp_graphql_token"}]}),
+        ),
+        (
+            "malformed",
+            json!({"data":{"resolveReviewThread":{"thread":null}}}),
+        ),
+    ] {
+        fs::write(root.join(file), reply.to_string()).unwrap();
+    }
+    let path = std::env::join_paths([root]).unwrap();
+    let empty = dirs(root).empty();
+    fs::create_dir_all(&empty).unwrap();
+    let runner = Runner::with(Some(&path), &[], empty, None);
+    let gh = Gh::new(&runner, &[]).unwrap();
+    let sink = GhSink {
+        runner: &runner,
+        gh: &gh,
+    };
+    let id = "opaque; $(exit 42)";
+    assert!(sink.resolve(&pr(), id, true).unwrap());
+    assert!(!sink.resolve(&pr(), id, false).unwrap());
+    for (id, expected, secret) in [
+        ("denied", "Denied ghp_", "ghp_graphql_token"),
+        ("process-failure", "failed ghp_", "ghp_process_token"),
+    ] {
+        let error = sink.resolve(&pr(), id, true).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(secret), "{error}");
+    }
+    assert!(sink.resolve(&pr(), "malformed", true).is_err());
+}
+
+#[test]
 fn reads_graphql_pages_and_keeps_root_first() {
     let fixture = Fixture::new();
     let root = fixture._tmp.path();
-    let first = wire_thread(
+    let mut first = wire_thread(
         "LINE",
         "LINE",
         json!(2),
@@ -90,12 +164,16 @@ fn reads_graphql_pages_and_keeps_root_first() {
             ),
         ],
     );
-    let second = wire_thread(
+    first["viewerCanResolve"] = json!(true);
+    first["viewerCanUnresolve"] = json!(false);
+    let mut second = wire_thread(
         "FILE",
         "FILE",
         json!(4),
         &[wire_comment(&fixture.base, 3, Value::Null, Value::Null)],
     );
+    second["viewerCanResolve"] = json!(false);
+    second["viewerCanUnresolve"] = json!(true);
     let third = wire_thread("NO-LINE", "LINE", Value::Null, &[]);
     let unknown = wire_thread("UNKNOWN", "NEW_SUBJECT_TYPE", json!(3), &[]);
     let cursor = "opaque==";
@@ -119,7 +197,7 @@ set -eu
 test -z "${GH_REPO+x}${GH_HOST+x}"
 test "$1 $2 $3 $4 $5" = "api --hostname example.test graphql -f"
 case "$6" in
-  *'reviewThreads(first: 50, after: $cursor)'*'comments(first: 100)'*'replyTo { databaseId }'*) ;;
+  *'reviewThreads(first: 50, after: $cursor)'*'viewerCanResolve viewerCanUnresolve'*'comments(first: 100)'*'replyTo { databaseId }'*) ;;
   *) exit 2 ;;
 esac
 shift 6
@@ -170,6 +248,8 @@ exit "$status"
     let threads = read(&sink, &pr(), &review, &mut HashSet::new()).unwrap();
     assert_eq!(threads.viewer, "viewer");
     let line = &threads.threads[0];
+    assert!(line.can_resolve);
+    assert!(!line.can_unresolve);
     assert_eq!(line.anchor.as_ref().unwrap().start, Some((Side::Left, 1)));
     assert_eq!(line.commit.as_deref(), Some(fixture.head.as_str()));
     assert_eq!(
@@ -182,8 +262,12 @@ exit "$status"
     assert_eq!(line.comments[2].author, None);
     assert_eq!(line.comments[2].reply_to, Some(2));
     assert!(threads.threads[1].resolved);
+    assert!(!threads.threads[1].can_resolve);
+    assert!(threads.threads[1].can_unresolve);
     assert_eq!(threads.threads[1].anchor, None);
     assert_eq!(threads.threads[2].anchor, None);
+    assert!(!threads.threads[2].can_resolve);
+    assert!(!threads.threads[2].can_unresolve);
     assert_eq!(threads.threads[3].id, "UNKNOWN");
     assert_eq!(threads.threads[3].anchor, None);
     let log = fs::read_to_string(log).unwrap();
@@ -225,6 +309,21 @@ fn line_threads_follow_renames_and_only_count_content_changes() {
     let untouched = check(&renamed);
     assert_eq!(untouched.status, SinceStatus::Untouched);
     assert!(untouched.commits.is_empty());
+    assert_eq!(untouched.target_path, b"moved.txt");
+    let file = Thread {
+        anchor: None,
+        ..right.clone()
+    };
+    let file = since(
+        &file,
+        &fixture.timeline(&renamed),
+        &fixture.review(&renamed),
+        &fixture.base,
+    )
+    .unwrap();
+    assert_eq!(file.target_path, b"moved.txt");
+    assert_eq!(file.status, SinceStatus::Untouched);
+    assert!(file.commits.is_empty());
 
     git(&fixture.source, &["mv", "moved.txt", "final.txt"]);
     let renamed_and_changed = fixture.advance(
@@ -236,6 +335,7 @@ fn line_threads_follow_renames_and_only_count_content_changes() {
         fixture.advance("final.txt", "first\nagain\nthird\nfourth\n", "edited again");
     let changed = check(&changed_again);
     assert_eq!(changed.status, SinceStatus::LinesChanged);
+    assert_eq!(changed.target_path, b"final.txt");
     assert_eq!(
         changed
             .commits
@@ -388,6 +488,8 @@ fn thread(commit: &str, side: Side) -> Thread {
         }),
         commit: Some(commit.into()),
         resolved: false,
+        can_resolve: false,
+        can_unresolve: false,
         comments: vec![Comment {
             database_id: Some(10),
             author: Some("author".into()),
@@ -565,6 +667,30 @@ fn left_deletion_tracks_the_position_in_the_original_commit() {
 }
 
 #[test]
+fn since_compares_when_the_viewed_version_predates_the_comment() {
+    let fixture = Fixture::new();
+    let commented = fixture.advance(
+        "file.txt",
+        "first\nanchor\nthird\nfourth\nadded line\n",
+        "add the commented line",
+    );
+    let mut right = thread(&commented, Side::Right);
+    right.anchor.as_mut().unwrap().end = 5;
+    let timeline = fixture.timeline(&commented);
+    let previous = fixture.review(&fixture.head);
+
+    let result = since(&right, &timeline, &previous, &fixture.base).unwrap();
+    assert_eq!(result.status, SinceStatus::CheckByComparing);
+    assert!(result.commits.is_empty());
+    assert_eq!(result.anchor_version.as_deref(), Some(commented.as_str()));
+    assert!(result.fallback.is_none());
+
+    let at_comment = fixture.review(&commented);
+    let result = since(&right, &timeline, &at_comment, &fixture.base).unwrap();
+    assert_eq!(result.status, SinceStatus::Untouched);
+}
+
+#[test]
 fn line_threads_find_the_contiguous_anchor_after_a_rebase() {
     let fixture = Fixture::new();
     let mut right = thread(&fixture.head, Side::Right);
@@ -600,6 +726,7 @@ fn line_threads_find_the_contiguous_anchor_after_a_rebase() {
     let untouched = check(&rebased);
     assert_eq!(untouched.status, SinceStatus::Untouched);
     assert!(untouched.commits.is_empty());
+    assert_eq!(untouched.target_path, b"file.txt");
 
     let changed = fixture.advance(
         "file.txt",
@@ -709,7 +836,7 @@ fn file_thread_on_a_deleted_path_uses_the_old_side() {
     let later = fixture.advance("other.rs", "fn other() {}\n", "unrelated");
     let review = fixture.review(&later);
     let timeline = fixture.timeline(&later);
-    let placed = place(
+    let (placed, anchors) = place_with_anchors(
         &threads(vec![file.clone()]),
         &timeline,
         &review,
@@ -719,6 +846,22 @@ fn file_thread_on_a_deleted_path_uses_the_old_side() {
     .unwrap();
     assert_eq!(placed.threads[0].columns, [true, false]);
     assert!(!placed.threads[0].buried);
+    assert_eq!(
+        anchors
+            .column_matches(&review, &fixture.base, b"old.rs")
+            .unwrap(),
+        [true]
+    );
+    assert_eq!(
+        anchors.column_matches(&review, &later, b"old.rs").unwrap(),
+        [false]
+    );
+    assert_eq!(
+        anchors
+            .column_matches(&review, &later, b"other.rs")
+            .unwrap(),
+        [false]
+    );
     assert_eq!(
         placed.threads[0].anchor_version.as_deref(),
         Some(fixture.base.as_str())
@@ -826,6 +969,7 @@ fn keeps_force_pushed_commits_and_falls_back_for_unavailable_ones() {
     assert!(result.commits.is_empty());
 
     let fallback = since(&missing, &timeline, &review, &fixture.base).unwrap();
+    assert!(fallback.original_missing);
     assert_eq!(fallback.status, SinceStatus::CheckByComparing);
     let fallback = fallback.fallback.unwrap();
     assert_eq!(fallback.right_line, 3);
@@ -856,6 +1000,42 @@ fn keeps_force_pushed_commits_and_falls_back_for_unavailable_ones() {
     .unwrap();
     assert_eq!(result.status, SinceStatus::Untouched);
     assert!(result.commits.is_empty());
+}
+
+#[test]
+fn a_failed_original_probe_still_returns_a_fallback() {
+    let mut fixture = Fixture::new();
+    let timeline = fixture.timeline(&fixture.head);
+    let wrapper = fixture._tmp.path().join("probe-git");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+for arg do
+  if [ "$arg" = '--batch-check=%(objecttype)' ]; then exit 2; fi
+done
+exec git "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    fixture.git.program = wrapper;
+    let unresolved = thread(&"f".repeat(40), Side::Right);
+    let result = since(
+        &unresolved,
+        &timeline,
+        &fixture.review(&fixture.head),
+        &fixture.base,
+    )
+    .unwrap();
+    assert!(!result.original_missing);
+    assert_eq!(result.status, SinceStatus::CheckByComparing);
+    assert!(result.fallback.is_some());
+    let log = fs::read_to_string(dirs(fixture._tmp.path()).log().join("hunk-review.log")).unwrap();
+    assert_eq!(
+        log.matches("Could not check for the commented version")
+            .count(),
+        1
+    );
 }
 
 #[test]

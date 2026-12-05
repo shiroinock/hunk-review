@@ -11,10 +11,10 @@ use crate::i18n::{t, t_args};
 use crate::interdiff::{Review, map_range, map_range_with_deletions, overlaps};
 use crate::pr::{Gh, PrRef, is_oid};
 use crate::proc::{Command, Runner, command_failure, redact};
-use crate::repo::Repo;
+use crate::repo::{Git, Repo};
 use crate::session::{FileView, load_file};
 use crate::space::Commit;
-use crate::timeline::{Timeline, TimelineEntry};
+use crate::timeline::{CommitState, Timeline, TimelineEntry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -55,6 +55,12 @@ pub struct Comment {
     pub reply_to: Option<u64>,
 }
 
+impl Comment {
+    pub fn timestamp(&self) -> Option<chrono::DateTime<chrono::FixedOffset>> {
+        chrono::DateTime::parse_from_rfc3339(&self.created_at).ok()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Thread {
     pub id: String,
@@ -62,11 +68,21 @@ pub struct Thread {
     pub anchor: Option<CommentAnchor>,
     pub commit: Option<String>,
     pub resolved: bool,
+    pub can_resolve: bool,
+    pub can_unresolve: bool,
     /// Root first, then replies in timestamp order.
     pub comments: Vec<Comment>,
 }
 
 impl Thread {
+    pub fn can_toggle_resolution(&self) -> bool {
+        if self.resolved {
+            self.can_unresolve
+        } else {
+            self.can_resolve
+        }
+    }
+
     fn anchor_path(&self) -> &[u8] {
         self.anchor
             .as_ref()
@@ -83,6 +99,7 @@ pub struct Threads {
 
 pub trait ReviewSink {
     fn threads(&self, pr: &PrRef) -> Result<Threads>;
+    fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> Result<bool>;
 }
 
 pub struct GhSink<'a> {
@@ -99,6 +116,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id path diffSide startDiffSide originalLine originalStartLine isResolved subjectType
+          viewerCanResolve viewerCanUnresolve
           comments(first: 100) {
             pageInfo { hasNextPage }
             nodes {
@@ -110,6 +128,18 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
       }
     }
   }
+}
+"#;
+
+const RESOLVE: &str = r#"
+mutation($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } }
+}
+"#;
+
+const UNRESOLVE: &str = r#"
+mutation($threadId: ID!) {
+  unresolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } }
 }
 "#;
 
@@ -147,6 +177,45 @@ impl ReviewSink for GhSink<'_> {
             next = page.next;
         }
         Ok(threads)
+    }
+
+    fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> Result<bool> {
+        let pr = pr.canonical()?;
+        let (query, field) = if resolved {
+            (RESOLVE, "resolveReviewThread")
+        } else {
+            (UNRESOLVE, "unresolveReviewThread")
+        };
+        let command = self.gh.command("gh api graphql").args([
+            "api".into(),
+            "--hostname".into(),
+            pr.host,
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+            "-f".into(),
+            format!("threadId={thread_id}"),
+        ]);
+        let output = self.runner.run_output(&command)?;
+        let parsed = serde_json::from_slice::<serde_json::Value>(&output.stdout);
+        if let Ok(reply) = &parsed
+            && let Some(error) = reply["errors"].as_array().and_then(|errors| errors.first())
+        {
+            let message = error["message"]
+                .as_str()
+                .unwrap_or(t("comments.invalid_reply"));
+            anyhow::bail!("{}", redact(message));
+        }
+        if !output.status.success() {
+            return Err(command_failure(
+                &command.label,
+                output.status,
+                &output.stderr,
+            ));
+        }
+        parsed.context(t("comments.invalid_reply"))?["data"][field]["thread"]["isResolved"]
+            .as_bool()
+            .context(t("comments.invalid_reply"))
     }
 }
 
@@ -247,6 +316,8 @@ struct WireThread {
     original_line: Option<u32>,
     original_start_line: Option<u32>,
     is_resolved: bool,
+    viewer_can_resolve: Option<bool>,
+    viewer_can_unresolve: Option<bool>,
     subject_type: SubjectType,
     comments: Option<Connection<WireComment>>,
 }
@@ -358,6 +429,8 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 anchor,
                 commit,
                 resolved: thread.is_resolved,
+                can_resolve: thread.viewer_can_resolve.unwrap_or_default(),
+                can_unresolve: thread.viewer_can_unresolve.unwrap_or_default(),
                 comments: comments.into_iter().map(Comment::from).collect(),
             })
         })
@@ -453,6 +526,39 @@ pub struct Placement {
 
 type Column<'a> = (&'a str, &'a [u8]);
 
+/// Anchor blobs in thread order, reusable while only the comparison column changes.
+pub struct AnchorBlobs(Vec<Option<(Vec<u8>, String)>>);
+
+impl AnchorBlobs {
+    /// Look up only the newly displayed column. No anchor versions are resolved here.
+    pub fn column_matches(
+        &self,
+        review: &Review<'_>,
+        version: &str,
+        path: &[u8],
+    ) -> Result<Vec<bool>> {
+        let column = (version, path);
+        if !self
+            .0
+            .iter()
+            .flatten()
+            .any(|(anchor_path, _)| anchor_path == path)
+        {
+            return Ok(vec![false; self.0.len()]);
+        }
+        let blobs = blob_ids(review, std::iter::once(column))?;
+        Ok(self
+            .0
+            .iter()
+            .map(|anchor| {
+                anchor.as_ref().is_some_and(|(anchor_path, oid)| {
+                    anchor_path == path && blobs.get(&column) == Some(oid)
+                })
+            })
+            .collect())
+    }
+}
+
 /// Locate threads at the displayed version. Pass the PR base OID from `Opened::info`,
 /// and the actual version and path for each displayed side of the diff.
 pub fn place(
@@ -462,6 +568,17 @@ pub fn place(
     base: &str,
     columns: &[(&str, &[u8])],
 ) -> Result<Placement> {
+    place_with_anchors(threads, timeline, review, base, columns).map(|(placement, _)| placement)
+}
+
+/// Locate threads and retain the anchor blobs for additional columns.
+pub fn place_with_anchors(
+    threads: &Threads,
+    timeline: &Timeline,
+    review: &Review<'_>,
+    base: &str,
+    columns: &[(&str, &[u8])],
+) -> Result<(Placement, AnchorBlobs)> {
     let mut commits = HashMap::new();
     let mut bases = HashMap::new();
     let mut placed = Vec::with_capacity(threads.threads.len());
@@ -477,7 +594,11 @@ pub fn place(
                     });
                     let available = match entry {
                         Some(TimelineEntry::Base { .. }) => true,
-                        Some(TimelineEntry::Commit(commit)) if commit.available => true,
+                        Some(TimelineEntry::Commit(commit))
+                            if commit.state == CommitState::Current && commit.available =>
+                        {
+                            true
+                        }
                         _ => review
                             .repo
                             .rev_parse(review.runner, review.git, oid)
@@ -565,26 +686,38 @@ pub fn place(
                     column.1 == path && anchor.is_some_and(|oid| blobs.get(column) == Some(oid))
                 })
                 .collect();
-            (columns, fallback.map(|(version, _)| version.to_owned()))
+            (
+                columns,
+                fallback.map(|(version, _)| version.to_owned()),
+                anchor.map(|oid| (path.to_vec(), oid.clone())),
+            )
         })
         .collect();
-    for (placed, (columns, fallback)) in placed.iter_mut().zip(visibility) {
-        placed.columns = columns;
-        placed.buried = !placed.columns.contains(&true);
-        if let Some(fallback) = fallback {
-            placed.anchor_version = Some(fallback);
-        }
-    }
+    let anchors = placed
+        .iter_mut()
+        .zip(visibility)
+        .map(|(placed, (columns, fallback, anchor))| {
+            placed.columns = columns;
+            placed.buried = !placed.columns.contains(&true);
+            if let Some(fallback) = fallback {
+                placed.anchor_version = Some(fallback);
+            }
+            anchor
+        })
+        .collect();
     let resolved = threads
         .threads
         .iter()
         .filter(|thread| thread.resolved)
         .count();
-    Ok(Placement {
-        threads: placed,
-        unresolved: threads.threads.len() - resolved,
-        resolved,
-    })
+    Ok((
+        Placement {
+            threads: placed,
+            unresolved: threads.threads.len() - resolved,
+            resolved,
+        },
+        AnchorBlobs(anchors),
+    ))
 }
 
 fn merge_base(review: &Review<'_>, base: &str, commit: &str) -> Option<String> {
@@ -680,24 +813,26 @@ impl SinceStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Since {
     pub anchor_version: Option<String>,
+    /// The path at T after following renames from the comment's commit.
+    pub target_path: Vec<u8>,
     pub commits: Vec<Commit>,
     pub status: SinceStatus,
     pub fallback: Option<Fallback>,
+    /// Git confirmed that the original comment commit is missing locally.
+    pub original_missing: bool,
 }
 
 /// Determine which commits changed the anchored lines between the original version and T.
-/// Use `anchor_version` with `Review::diff_from` to load the full comparison.
+/// Use `anchor_version` and `target_path` with `Review::diff_from_paths` for the comparison.
 pub fn since(
     thread: &Thread,
     timeline: &Timeline,
     review: &Review<'_>,
     base: &str,
 ) -> Result<Since> {
-    let original = thread
-        .commit
-        .as_deref()
-        .filter(|oid| is_oid(oid))
-        .and_then(|commit| review.repo.rev_parse(review.runner, review.git, commit));
+    let commit = thread.commit.as_deref().filter(|oid| is_oid(oid));
+    let original =
+        commit.and_then(|commit| review.repo.rev_parse(review.runner, review.git, commit));
     let left = thread
         .anchor
         .as_ref()
@@ -730,9 +865,11 @@ pub fn since(
     };
     let mut result = Since {
         anchor_version: version.clone(),
+        target_path: path.to_vec(),
         commits: Vec::new(),
         status: SinceStatus::Untouched,
         fallback: None,
+        original_missing: false,
     };
     if version.is_none() || (thread.anchor.is_some() && old_blob.is_none()) {
         let right = new_blob
@@ -742,6 +879,9 @@ pub fn since(
         result.anchor_version = None;
         result.status = SinceStatus::CheckByComparing;
         result.fallback = Some(fallback_rows(thread, &right));
+        result.original_missing = commit
+            .filter(|_| original.is_none())
+            .is_some_and(|commit| original_is_missing(review, commit));
         return Ok(result);
     }
     let (Some(original), Some(version)) = (original.as_deref(), version.as_deref()) else {
@@ -749,19 +889,54 @@ pub fn since(
     };
     let original_blob = original_column.and_then(|column| blobs.get(&column));
     let history = history(review, timeline, original)?;
+    if history.is_none()
+        && is_oid(review.head)
+        && !review.head.eq_ignore_ascii_case(original)
+        && review
+            .repo
+            .contains(review.runner, review.git, review.head, original)
+    {
+        // The viewed version predates the comment, so there are no later changes to report.
+        result.status = SinceStatus::CheckByComparing;
+        return Ok(result);
+    }
     let Some(anchor) = &thread.anchor else {
+        if let Some(history) = history {
+            let mut paths = HashMap::from([(original, path.to_vec())]);
+            for (commit, parent) in &history {
+                let Some(path) = paths.get(parent.as_str()) else {
+                    continue;
+                };
+                let diff = review
+                    .repo
+                    .diff(review.runner, review.git, parent, &commit.sha)?;
+                let current = if let Some(file) = change_at_path(&diff, path) {
+                    if !is_pure_rename(file, path) {
+                        result.commits.push(commit.clone());
+                    }
+                    file.raw.path().to_vec()
+                } else {
+                    path.clone()
+                };
+                paths.insert(commit.sha.as_str(), current);
+            }
+            if let Some(current) = paths.remove(review.head) {
+                result.target_path = current;
+            }
+        }
+        let renamed = (result.target_path != path)
+            .then(|| {
+                blob_ids(
+                    review,
+                    std::iter::once((review.head, result.target_path.as_slice())),
+                )
+            })
+            .transpose()?;
+        let new_blob = renamed.as_ref().map_or(new_blob, |blobs| {
+            blobs.get(&(review.head, result.target_path.as_slice()))
+        });
         if original_blob != new_blob {
             result.status = SinceStatus::LinesChanged;
-        }
-        for (commit, parent) in history.into_iter().flatten() {
-            if review
-                .repo
-                .diff(review.runner, review.git, &parent, &commit.sha)?
-                .iter()
-                .any(|file| file.raw.old_path == path || file.raw.path() == path)
-            {
-                result.commits.push(commit);
-            }
         }
         return Ok(result);
     };
@@ -804,13 +979,16 @@ pub fn since(
                 continue;
             };
             if !file.raw.has_new() {
-                result.commits.push(commit.clone());
+                if !ranges.is_empty() {
+                    result.commits.push(commit.clone());
+                }
                 continue;
             }
-            if file.raw.has_old()
-                && file.raw.new_path != *path
-                && file.raw.old_oid == file.raw.new_oid
-            {
+            if ranges.is_empty() {
+                by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), Vec::new()));
+                continue;
+            }
+            if is_pure_rename(file, path) {
                 by_commit.insert(
                     commit.sha.as_str(),
                     (file.raw.new_path.clone(), ranges.clone()),
@@ -821,6 +999,7 @@ pub fn since(
                 load_file(review.runner, review.git, review.repo, file)?
             else {
                 result.commits.push(commit.clone());
+                by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), Vec::new()));
                 continue;
             };
             let changed = layout.blocks.iter().any(|block| {
@@ -834,9 +1013,10 @@ pub fn since(
                 .iter()
                 .flat_map(|range| map_range(&layout, range))
                 .collect();
-            if !mapped.is_empty() {
-                by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), mapped));
-            }
+            by_commit.insert(commit.sha.as_str(), (file.raw.new_path.clone(), mapped));
+        }
+        if let Some((current, _)) = by_commit.remove(review.head) {
+            result.target_path = current;
         }
         if !result.commits.is_empty() {
             result.status = SinceStatus::LinesChanged;
@@ -864,6 +1044,28 @@ pub fn since(
         }
     }
     Ok(result)
+}
+
+fn original_is_missing(review: &Review<'_>, commit: &str) -> bool {
+    // A batch lookup distinguishes a missing object from a failed git command.
+    let mut env = Git::local_env();
+    env.set.push(("GIT_NO_LAZY_FETCH".into(), "1".into()));
+    let mut command = review
+        .repo
+        .git(review.git, "git cat-file")
+        .env(env)
+        .args(["cat-file", "--batch-check=%(objecttype)"]);
+    command.stdin = Some(format!("{commit}\n").into_bytes());
+    match review.runner.run(&command) {
+        Ok(output) => output == format!("{commit} missing\n").as_bytes(),
+        Err(error) => {
+            review.runner.warn(&redact(&t_args(
+                "comments.original_probe_failed",
+                &[("error", &format_args!("{error:#}"))],
+            )));
+            false
+        }
+    }
 }
 
 fn compare_range(old: &Text, new: &Text, range: Range<u32>) -> SinceStatus {
@@ -912,6 +1114,13 @@ fn nearest_match(
         })
         .flatten()
         .find(|&line| matches(line))
+}
+
+fn is_pure_rename(file: &FileChange, path: &[u8]) -> bool {
+    file.raw.has_old()
+        && file.raw.has_new()
+        && file.raw.new_path != path
+        && file.raw.old_oid == file.raw.new_oid
 }
 
 fn change_at_path<'a>(diff: &'a [FileChange], path: &[u8]) -> Option<&'a FileChange> {
@@ -996,6 +1205,17 @@ pub struct Fallback {
     pub right_line: usize,
 }
 
+impl Fallback {
+    /// The snippet row used to find the corresponding line in T.
+    pub fn reference_index(&self) -> Option<usize> {
+        reference_index(&self.rows)
+    }
+}
+
+fn reference_index(rows: &[FallbackRow]) -> Option<usize> {
+    rows.iter().rposition(|row| row.new.is_some())
+}
+
 pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
     let mut rows = Vec::new();
     let mut new_start = 0;
@@ -1026,7 +1246,7 @@ pub fn fallback_rows(thread: &Thread, t_text: &Text) -> Fallback {
             }
         }
     }
-    let reference = rows.iter().rfind(|row| row.new.is_some());
+    let reference = reference_index(&rows).map(|index| &rows[index]);
     let original = match &thread.anchor {
         Some(anchor) if anchor.side == Side::Left => reference
             .and_then(|row| row.new)
@@ -1105,6 +1325,8 @@ mod tests {
             }),
             commit: None,
             resolved: false,
+            can_resolve: false,
+            can_unresolve: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,
@@ -1130,6 +1352,8 @@ mod tests {
             anchor: None,
             commit: None,
             resolved: false,
+            can_resolve: false,
+            can_unresolve: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,
@@ -1166,6 +1390,8 @@ mod tests {
             }),
             commit: None,
             resolved: false,
+            can_resolve: false,
+            can_unresolve: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,

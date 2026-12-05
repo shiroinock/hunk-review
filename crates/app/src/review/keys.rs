@@ -56,6 +56,7 @@ pub(super) enum Command {
     Move(Motion),
     Definition,
     Back,
+    OpenBuried,
     Hover,
     Mode,
     Compare,
@@ -97,6 +98,7 @@ pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Op
         (Named("space") | Character(" "), _, _) if state.pr => Some(Mark),
         (Character("v"), _, _) => Some(Mode),
         (Character("c"), _, _) if state.pr => Some(Compare),
+        (Character("o"), _, _) if state.pr => Some(OpenBuried),
         (Named("left"), _, _) => Some(Move(Motion::Left)),
         (Named("right"), _, _) => Some(Move(Motion::Right)),
         (Named("up"), _, _) => Some(Move(Motion::Up)),
@@ -330,20 +332,20 @@ impl Pane {
 
     fn selection(&self, cx: &App) -> Option<(Side, Selection)> {
         match self {
-            Self::Diff(DiffView::Unified(view)) => {
+            Self::Diff(DiffView::Unified(view, ..)) => {
                 view.read(cx).selection().map(|s| (Side::Right, s))
             }
-            Self::Diff(DiffView::Split(view)) => view.read(cx).selection(),
+            Self::Diff(DiffView::Split(view, ..)) => view.read(cx).selection(),
             Self::Outside(view) => view.read(cx).selection().map(|s| (Side::Right, s)),
         }
     }
 
     fn select(&self, selection: Option<Selection>, cx: &mut App) {
         match self {
-            Self::Diff(DiffView::Unified(view)) => {
+            Self::Diff(DiffView::Unified(view, ..)) => {
                 view.update(cx, |view, cx| view.select(selection, cx))
             }
-            Self::Diff(DiffView::Split(view)) => view.update(cx, |view, cx| {
+            Self::Diff(DiffView::Split(view, ..)) => view.update(cx, |view, cx| {
                 view.select(selection.map(|s| (Side::Right, s)), cx)
             }),
             Self::Outside(view) => view.update(cx, |view, cx| view.select(selection, cx)),
@@ -359,21 +361,17 @@ impl Pane {
 
     fn drawn_row(&self, row: usize, cx: &App) -> Option<usize> {
         match self {
-            Self::Diff(DiffView::Split(view)) => view
-                .read(cx)
-                .rows()
-                .iter()
-                .position(|pair| pair.right == Some(row)),
-            _ => Some(row),
+            Self::Diff(view) => view.drawn_row(row, cx),
+            Self::Outside(_) => Some(row),
         }
     }
 
     fn scroll_to_line(&self, row: usize, cx: &mut App) {
         match self {
-            Self::Diff(DiffView::Unified(view)) => {
+            Self::Diff(DiffView::Unified(view, ..)) => {
                 view.update(cx, |view, cx| view.scroll_to_line(row, cx))
             }
-            Self::Diff(DiffView::Split(view)) => {
+            Self::Diff(DiffView::Split(view, ..)) => {
                 view.update(cx, |view, cx| view.scroll_to_line(row, cx))
             }
             Self::Outside(view) => view.update(cx, |view, cx| view.scroll_to_line(row, cx)),
@@ -385,7 +383,7 @@ impl Pane {
         let bounds = scroll.base_handle.bounds();
         let y = scroll.base_handle.offset().y + px(ROW * self.drawn_row(row, cx)? as f32);
         let x = match self {
-            Self::Diff(DiffView::Split(_)) => bounds.size.width / 2.0,
+            Self::Diff(DiffView::Split(..)) => bounds.size.width / 2.0,
             _ => px(0.0),
         };
         Some(point(
@@ -555,6 +553,24 @@ impl Review {
     }
 
     pub(super) fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        if matches!(
+            command,
+            Command::Hunk(_)
+                | Command::File(_)
+                | Command::Unviewed
+                | Command::Tab(_)
+                | Command::Version(_)
+        ) {
+            self.cancel_pending_comment_reveal(cx);
+        }
+        if self.in_comment_section() {
+            match command {
+                Command::Back => self.back_from_comment(cx),
+                Command::Tab(direction) => self.navigate(Command::Tab(direction), cx),
+                _ => {}
+            }
+            return;
+        }
         if self.deferred_navigation.take().is_some() {
             cx.notify();
         }
@@ -563,6 +579,7 @@ impl Review {
             Command::Definition => self.definition_at_caret(cx),
             Command::Hover => self.hover_at_caret(cx),
             Command::Back => self.go_back(cx),
+            Command::OpenBuried => self.open_buried(cx),
             Command::Version(direction) => self.step_version(direction, cx),
             Command::Mode => self.set_mode(
                 match self.mode {
@@ -628,14 +645,14 @@ impl Review {
                 if ready.scanning && next.is_none_or(|(next, _)| next != file) {
                     self.defer_navigation(command, cx);
                 } else if let Some((file, hunk)) = next {
-                    self.reveal_hunk(file, hunk, cx);
+                    self.navigate_to_hunk(file, hunk, cx);
                 }
             }
             Command::File(direction) => {
                 if let Some((file, _)) = current
                     && let Some(file) = adjacent(file, ready.opened.files.len(), direction)
                 {
-                    self.reveal_hunk(file, 0, cx);
+                    self.navigate_to_hunk(file, 0, cx);
                 }
             }
             Command::Unviewed => {
@@ -645,7 +662,7 @@ impl Review {
                     (0..ready.progress.len()).map(|i| ready.viewed(i)),
                     current.map(|(file, hunk)| (file, hunk.index())),
                 ) {
-                    self.reveal_hunk(file, hunk, cx);
+                    self.navigate_to_hunk(file, hunk, cx);
                 } else {
                     let note = if ready.progress.iter().any(|file| file.hunks.is_pending()) {
                         BannerSpec::failed()
@@ -705,6 +722,11 @@ impl Review {
     }
 
     pub(super) fn reveal_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
+        self.leave_comment_view(cx);
+        self.navigate_to_hunk(file, hunk, cx);
+    }
+
+    fn navigate_to_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
         let State::Ready(ready) = &mut self.state else {
             return;
         };
