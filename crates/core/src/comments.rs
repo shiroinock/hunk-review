@@ -4,19 +4,19 @@ use std::ops::Range;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::hunk::{Block, FileChange, LineKind, Mode, Text, parse_hunk_header};
 use crate::i18n::{t, t_args};
 use crate::interdiff::{Review, map_range, map_range_with_deletions, overlaps};
 use crate::pr::{Gh, PrRef, is_oid};
-use crate::proc::{Command, Runner, command_failure, redact};
+use crate::proc::{Command, OutputError, Runner, command_failure, redact};
 use crate::repo::{Git, Repo};
 use crate::session::{FileView, load_file};
 use crate::space::Commit;
 use crate::timeline::{CommitState, Timeline, TimelineEntry};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Side {
     Left,
@@ -70,6 +70,7 @@ pub struct Thread {
     pub resolved: bool,
     pub can_resolve: bool,
     pub can_unresolve: bool,
+    pub can_reply: bool,
     /// Root first, then replies in timestamp order.
     pub comments: Vec<Comment>,
 }
@@ -94,11 +95,85 @@ impl Thread {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Threads {
     pub viewer: String,
+    pub author: Option<String>,
+    pub pending_review: bool,
     pub threads: Vec<Thread>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preflight {
+    pub head: String,
+    pub pending_review: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReviewEvent {
+    Comment,
+    Approve,
+    RequestChanges,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareStatus {
+    Descendant,
+    NotDescendant,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewComment {
+    pub path: String,
+    pub side: Side,
+    pub line: u32,
+    pub start: Option<(Side, u32)>,
+    pub body: String,
+}
+
+impl NewComment {
+    pub fn from_anchor(anchor: &CommentAnchor, body: impl Into<String>) -> Self {
+        Self {
+            path: anchor.path.clone(),
+            side: anchor.side,
+            line: anchor.end,
+            start: anchor
+                .start
+                .filter(|start| *start != (anchor.side, anchor.end)),
+            body: body.into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum SendError {
+    Rejected { status: u16, message: String },
+    Unknown { message: String },
+    Other(anyhow::Error),
+}
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Rejected { message, .. } | Self::Unknown { message } => f.write_str(message),
+            Self::Other(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+impl std::error::Error for SendError {}
+
 pub trait ReviewSink {
     fn threads(&self, pr: &PrRef) -> Result<Threads>;
+    fn preflight(&self, pr: &PrRef) -> Result<Preflight>;
+    fn submit(
+        &self,
+        pr: &PrRef,
+        commit: &str,
+        event: ReviewEvent,
+        body: &str,
+        comments: &[NewComment],
+    ) -> Result<(), SendError>;
+    fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> Result<(), SendError>;
+    fn compare(&self, pr: &PrRef, base: &str, head: &str) -> Result<CompareStatus>;
     fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> Result<bool>;
 }
 
@@ -107,25 +182,39 @@ pub struct GhSink<'a> {
     pub gh: &'a Gh,
 }
 
+const PR_FIELDS: &str = "author { login } reviews(states: PENDING, first: 1) { totalCount }";
+
 const QUERY: &str = r#"
 query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
   viewer { login }
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
+      PR_FIELDS
       reviewThreads(first: 50, after: $cursor) {
         pageInfo { hasNextPage endCursor }
         nodes {
           id path diffSide startDiffSide originalLine originalStartLine isResolved subjectType
-          viewerCanResolve viewerCanUnresolve
+          viewerCanResolve viewerCanUnresolve viewerCanReply
           comments(first: 100) {
             pageInfo { hasNextPage }
             nodes {
-              databaseId author { login } body createdAt originalCommit { oid }
-              diffHunk replyTo { databaseId }
+              fullDatabaseId state author { login } body createdAt originalCommit { oid }
+              diffHunk replyTo { fullDatabaseId }
             }
           }
         }
       }
+    }
+  }
+}
+"#;
+
+const PREFLIGHT: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      reviews(states: PENDING, first: 1) { totalCount }
     }
   }
 }
@@ -146,26 +235,14 @@ mutation($threadId: ID!) {
 impl ReviewSink for GhSink<'_> {
     fn threads(&self, pr: &PrRef) -> Result<Threads> {
         let pr = pr.canonical()?;
-        let command = self.gh.command("gh api graphql").args([
-            "api".into(),
-            "--hostname".into(),
-            pr.host,
-            "graphql".into(),
-            "-f".into(),
-            format!("query={QUERY}"),
-            "-f".into(),
-            format!("owner={}", pr.owner),
-            "-f".into(),
-            format!("name={}", pr.repo),
-            "-F".into(),
-            format!("number={}", pr.number),
-        ]);
+        let command = self.graphql(&pr, &QUERY.replace("PR_FIELDS", PR_FIELDS));
         let mut warned = HashSet::new();
         let Page {
             mut threads,
             mut next,
             ..
         } = self.page(&command, &mut warned)?;
+        let command = self.graphql(&pr, &QUERY.replace("PR_FIELDS", ""));
         let mut seen = HashSet::new();
         while let Some(cursor) = next {
             ensure!(seen.insert(cursor.clone()), t("comments.invalid_cursor"));
@@ -173,10 +250,98 @@ impl ReviewSink for GhSink<'_> {
                 &command.clone().arg("-f").arg(format!("cursor={cursor}")),
                 &mut warned,
             )?;
+            threads.pending_review |= page.threads.pending_review;
             threads.threads.extend(page.threads.threads);
             next = page.next;
         }
         Ok(threads)
+    }
+
+    fn preflight(&self, pr: &PrRef) -> Result<Preflight> {
+        let pr = pr.canonical()?;
+        let output = self
+            .runner
+            .run_output_timeout(&self.graphql(&pr, PREFLIGHT), GH_TIMEOUT)
+            .map_err(OutputError::into_inner)?;
+        let response = checked_json("gh api graphql", output)?;
+        ensure!(
+            response["errors"].as_array().is_none_or(Vec::is_empty),
+            redact(&response["errors"].to_string())
+        );
+        let pull = &response["data"]["repository"]["pullRequest"];
+        let head = pull["headRefOid"]
+            .as_str()
+            .filter(|head| is_oid(head))
+            .context(t("comments.invalid_reply"))?;
+        let pending = pull["reviews"]["totalCount"]
+            .as_u64()
+            .context(t("comments.invalid_reply"))?;
+        Ok(Preflight {
+            head: head.to_ascii_lowercase(),
+            pending_review: pending > 0,
+        })
+    }
+
+    fn submit(
+        &self,
+        pr: &PrRef,
+        commit: &str,
+        event: ReviewEvent,
+        body: &str,
+        comments: &[NewComment],
+    ) -> Result<(), SendError> {
+        let comments: Vec<_> = comments
+            .iter()
+            .map(|comment| {
+                let mut value = serde_json::json!({
+                    "path": comment.path,
+                    "side": comment.side,
+                    "line": comment.line,
+                    "body": comment.body,
+                });
+                if let Some((side, line)) = comment
+                    .start
+                    .filter(|start| *start != (comment.side, comment.line))
+                {
+                    value["start_side"] = serde_json::json!(side);
+                    value["start_line"] = serde_json::json!(line);
+                }
+                value
+            })
+            .collect();
+        self.post(
+            pr,
+            "reviews",
+            serde_json::json!({
+                "commit_id": commit, "event": event, "body": body, "comments": comments,
+            }),
+        )
+    }
+
+    fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> Result<(), SendError> {
+        self.post(
+            pr,
+            &format!("comments/{reply_to}/replies"),
+            serde_json::json!({"body": body}),
+        )
+    }
+
+    fn compare(&self, pr: &PrRef, base: &str, head: &str) -> Result<CompareStatus> {
+        let pr = pr.canonical()?;
+        ensure!(is_oid(base) && is_oid(head), t("comments.invalid_commit"));
+        let command = self.api(&pr, "gh api compare").arg(format!(
+            "repos/{}/{}/compare/{base}...{head}",
+            pr.owner, pr.repo
+        ));
+        let output = self
+            .runner
+            .run_output_timeout(&command, GH_TIMEOUT)
+            .map_err(OutputError::into_inner)?;
+        match checked_json(&command.label, output)?["status"].as_str() {
+            Some("ahead" | "identical") => Ok(CompareStatus::Descendant),
+            Some("behind" | "diverged") => Ok(CompareStatus::NotDescendant),
+            _ => anyhow::bail!(t("comments.invalid_reply")),
+        }
     }
 
     fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> Result<bool> {
@@ -220,6 +385,57 @@ impl ReviewSink for GhSink<'_> {
 }
 
 impl GhSink<'_> {
+    fn api(&self, pr: &PrRef, label: &str) -> Command {
+        self.gh.command(label).args(["api", "--hostname", &pr.host])
+    }
+
+    fn graphql(&self, pr: &PrRef, query: &str) -> Command {
+        self.api(pr, "gh api graphql").args([
+            "graphql".into(),
+            "-f".into(),
+            format!("query={query}"),
+            "-f".into(),
+            format!("owner={}", pr.owner),
+            "-f".into(),
+            format!("name={}", pr.repo),
+            "-F".into(),
+            format!("number={}", pr.number),
+        ])
+    }
+
+    fn post(&self, pr: &PrRef, endpoint: &str, input: serde_json::Value) -> Result<(), SendError> {
+        let other = |error: anyhow::Error| {
+            SendError::Other(anyhow::anyhow!("{}", redact(&format!("{error:#}"))))
+        };
+        let pr = pr.canonical().map_err(other)?;
+        let mut command = self
+            .api(&pr, "gh api POST")
+            .args(["-X", "POST"])
+            .arg(format!(
+                "repos/{}/{}/pulls/{}/{endpoint}",
+                pr.owner, pr.repo, pr.number
+            ))
+            .args(["--input", "-"]);
+        command.stdin = Some(serde_json::to_vec(&input).map_err(|error| other(error.into()))?);
+        let output = self
+            .runner
+            .run_output_timeout(&command, GH_TIMEOUT)
+            .map_err(|error| match error {
+                OutputError::BeforeStart(error) => other(error),
+                OutputError::AfterStart(error) => SendError::Unknown {
+                    message: redact(&format!("{error:#}")),
+                },
+            })?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let message = command_failure(&command.label, output.status, &output.stderr).to_string();
+        match http_status(&output.stderr) {
+            Some(status @ 400..=499) => Err(SendError::Rejected { status, message }),
+            _ => Err(SendError::Unknown { message }),
+        }
+    }
+
     fn page(&self, command: &Command, warned: &mut HashSet<String>) -> Result<Page> {
         let output = self.runner.run_output(command)?;
         let parsed = parse_page(&output.stdout);
@@ -250,6 +466,36 @@ impl GhSink<'_> {
     }
 }
 
+const GH_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn checked_json(label: &str, output: std::process::Output) -> Result<serde_json::Value> {
+    if !output.status.success() {
+        return Err(command_failure(label, output.status, &output.stderr));
+    }
+    serde_json::from_slice(&output.stdout).context(t("comments.invalid_reply"))
+}
+
+fn http_status(stderr: &[u8]) -> Option<u16> {
+    let stderr = String::from_utf8_lossy(stderr);
+    let diagnostic = stderr.lines().rev().find_map(|line| {
+        line.strip_prefix("gh: ")
+            .or_else(|| line.starts_with("HTTP ").then_some(line))
+    })?;
+    let status = diagnostic
+        .strip_prefix("HTTP ")
+        .and_then(|text| text.split_ascii_whitespace().next())
+        .or_else(|| {
+            diagnostic
+                .strip_suffix(')')?
+                .rsplit_once(" (HTTP ")
+                .map(|(_, code)| code)
+        })?;
+    let status = status.trim_end_matches(':');
+    (status.len() == 3 && status.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| status.parse().ok())
+        .flatten()
+}
+
 #[derive(Deserialize)]
 struct Login {
     login: String,
@@ -263,13 +509,14 @@ struct OriginalCommit {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Reply {
-    database_id: Option<u64>,
+    full_database_id: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct WireComment {
-    database_id: Option<u64>,
+    full_database_id: Option<String>,
+    state: Option<String>,
     author: Option<Login>,
     body: String,
     created_at: String,
@@ -281,13 +528,15 @@ struct WireComment {
 impl From<WireComment> for Comment {
     fn from(comment: WireComment) -> Self {
         Self {
-            database_id: comment.database_id,
+            database_id: comment.full_database_id.and_then(|id| id.parse().ok()),
             author: comment.author.map(|author| author.login),
             body: comment.body,
             created_at: comment.created_at,
             original_commit: comment.original_commit.map(|commit| commit.oid),
             diff_hunk: comment.diff_hunk,
-            reply_to: comment.reply_to.and_then(|reply| reply.database_id),
+            reply_to: comment
+                .reply_to
+                .and_then(|reply| reply.full_database_id?.parse().ok()),
         }
     }
 }
@@ -318,6 +567,7 @@ struct WireThread {
     is_resolved: bool,
     viewer_can_resolve: Option<bool>,
     viewer_can_unresolve: Option<bool>,
+    viewer_can_reply: Option<bool>,
     subject_type: SubjectType,
     comments: Option<Connection<WireComment>>,
 }
@@ -360,12 +610,25 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct PullRequest {
+        author: Option<Login>,
+        reviews: Option<Reviews>,
         review_threads: Connection<WireThread>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reviews {
+        total_count: u64,
     }
 
     let response: Response = serde_json::from_slice(json).context(t("comments.invalid_reply"))?;
     let data = response.data.context(t("comments.invalid_reply"))?;
-    let Connection { page_info, nodes } = data.repository.pull_request.review_threads;
+    let PullRequest {
+        author,
+        reviews,
+        review_threads,
+    } = data.repository.pull_request;
+    let Connection { page_info, nodes } = review_threads;
+    let mut pending_review = reviews.is_some_and(|reviews| reviews.total_count > 0);
     let next = if page_info.has_next_page {
         Some(
             page_info
@@ -412,9 +675,15 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
             let root = comments
                 .iter()
                 .position(|comment| comment.reply_to.is_none());
+            let pending = |comment: &WireComment| comment.state.as_deref() == Some("PENDING");
+            pending_review |= comments.iter().any(pending);
             if let Some(root) = root {
+                if pending(&comments[root]) {
+                    return None;
+                }
                 comments[..=root].rotate_right(1);
             }
+            comments.retain(|comment| !pending(comment));
             let commit = root
                 .and_then(|_| comments[0].original_commit.as_ref())
                 .map(|commit| commit.oid.as_str())
@@ -431,6 +700,7 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 resolved: thread.is_resolved,
                 can_resolve: thread.viewer_can_resolve.unwrap_or_default(),
                 can_unresolve: thread.viewer_can_unresolve.unwrap_or_default(),
+                can_reply: thread.viewer_can_reply.unwrap_or_default(),
                 comments: comments.into_iter().map(Comment::from).collect(),
             })
         })
@@ -438,6 +708,10 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
     Ok(Page {
         threads: Threads {
             viewer: data.viewer.login,
+            author: author
+                .map(|author| author.login)
+                .filter(|login| !login.eq_ignore_ascii_case("ghost")),
+            pending_review,
             threads,
         },
         next,
@@ -462,11 +736,22 @@ pub fn read(
 /// Keep the set of attempted fetches for the life of the window.
 /// Call in the background: short cache contention is retried for up to two seconds.
 pub fn retain_commits(threads: &Threads, review: &Review<'_>, attempted: &mut HashSet<String>) {
-    let mut commits = threads
-        .threads
-        .iter()
-        .filter_map(|thread| thread.commit.as_deref())
-        .peekable();
+    retain_versions(
+        threads
+            .threads
+            .iter()
+            .filter_map(|thread| thread.commit.as_deref()),
+        review,
+        attempted,
+    );
+}
+
+pub(crate) fn retain_versions<'a>(
+    commits: impl Iterator<Item = &'a str>,
+    review: &Review<'_>,
+    attempted: &mut HashSet<String>,
+) {
+    let mut commits = commits.peekable();
     if commits.peek().is_none() {
         return;
     }
@@ -1327,6 +1612,7 @@ mod tests {
             resolved: false,
             can_resolve: false,
             can_unresolve: false,
+            can_reply: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,
@@ -1354,6 +1640,7 @@ mod tests {
             resolved: false,
             can_resolve: false,
             can_unresolve: false,
+            can_reply: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,
@@ -1392,6 +1679,7 @@ mod tests {
             resolved: false,
             can_resolve: false,
             can_unresolve: false,
+            can_reply: false,
             comments: vec![Comment {
                 database_id: None,
                 author: None,

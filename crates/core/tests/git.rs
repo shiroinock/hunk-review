@@ -1320,6 +1320,74 @@ esac
 }
 
 #[test]
+fn cleanup_reports_and_retires_drafts_without_marks_or_a_worktree() {
+    use hunk_review_core::drafts::{Draft, Drafts};
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let (f, runner, git, repo) = mark_fixture();
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    let old = now - Duration::from_secs(2 * 86_400);
+    let gh = cleanup_gh(
+        &f,
+        r#"
+case "$3" in
+  2) echo '{"state":"OPEN","closedAt":null}' ;;
+  3) echo '{"state":"CLOSED","closedAt":"2025-12-03T00:00:00Z"}' ;;
+  *) echo '{"state":"MERGED","closedAt":"2025-12-02T00:00:00Z"}' ;;
+esac
+"#,
+    );
+    let path = |number| {
+        f.dirs
+            .state
+            .join(format!("drafts/example.com/o/r/pr-{number}.json"))
+    };
+    for number in 1..=5 {
+        let mut drafts = Drafts::load(&f.dirs, &review_pr(number)).unwrap();
+        drafts
+            .add(Draft::reply(42, "reply".into()).unwrap())
+            .unwrap();
+        drafts.save().unwrap();
+        File::open(path(number))
+            .unwrap()
+            .set_modified(if number == 4 { now } else { old })
+            .unwrap();
+    }
+    let lock = Repo::worktree_path(&f.dirs, &review_pr(5)).with_extension("lock");
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
+    let busy = File::create(lock).unwrap();
+    busy.set_modified(old).unwrap();
+    busy.lock().unwrap();
+    let clean = |dry_run| {
+        let mut reports = Vec::new();
+        run(
+            &f.dirs,
+            &Cleanup {
+                unused_days: 0,
+                closed: true,
+            },
+            &runner,
+            &git,
+            Some(&gh),
+            RunOptions { now, dry_run },
+            |path, _| reports.push(path.to_owned()),
+        )
+        .unwrap();
+        reports
+    };
+    let planned = [repo.git_dir.join(head_ref(1)), path(1)];
+    assert_eq!(clean(true), planned);
+    assert!(path(1).exists());
+    assert_eq!(clean(false), planned);
+    assert!(!path(1).exists());
+    assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_none());
+    for number in 2..=5 {
+        assert!(path(number).exists());
+    }
+}
+
+#[test]
 fn cleanup_does_not_scan_a_cache_clone_while_it_is_being_created() {
     use std::fs::{self, File};
     use std::time::SystemTime;

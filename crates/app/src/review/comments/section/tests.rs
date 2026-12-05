@@ -1757,6 +1757,7 @@ fn snippet_aligns_the_last_new_line_before_trailing_deletions() {
         resolved: false,
         can_resolve: false,
         can_unresolve: false,
+        can_reply: false,
         comments: vec![Comment {
             database_id: None,
             author: None,
@@ -3516,6 +3517,7 @@ fn kept_versions_follow_their_earliest_root_comment_time() {
                 resolved: false,
                 can_resolve: false,
                 can_unresolve: false,
+                can_reply: false,
                 comments: vec![Comment {
                     database_id: None,
                     author: None,

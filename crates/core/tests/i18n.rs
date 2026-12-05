@@ -27,9 +27,15 @@ fn configured_locale_and_overrides_apply_to_public_lookups() {
 
     assert_eq!(t("cleanup.closed"), "Closed");
     assert_eq!(t("comments.file"), "file");
-    let summary = |n| t_plural("cleanup.summary", n, &[("marks", &0), ("refs", &2)]);
-    assert_eq!(summary(1), "Cleaned 1 worktree, marks 0, refs 2");
-    assert_eq!(summary(2), "Cleaned 2 worktrees, marks 0, refs 2");
+    let summary = |n| {
+        t_plural(
+            "cleanup.summary",
+            n,
+            &[("marks", &0), ("drafts", &1), ("refs", &2)],
+        )
+    };
+    assert_eq!(summary(1), "Cleaned 1 worktree, marks 0, drafts 1, refs 2");
+    assert_eq!(summary(2), "Cleaned 2 worktrees, marks 0, drafts 1, refs 2");
     init("ja_JP.UTF-8", &dirs);
     init("en", &dirs);
 
@@ -48,7 +54,10 @@ fn configured_locale_and_overrides_apply_to_public_lookups() {
         t_args("proc.timeout", &[("command", &"git")]),
         "git が時間切れ"
     );
-    assert_eq!(summary(1), "掃除 worktree 1 件、印 0 件、ref 2 件");
+    assert_eq!(
+        summary(1),
+        "掃除 worktree 1 件、印 0 件、下書き 1 件、ref 2 件"
+    );
 }
 
 #[test]

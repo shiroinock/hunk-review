@@ -363,7 +363,7 @@ impl Marks {
     }
 }
 
-fn timestamp(time: SystemTime) -> Result<String> {
+pub(crate) fn timestamp(time: SystemTime) -> Result<String> {
     let seconds = time.duration_since(UNIX_EPOCH)?.as_secs();
     let (days, clock) = (seconds / 86_400, seconds % 86_400);
     // The Gregorian calendar repeats every 400 years, even starting with 1970.

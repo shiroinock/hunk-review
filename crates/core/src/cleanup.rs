@@ -1,4 +1,4 @@
-//! 使用中の worktree を守り、古い worktree・印・ref を掃除する。
+//! 使用中の worktree を守り、古い worktree・印・下書き・ref を掃除する。
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io;
@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
 use crate::config::{Cleanup, Dirs};
+use crate::drafts::Drafts;
 use crate::i18n::{t, t_args, t_plural};
 use crate::marks::Marks;
 use crate::pr::{Gh, PrRef, is_oid};
@@ -233,7 +234,7 @@ fn directory_state(root: &Path, path: &Path) -> Result<DirectoryState> {
     Ok(DirectoryState::Present)
 }
 
-fn mark_files(root: &Path, repo: &Path) -> Result<Vec<(PathBuf, PrRef)>> {
+fn state_files(root: &Path, repo: &Path) -> Result<Vec<(PathBuf, PrRef)>> {
     match directory_state(root, repo)? {
         DirectoryState::Present => (),
         DirectoryState::Missing => return Ok(Vec::new()),
@@ -310,6 +311,7 @@ struct Candidate {
     pr: PrRef,
     worktree: Option<PathBuf>,
     mark: Option<PathBuf>,
+    draft: Option<SystemTime>,
     comments: bool,
     modified: Option<SystemTime>,
 }
@@ -332,6 +334,7 @@ fn candidates(
                         pr,
                         worktree: Some(path),
                         mark: None,
+                        draft: None,
                         comments: false,
                     },
                 );
@@ -341,7 +344,7 @@ fn candidates(
     if include_closed {
         let marks_root = Marks::root(cleaner.dirs);
         for repo in repository_dirs(&marks_root)? {
-            for (path, pr) in mark_files(&marks_root, &repo)? {
+            for (path, pr) in state_files(&marks_root, &repo)? {
                 let stamp = modified(&path).unwrap_or(None);
                 if stamp.is_some() {
                     candidates
@@ -351,9 +354,29 @@ fn candidates(
                             pr,
                             worktree: None,
                             mark: Some(path),
+                            draft: None,
                             comments: false,
                             modified: stamp,
                         });
+                }
+            }
+        }
+        let drafts_root = Drafts::root(cleaner.dirs);
+        for repo in repository_dirs(&drafts_root)? {
+            for (path, pr) in state_files(&drafts_root, &repo)? {
+                if let Some(stamp) = modified(&path).unwrap_or(None) {
+                    let candidate =
+                        candidates
+                            .entry((pr.repo_arg(), pr.number))
+                            .or_insert(Candidate {
+                                pr,
+                                worktree: None,
+                                mark: None,
+                                draft: None,
+                                comments: false,
+                                modified: Some(stamp),
+                            });
+                    candidate.draft = Some(stamp);
                 }
             }
         }
@@ -398,6 +421,7 @@ fn candidates(
                         pr,
                         worktree: None,
                         mark: None,
+                        draft: None,
                         comments: true,
                         modified: stamp,
                     },
@@ -415,14 +439,15 @@ fn candidates(
     candidates.sort_by_key(|candidate| {
         (
             candidate.worktree.is_none(),
-            candidate.worktree.is_none() && candidate.mark.is_none(),
+            candidate.worktree.is_none() && candidate.mark.is_none() && candidate.draft.is_none(),
             candidate.modified,
         )
     });
     let first_without_worktree =
         candidates.partition_point(|candidate| candidate.worktree.is_some());
     let without_worktree = &mut candidates[first_without_worktree..];
-    let first_comment_only = without_worktree.partition_point(|candidate| candidate.mark.is_some());
+    let first_comment_only = without_worktree
+        .partition_point(|candidate| candidate.mark.is_some() || candidate.draft.is_some());
     let (mark_only, comment_only) = without_worktree.split_at_mut(first_comment_only);
     let day = now
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -465,6 +490,7 @@ pub fn run(
         queries: 0,
         removed_worktrees: 0,
         removed_marks: 0,
+        removed_drafts: 0,
         removed_refs: 0,
     };
     let mut error = None;
@@ -500,6 +526,7 @@ pub fn run(
             cleaner.removed_worktrees as u64,
             &[
                 ("marks", &cleaner.removed_marks),
+                ("drafts", &cleaner.removed_drafts),
                 ("refs", &cleaner.removed_refs),
             ],
         ));
@@ -545,6 +572,7 @@ struct Cleaner<'a> {
     queries: usize,
     removed_worktrees: usize,
     removed_marks: usize,
+    removed_drafts: usize,
     removed_refs: usize,
 }
 
@@ -618,7 +646,10 @@ impl Cleaner<'_> {
             && age.as_secs() / DAY.as_secs() >= self.settings.unused_days;
         let closed = if self.settings.closed
             && (worktree.is_none() || age >= DAY)
-            && ((!created && lock_stamp.is_some()) || mark.is_some() || candidate.comments)
+            && ((!created && lock_stamp.is_some())
+                || mark.is_some()
+                || candidate.draft.is_some()
+                || candidate.comments)
             && self.queries < MAX_STATE_QUERIES
             && let Some(gh) = self.gh
         {
@@ -755,7 +786,7 @@ impl Cleaner<'_> {
         let root = Marks::root(self.dirs);
         let path = Marks::path(self.dirs, pr);
         let mut heads = HashSet::new();
-        for (path, pr) in mark_files(&root, path.parent().unwrap())? {
+        for (path, pr) in state_files(&root, path.parent().unwrap())? {
             if modified(&path)?.is_some() {
                 heads.extend(Marks::load(self.dirs, &pr)?.heads().map(str::to_owned));
             }
@@ -831,6 +862,21 @@ impl Cleaner<'_> {
     ) -> Result<()> {
         let pr = &candidate.pr;
         let mark = Marks::path(self.dirs, pr);
+        let draft = Drafts::path(self.dirs, pr);
+        let draft_stamp = if matches!(
+            directory_state(&Drafts::root(self.dirs), draft.parent().unwrap())?,
+            DirectoryState::Present
+        ) {
+            modified(&draft)?
+        } else {
+            None
+        };
+        if draft_stamp.is_some_and(|stamp| {
+            self.now.duration_since(stamp).unwrap_or_default() < DAY
+                || candidate.draft != Some(stamp)
+        }) {
+            return Ok(());
+        }
         if self.marked_heads(pr).is_err() {
             self.runner.warn(t("cleanup.defer_closed"));
             return Ok(());
@@ -865,6 +911,13 @@ impl Cleaner<'_> {
             if candidate.worktree.is_none() {
                 self.remove_head_ref(pr, git_dir, report)?;
             }
+        }
+        if draft_stamp.is_some() {
+            if !self.dry_run {
+                fs::remove_file(&draft)?;
+                self.removed_drafts += 1;
+            }
+            report(&draft, t("cleanup.expired"));
         }
         for path in [mark.as_path(), mark_lock.as_path(), worktree_lock] {
             if modified(path)?.is_some() {

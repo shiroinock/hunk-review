@@ -305,6 +305,7 @@ mod tests {
             resolved: false,
             can_resolve: true,
             can_unresolve: true,
+            can_reply: false,
             comments: vec![Comment {
                 database_id: Some(1),
                 author: None,
