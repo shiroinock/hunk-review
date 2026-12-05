@@ -102,7 +102,10 @@ Linux では `⌃` は `Ctrl`。
 | `⌃-` | 定義へ飛ぶ前のタブと行へ戻る |
 | `v` | 1列と左右の表示を切り替える |
 | `o` | 描けない(`buried`)コメントの、書いた版 → いまの版の断面を開く。`⌃-` で戻る |
-| `Esc` | hover と操作結果の帯を消す |
+| `a` | 選んだ行、キャレットの行、いまの hunk の順に付け先を選んでコメントを書く |
+| `⌘Enter`（Linux は `Ctrl+Enter`） | コメントを下書きに追加する、または送信の確認でレビューを送る |
+| `Tab` / `Shift+Tab`、`Enter` | ボタンを前後に渡り、フォーカス中のボタンを押す |
+| `Esc` | 入力を取り消す。入力欄がなければ hover と操作結果の帯を消す |
 | `⌃Tab` / `⌃⇧Tab` | 左の一覧の順で、開いているタブを前後に切り替える |
 | `⌃W` | PR 外のタブを閉じる |
 
@@ -146,6 +149,8 @@ nix develop -c cargo run -p hunk-review --features capture -- owner/repo#123 --c
 
 `--capture-thread 0` を添えると、Threads の先頭（0 始まり）のスレッドを差分内または Since comment で開き、通常の PNG に加えて `01-thread-0-*.png` を書き出す。
 
+`--capture-compose 0:1` を添えると、0 番目のファイルの 1 番目の hunk で入力欄を開き、入力欄と送信の確認を追加で撮る。
+
 ## 要件
 
 GitHub の Pull Request を、手元で自分がレビューするための軽量なデスクトップアプリの要件。
@@ -181,7 +186,8 @@ GitHub の Web 画面や既存のエディタの PR レビュー機能では、�
 
 #### コメント
 
-- レビューしながら、PR の行にコメントを付けられる（GitHub に書き込む）
+- 差分の行を選んで溝の `+` か `a` で書く。入力欄の Add to draft（macOS は `⌘Enter`、Linux は `Ctrl+Enter`）で手元に保存する。スレッドの Reply からも返信を下書きに追加できる。書いた版で Edit・Delete を使える。
+- ヘッダーの Draft に全版の下書き数が出る。Send を開いて Comment・Approve・Request changes を選び、必要なまとめを書いて Send を押す。送れない下書きは確かめの段から削除できる。GitHub に自分の未送信レビューがある間は、先に GitHub で送るか削除する。
 - GitHub への読み書きは `gh` コマンドに任せる
 - 送れたか分からない失敗（`Unknown`）では下書きが残る。GitHub で届いたかを確かめてから送り直す。すでに届いていた場合は二重に届く。
 - GitHub Enterprise Server では、GraphQL のレビューコメントに `fullDatabaseId` がある版が必要。

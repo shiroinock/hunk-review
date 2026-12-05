@@ -341,6 +341,413 @@ fn click(cx: &mut VisualTestContext, review: &gpui::Entity<Review>, selector: &'
     wait_for_review(cx, review);
 }
 
+fn writing_window<'a>(
+    cx: &'a mut TestAppContext,
+    fixture: &Fixture,
+) -> (gpui::Entity<Review>, &'a mut VisualTestContext) {
+    set_test_locale("en");
+    cx.update(|cx| {
+        cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper)));
+        lievre_gpui::ui::textarea::init(cx);
+    });
+    cx.add_window_view(|_, cx| {
+        let mut review = fixture.review(cx);
+        review.load_drafts();
+        review
+    })
+}
+
+fn click_gutter_comment(cx: &mut VisualTestContext, review: &gpui::Entity<Review>) {
+    let click = cx.update(|_, cx| {
+        let view = review.read(cx).shown().unwrap();
+        let scroll = view.scroll(cx).0.borrow().base_handle.clone();
+        let bounds = scroll.bounds();
+        let row = view.hunk_display_row(0, cx);
+        point(
+            bounds.origin.x + px(36.),
+            bounds.origin.y + scroll.offset().y + px((row as f32 + 0.5) * ROW),
+        )
+    });
+    cx.simulate_click(click, Default::default());
+    draw(cx);
+}
+
+fn submit_textarea(cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    });
+    draw(cx);
+}
+
+#[gpui::test]
+fn compose_gutter_a_discard_refresh_and_save(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_second_file();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| review.update(cx, |this, cx| this.set_cursor(TabId::Pr(0), None, cx)));
+    click_gutter_comment(cx, &review);
+    assert!(cx.debug_bounds("comment-composer").is_some());
+    let composer_rows = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let view = review.read(cx).shown().unwrap();
+            let blocks = view.blocks().borrow();
+            let block = blocks
+                .slots
+                .iter()
+                .find(|slot| slot.id == "comment-composer".into())
+                .unwrap();
+            block.end - block.start
+        })
+    };
+    let initial_rows = composer_rows(cx);
+    cx.simulate_input("draft-body");
+    cx.simulate_keystrokes("space enter enter enter enter");
+    draw(cx);
+    assert!(composer_rows(cx) > initial_rows);
+    cx.update(|_, cx| {
+        review.update(cx, |this, cx| {
+            this.read_comments(cx);
+            this.open_file(1, cx);
+        })
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("discard-panel").is_some());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("discard-panel").is_none());
+    assert!(cx.debug_bounds("comment-composer").is_some());
+    submit_textarea(cx);
+    let drafts =
+        hunk_review_core::drafts::Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    assert_eq!(drafts.count(), 1);
+    assert!(
+        matches!(drafts.iter().next(), Some(hunk_review_core::drafts::Draft::Comment {
+        commit, anchor, body, ..
+    }) if commit == &fixture.head && anchor.path == "file.txt" && anchor.end == 2 && body.trim_end() == "draft-body"),
+        "{drafts:?}"
+    );
+    assert!(cx.debug_bounds("draft-panel").is_some());
+    cx.update(|_, cx| {
+        review.update(cx, |this, cx| {
+            this.set_cursor(
+                TabId::Pr(0),
+                Some(lievre_gpui::core::code::Position::new(1, 0)),
+                cx,
+            );
+            assert_eq!(this.drafts().count(), 1);
+        })
+    });
+    cx.simulate_keystrokes("a");
+    draw(cx);
+    assert!(cx.debug_bounds("comment-composer").is_some());
+    cx.simulate_input("second body");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("discard-panel").is_some());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("comment-composer").is_none());
+    cx.update(|_, cx| review.update(cx, |this, cx| this.view_version(&fixture.commented, cx)));
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("draft-panel").is_none());
+    cx.update(|_, cx| assert_eq!(review.read(cx).drafts().count(), 1));
+}
+
+fn write_send_sink(fixture: &Fixture, head: &str, pending: bool, result: &str) {
+    let root = &fixture.temp.0;
+    let preflight = format!(
+        r#"{{"data":{{"repository":{{"pullRequest":{{"headRefOid":"{head}","reviews":{{"totalCount":{count}}}}}}}}}}}"#,
+        count = u8::from(pending)
+    );
+    fs::write(root.join("preflight.json"), preflight + "\n").unwrap();
+    fs::write(root.join("send-result"), format!("{result}\n")).unwrap();
+    fs::write(
+        root.join("bin/gh"),
+        r#"#!/bin/sh
+set -eu
+root=${0%/*}/..
+case "$4" in
+  graphql)
+    case "$6" in
+      *'reviewThreads(first: 50, after: $cursor)'*)
+        printf '%s\n' read >> "$root/reads"
+        file=comments.json ;;
+      *headRefOid*) file=preflight.json ;;
+      *) exit 2 ;;
+    esac
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$root/$file"
+    ;;
+  -X)
+    test "$5" = POST
+    while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done >> "$root/posts"
+    IFS= read -r result < "$root/send-result"
+    case "$result" in
+      ok) printf '{}\n' ;;
+      rejected) printf 'gh: rejected (HTTP 422)\n' >&2; exit 1 ;;
+      unknown) printf 'lost response\n' >&2; exit 1 ;;
+      *) exit 2 ;;
+    esac ;;
+  repos/*/compare/*) printf '{"status":"diverged"}\n' ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+}
+
+#[gpui::test]
+fn confirmation_guards_and_send_results_refresh_comments(cx: &mut TestAppContext) {
+    for (head_changed, pending, result, save_failure, expected) in [
+        (false, true, "ok", false, "comments.pending"),
+        (true, false, "ok", false, "comments.head_moved"),
+        (false, false, "rejected", false, "comments.send_failed"),
+        (false, false, "unknown", false, "comments.send_unknown"),
+        (false, false, "ok", true, "comments.send_save"),
+        (false, false, "ok", false, "comments.sent"),
+    ] {
+        let fixture = Fixture::new();
+        let moved = "1".repeat(40);
+        write_send_sink(
+            &fixture,
+            if head_changed { &moved } else { &fixture.head },
+            pending,
+            result,
+        );
+        let (review, cx) = writing_window(cx, &fixture);
+        cx.update(|_, cx| {
+            review.update(cx, |this, cx| {
+                this.cancel_comment_read();
+                this.comments.threads = None;
+                assert!(!this.send_available());
+                this.read_comments(cx);
+            })
+        });
+        wait_for_review(cx, &review);
+        click_gutter_comment(cx, &review);
+        cx.simulate_input("send this");
+        submit_textarea(cx);
+        cx.update(|_, cx| {
+            review.update(cx, |this, _| {
+                assert_eq!(this.drafts().count(), 1);
+                let mut threads = (**this.comments.threads.as_ref().unwrap()).clone();
+                threads.pending_review = true;
+                this.comments.threads = Some(Arc::new(threads.clone()));
+                assert!(!this.send_available());
+                threads.pending_review = false;
+                this.comments.threads = Some(Arc::new(threads));
+                this.comments.read_failed = true;
+                assert!(!this.send_available());
+                this.comments.read_failed = false;
+                assert!(this.send_available());
+            })
+        });
+        click(cx, &review, "send-review-control");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cx.update(|_, cx| review.read(cx).sendable(cx).is_some()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+            draw(cx);
+        }
+        assert_eq!(
+            cx.update(|_, cx| review.read(cx).sendable(cx).unwrap().0),
+            1
+        );
+        cx.update(|_, cx| {
+            review.update(cx, |this, cx| {
+                let threads = Arc::make_mut(this.comments.threads.as_mut().unwrap());
+                threads.author = Some(threads.viewer.clone());
+                cx.notify();
+            })
+        });
+        draw(cx);
+        click(cx, &review, "review-approve");
+        click(cx, &review, "review-request-changes");
+        cx.update(|_, cx| {
+            review.update(cx, |this, cx| {
+                assert_eq!(
+                    this.comments.writing.send.as_ref().unwrap().event,
+                    hunk_review_core::comments::ReviewEvent::Comment
+                );
+                Arc::make_mut(this.comments.threads.as_mut().unwrap()).author = None;
+                cx.notify();
+            })
+        });
+        draw(cx);
+        click(cx, &review, "review-request-changes");
+        click(cx, &review, "submit-review-control");
+        assert!(!fixture.temp.0.join("posts").exists());
+        click(cx, &review, "review-comment");
+        if save_failure {
+            let path = fixture
+                .session
+                .dirs
+                .state
+                .join("drafts/example.test/o/r/pr-1.json");
+            fs::remove_file(&path).unwrap();
+            fs::create_dir(path).unwrap();
+        }
+        let generation = cx.update(|_, cx| review.read(cx).comments.read_generation);
+        click(cx, &review, "submit-review-control");
+        while cx.update(|_, cx| review.read(cx).comments.writing.send_task.is_some()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+            draw(cx);
+        }
+        wait_for_review(cx, &review);
+        cx.update(|_, cx| {
+            let this = review.read(cx);
+            let notice = this.comments.writing.notice.as_ref().unwrap();
+            assert_eq!(notice.0, expected);
+            assert_eq!(notice.1.is_some(), result == "rejected");
+            assert!(this.comments.read_generation > generation);
+            assert_eq!(
+                this.drafts().count(),
+                usize::from(!matches!(expected, "comments.sent" | "comments.send_save"))
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn reply_drafts_tab_activation_space_and_close_guard(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("comment-reply-control").is_none());
+    cx.update(|_, cx| {
+        review.update(cx, |this, cx| {
+            let mut threads = (**this.comments.threads.as_ref().unwrap()).clone();
+            let visible = threads
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == "visible")
+                .unwrap();
+            visible.can_reply = true;
+            visible.comments[0].database_id = Some(1);
+            this.update_comment_threads(threads, cx);
+            this.set_cursor(
+                TabId::Pr(0),
+                Some(lievre_gpui::core::code::Position::new(1, 0)),
+                cx,
+            );
+        })
+    });
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-reply-control");
+    assert!(cx.debug_bounds("comment-composer").is_some());
+    cx.simulate_input("reply-body");
+    assert!(!cx.simulate_close());
+    draw(cx);
+    assert!(cx.debug_bounds("discard-panel").is_some());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    let focus = cx.update(|window, cx| window.focused(cx).unwrap());
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert!(!cx.update(|window, _| focus.is_focused(window)));
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert!(cx.update(|window, _| focus.is_focused(window)));
+    cx.simulate_keystrokes("tab space");
+    draw(cx);
+    cx.update(|_, cx| {
+        let this = review.read(cx);
+        assert_eq!(this.drafts().count(), 0);
+        let State::Ready(ready) = &this.state else {
+            panic!("review not ready")
+        };
+        assert!(ready.viewed(0)[0]);
+    });
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    draw(cx);
+    let drafts =
+        hunk_review_core::drafts::Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    assert!(
+        matches!(drafts.iter().next(), Some(hunk_review_core::drafts::Draft::Reply {
+        reply_to: 1, body, ..
+    }) if body == "reply-body"),
+        "{drafts:?}"
+    );
+}
+
+#[gpui::test]
+fn gone_draft_renders_on_kept_version_and_stays_unsendable(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::Draft;
+    use hunk_review_core::timeline::{Commit, CommitState, TimelineEntry};
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    let gone = cx.update(|_, cx| {
+        review.update(cx, |this, cx| {
+            let gone = this
+                .threads()
+                .iter()
+                .find(|thread| thread.id == "kept")
+                .unwrap()
+                .commit
+                .clone()
+                .unwrap();
+            let drafts = this.comments.writing.drafts.as_mut().unwrap();
+            drafts
+                .add(
+                    Draft::comment(
+                        gone.clone(),
+                        CommentAnchor {
+                            path: "file.txt".into(),
+                            start: None,
+                            side: Side::Right,
+                            end: 2,
+                        },
+                        "gone-body".into(),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            drafts.save().unwrap();
+            let mut entries = this.timeline_entries().unwrap().to_vec();
+            entries.push(TimelineEntry::Commit(Commit {
+                sha: gone.clone(),
+                subject: "kept".into(),
+                state: CommitState::Gone,
+                viewed: 1,
+                available: true,
+                rebased_onto_main: false,
+            }));
+            this.comparison.fixture.entries = Some(entries);
+            cx.notify();
+            gone
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("draft-panel").is_none());
+    cx.update(|_, cx| review.update(cx, |this, cx| this.view_version(&gone, cx)));
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("draft-panel").is_some());
+    cx.update(|_, cx| review.update(cx, |this, cx| this.start_line_comment(Some(0), cx)));
+    draw(cx);
+    assert!(cx.debug_bounds("comment-composer").is_none());
+    click(cx, &review, "send-review-control");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cx.update(|_, cx| review.read(cx).sendable(cx).is_some()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+        draw(cx);
+    }
+    assert_eq!(
+        cx.update(|_, cx| review.read(cx).sendable(cx).unwrap().0),
+        0
+    );
+    assert!(cx.debug_bounds("send-confirmation").is_some());
+}
+
 #[gpui::test]
 fn comments_timeline_threads_and_sections(cx: &mut TestAppContext) {
     set_test_locale("en");
@@ -1863,6 +2270,7 @@ fn section_reveals_the_block_for_an_anchor_taller_than_the_viewport(cx: &mut Tes
                     LoadedView::Diff {
                         version: fixture.commented.clone(),
                         diff,
+                        pr_diff: None,
                     },
                     History {
                         status: SinceStatus::Untouched,

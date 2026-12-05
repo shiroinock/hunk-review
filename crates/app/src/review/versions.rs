@@ -286,6 +286,14 @@ impl Review {
         if self.reloading || self.pending_version.as_deref() == Some(sha) {
             return;
         }
+        let requested = sha.to_owned();
+        if !self.guard_write(
+            format!("version-{sha}"),
+            move |this, cx| this.view_version(&requested, cx),
+            cx,
+        ) {
+            return;
+        }
         let State::Ready(ready) = &self.state else {
             return;
         };

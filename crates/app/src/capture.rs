@@ -16,6 +16,7 @@ pub struct Options {
     pub dir: PathBuf,
     pub marks: Vec<(usize, usize)>,
     pub thread: Option<usize>,
+    pub compose: Option<(usize, usize)>,
 }
 
 #[cfg(not(feature = "capture"))]
@@ -28,6 +29,11 @@ pub fn parse_mark(value: &str) -> Result<(usize, usize), String> {
         Some((file.parse().ok()?, hunk.parse().ok()?))
     };
     parse().ok_or_else(|| t_args("capture.invalid_mark", &[("value", &value)]))
+}
+
+#[cfg(feature = "capture")]
+pub fn parse_compose(value: &str) -> Result<(usize, usize), String> {
+    parse_mark(value).map_err(|_| t_args("capture.invalid_compose", &[("value", &value)]))
 }
 
 #[cfg(any(feature = "capture", test))]
@@ -73,7 +79,12 @@ fn mark_error(error: &str, file: usize, hunk: usize) -> String {
 
 #[cfg(feature = "capture")]
 pub fn run(
-    Options { dir, marks, thread }: Options,
+    Options {
+        dir,
+        marks,
+        thread,
+        compose,
+    }: Options,
     session: Arc<Context>,
     pr: PrRef,
     cx: &mut App,
@@ -242,6 +253,43 @@ pub fn run(
                 crate::lsp_worker::shutdown_all();
                 std::process::exit(2);
             }
+        }
+        if let Some((file, hunk)) = compose {
+            let opened = cx.update(|cx| {
+                let Ok(review) = handle.entity(cx) else {
+                    return false;
+                };
+                let counts = review.read(cx).capture_hunk_counts();
+                if validate_marks(&[(file, hunk)], &counts, None).is_err() {
+                    return false;
+                }
+                review.update(cx, |this, cx| this.open_file(file, cx));
+                true
+            });
+            let composed = opened
+                && wait_for_view(cx, Review::capture_file_settled).await
+                && cx.update(|cx| {
+                    handle.entity(cx).is_ok_and(|review| {
+                        review.update(cx, |this, cx| this.capture_compose(hunk, cx))
+                    })
+                });
+            if composed {
+                cx.update(|cx| {
+                    shot_both(&format!("{file:02}-compose-{hunk}"), cx);
+                    if let Ok(review) = handle.entity(cx) {
+                        review.update(cx, |this, cx| {
+                            this.capture_cancel_compose(cx);
+                            this.capture_open_send(cx);
+                        });
+                    }
+                });
+            }
+            if !composed || !wait_for_view(cx, Review::capture_send_ready).await {
+                eprintln!("{}", t("capture.compose_unavailable"));
+                crate::lsp_worker::shutdown_all();
+                std::process::exit(2);
+            }
+            cx.update(|cx| shot_both("send-confirmation", cx));
         }
         cx.update(|cx| {
             if let Ok(review) = handle.entity(cx) {

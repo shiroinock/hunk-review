@@ -57,6 +57,7 @@ pub(super) enum Command {
     Definition,
     Back,
     OpenBuried,
+    Comment,
     Hover,
     Mode,
     Compare,
@@ -99,6 +100,7 @@ pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Op
         (Character("v"), _, _) => Some(Mode),
         (Character("c"), _, _) if state.pr => Some(Compare),
         (Character("o"), _, _) if state.pr => Some(OpenBuried),
+        (Character("a"), _, _) if state.pr => Some(Comment),
         (Named("left"), _, _) => Some(Move(Motion::Left)),
         (Named("right"), _, _) => Some(Move(Motion::Right)),
         (Named("up"), _, _) => Some(Move(Motion::Up)),
@@ -555,6 +557,16 @@ impl Review {
     pub(super) fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
         if matches!(
             command,
+            Command::File(_) | Command::Tab(_) | Command::Close | Command::Back | Command::Unviewed
+        ) && !self.guard_write(
+            format!("key-{command:?}"),
+            move |this, cx| this.run_command(command, cx),
+            cx,
+        ) {
+            return;
+        }
+        if matches!(
+            command,
             Command::Hunk(_)
                 | Command::File(_)
                 | Command::Unviewed
@@ -566,6 +578,7 @@ impl Review {
         if self.in_comment_section() {
             match command {
                 Command::Back => self.back_from_comment(cx),
+                Command::Comment => self.start_line_comment(None, cx),
                 Command::Tab(direction) => self.navigate(Command::Tab(direction), cx),
                 _ => {}
             }
@@ -580,6 +593,7 @@ impl Review {
             Command::Hover => self.hover_at_caret(cx),
             Command::Back => self.go_back(cx),
             Command::OpenBuried => self.open_buried(cx),
+            Command::Comment => self.start_line_comment(None, cx),
             Command::Version(direction) => self.step_version(direction, cx),
             Command::Mode => self.set_mode(
                 match self.mode {
@@ -611,6 +625,15 @@ impl Review {
 
     pub(super) fn comparison_hunk(&self, ready: &Ready, file: usize, cx: &App) -> usize {
         self.current_hunk(ready, file, cx).index().unwrap_or(0)
+    }
+
+    pub(super) fn comment_current_hunk(
+        &self,
+        ready: &Ready,
+        file: usize,
+        cx: &App,
+    ) -> Option<usize> {
+        self.current_hunk(ready, file, cx).index()
     }
 
     fn navigate(&mut self, command: Command, cx: &mut Context<Self>) {
@@ -722,18 +745,38 @@ impl Review {
     }
 
     pub(super) fn reveal_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
+        if !self.guard_write(
+            format!("reveal-hunk-{file}-{hunk}"),
+            move |this, cx| this.reveal_hunk(file, hunk, cx),
+            cx,
+        ) {
+            return;
+        }
         self.leave_comment_view(cx);
         self.navigate_to_hunk(file, hunk, cx);
     }
 
     fn navigate_to_hunk(&mut self, file: usize, hunk: usize, cx: &mut Context<Self>) {
+        if matches!(&self.state, State::Ready(ready) if ready.active_tab() != Some(TabId::Pr(file)))
+            && !self.guard_write(
+                format!("navigate-hunk-{file}-{hunk}"),
+                move |this, cx| this.navigate_to_hunk(file, hunk, cx),
+                cx,
+            )
+        {
+            return;
+        }
         let State::Ready(ready) = &mut self.state else {
             return;
         };
         let nav = ready.navigation.entry(file).or_default();
         nav.hunk = Some(hunk);
         nav.reveal = true;
-        self.open_file(file, cx);
+        if ready.active_tab() == Some(TabId::Pr(file)) {
+            self.load_file_tab(file, cx);
+        } else {
+            self.open_file(file, cx);
+        }
     }
 
     pub(super) fn prepare_pr_cursor(

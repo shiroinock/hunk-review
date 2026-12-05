@@ -139,7 +139,7 @@ mod flat_anchor {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
     #[serde(flatten)]
     draft: Draft,
@@ -164,14 +164,14 @@ impl Entry {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReviewSummary {
     body: String,
     #[serde(flatten)]
     extra: Extra,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Pull {
     #[serde(flatten)]
     pr: PrRef,
@@ -179,7 +179,7 @@ struct Pull {
     extra: Extra,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Document {
     version: u32,
     pr: Pull,
@@ -190,7 +190,7 @@ struct Document {
     extra: Extra,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Drafts {
     path: PathBuf,
     document: Document,
