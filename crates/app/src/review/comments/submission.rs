@@ -365,7 +365,9 @@ impl Review {
     fn finish_send(&mut self, drafts: Drafts, result: SendResult, cx: &mut Context<Self>) {
         let writing = &mut self.comments.writing;
         writing.drafts = Some(drafts);
-        writing.send = None;
+        if result.stopped.is_none() || result.sent > 0 || result.reviews_sent > 0 {
+            writing.send = None;
+        }
         writing.send_task = None;
         writing.notice = Some(outcome(&result));
         self.comments.block_revision += 1;

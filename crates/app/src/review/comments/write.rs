@@ -506,7 +506,6 @@ impl Review {
         let path = std::str::from_utf8(raw.path()).ok()?;
         let renamed = raw.has_old() && raw.old_path != raw.path();
         let comparison = self.comment_comparison_hunk(file);
-        let compared = comparison.is_some();
         if let Some(hunk) = gutter {
             range::gutter_rows(&normal.diff, shown, hunk, comparison == Some(hunk))?;
         }
@@ -553,9 +552,15 @@ impl Review {
             Some(())
         };
         let mut from_selection = false;
+        // The diff paints the caret as a one-character selection.
+        let caret_is_selection = self.caret_is_selection(cx);
         match view {
             DiffView::Unified(diff, ..) => {
-                if let Some(selection) = diff.read(cx).selection().filter(|s| s.anchor != s.head) {
+                if let Some(selection) = diff
+                    .read(cx)
+                    .selection()
+                    .filter(|s| !caret_is_selection && !s.is_empty())
+                {
                     let (start, end) = selection.ordered();
                     add_selection(start.line..=end.line, &Some, None)?;
                     from_selection = true;
@@ -563,8 +568,9 @@ impl Review {
             }
             DiffView::Split(diff, ..) => {
                 let split = diff.read(cx);
-                if let Some((side, selection)) =
-                    split.selection().filter(|(_, s)| s.anchor != s.head)
+                if let Some((side, selection)) = split
+                    .selection()
+                    .filter(|(_, s)| !caret_is_selection && !s.is_empty())
                 {
                     let (start, end) = selection.ordered();
                     add_selection(
@@ -605,17 +611,15 @@ impl Review {
                     .iter()
                     .all(|row| row.kind != lievre_gpui::core::diff::Kind::Add)
             });
-            if let Some(row) = caret.filter(|_| deletion.is_none()) {
+            if let Some(row) = caret.filter(|_| base_hunk.is_some() && deletion.is_none()) {
                 selected.push(SelectedRow {
                     row: shown.rows.get(row)?,
                     side: Side::Right,
                 });
             } else {
-                let hunk = gutter.or(deletion).or_else(|| {
-                    (!compared)
-                        .then(|| self.comment_current_hunk(ready, file, cx))
-                        .flatten()
-                })?;
+                let hunk = gutter
+                    .or(deletion)
+                    .or_else(|| self.comment_current_hunk(ready, file, cx))?;
                 selected = range::gutter_rows(&normal.diff, shown, hunk, comparison == Some(hunk))?;
             }
         }

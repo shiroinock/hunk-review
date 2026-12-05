@@ -184,10 +184,14 @@ impl Review {
         ) {
             return;
         }
+        self.apply_compare_from(mode, cx);
+    }
+
+    fn apply_compare_from(&mut self, mode: CompareFrom, cx: &mut Context<Self>) {
         self.compare_from = mode;
         self.retry_historical_comments();
         self.clear_comparison_feedback(cx);
-        self.sync_comparison(cx);
+        self.update_comparison(cx);
         cx.notify();
     }
 
@@ -223,7 +227,7 @@ impl Review {
                 .pinned
                 .clone()
                 .map_or(CompareFrom::Last, CompareFrom::Pinned);
-            self.set_compare_from(mode, cx);
+            self.apply_compare_from(mode, cx);
         } else {
             cx.notify();
         }
@@ -237,7 +241,8 @@ impl Review {
         {
             self.pinned = None;
             if matches!(self.compare_from, CompareFrom::Pinned(_)) {
-                self.set_compare_from(CompareFrom::Last, cx);
+                // A timeline refresh keeps editors open, even if an inline block is lost.
+                self.apply_compare_from(CompareFrom::Last, cx);
             }
         }
     }
@@ -293,9 +298,12 @@ impl Review {
     }
 
     pub(super) fn sync_comparison(&mut self, cx: &mut Context<Self>) {
-        if self.writing_is_open() {
-            return;
+        if !self.writing_is_open() {
+            self.update_comparison(cx);
         }
+    }
+
+    fn update_comparison(&mut self, cx: &mut Context<Self>) {
         let at = self.comparison_selection(cx);
         if self
             .comparison

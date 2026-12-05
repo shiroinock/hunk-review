@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
+use gpui::{Focusable, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 use hunk_review_core::config::{Config, Dirs};
 use hunk_review_core::i18n::set_test_locale;
 use hunk_review_core::interdiff::{CompareFrom, PreviousDiff};
@@ -455,6 +455,42 @@ fn compose_gutter_a_discard_refresh_and_save(cx: &mut TestAppContext) {
     cx.update(|_, cx| assert_eq!(review.read(cx).drafts().count(), 1));
 }
 
+#[gpui::test]
+fn comment_key_falls_back_to_the_current_hunk_between_hunks(cx: &mut TestAppContext) {
+    use lievre_gpui::core::code::Position;
+
+    let fixture = Fixture::build(false, false, true);
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|window, cx| {
+        review.update(cx, |this, cx| {
+            let view = this.shown().unwrap();
+            let diff = view.diff(cx);
+            let gap = diff.row_of_new(11).unwrap();
+            assert_eq!(diff.hunks.len(), 2);
+            assert!(!diff.hunks.iter().any(|hunk| hunk.rows.contains(&gap)));
+            this.set_cursor(TabId::Pr(0), Some(Position::new(10, 0)), cx);
+            window.focus(&this.focus.as_ref().unwrap().0, cx);
+        })
+    });
+    cx.simulate_keystrokes("a");
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let this = review.read(cx);
+        assert!(this.comments.writing.compose.is_some(), "{:?}", this.note);
+    });
+    assert!(cx.debug_bounds("comment-composer").is_some());
+    cx.simulate_input("comment on the first hunk");
+    submit_textarea(cx);
+    cx.update(|_, cx| {
+        assert!(matches!(
+            review.read(cx).drafts().next(),
+            Some(hunk_review_core::drafts::Draft::Comment { anchor, .. })
+                if anchor.end == 2 && anchor.start.is_none()
+        ));
+    });
+}
+
 fn write_send_sink(fixture: &Fixture, head: &str, pending: bool, result: &str) {
     let root = &fixture.temp.0;
     let preflight = format!(
@@ -605,10 +641,73 @@ fn confirmation_guards_and_send_results_refresh_comments(cx: &mut TestAppContext
             assert_eq!(notice.1.is_some(), result == "rejected");
             assert!(this.comments.read_generation > generation);
             assert_eq!(
+                this.comments.writing.send.is_none(),
+                matches!(expected, "comments.sent" | "comments.send_save")
+            );
+            assert_eq!(
                 this.drafts().count(),
                 usize::from(!matches!(expected, "comments.sent" | "comments.send_save"))
             );
         });
+    }
+}
+
+#[gpui::test]
+fn preflight_stop_keeps_the_review_summary_and_event(cx: &mut TestAppContext) {
+    use hunk_review_core::comments::ReviewEvent;
+
+    for expected in [
+        "comments.pending",
+        "comments.head_moved",
+        "comments.send_failed",
+    ] {
+        let fixture = Fixture::new();
+        let moved = "1".repeat(40);
+        let head = if expected == "comments.head_moved" {
+            &moved
+        } else {
+            &fixture.head
+        };
+        write_send_sink(&fixture, head, expected == "comments.pending", "ok");
+        if expected == "comments.send_failed" {
+            fs::write(fixture.temp.0.join("preflight.json"), "malformed\n").unwrap();
+        }
+        let (review, cx) = writing_window(cx, &fixture);
+        cx.simulate_resize(size(px(1000.0), px(1000.0)));
+        wait_for_review(cx, &review);
+        click(cx, &review, "send-review-control");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while cx.update(|_, cx| review.read(cx).sendable(cx).is_none()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+            draw(cx);
+        }
+        click(cx, &review, "review-request-changes");
+        cx.update(|window, cx| {
+            let send = review.read(cx).comments.writing.send.as_ref().unwrap();
+            assert_eq!(send.event, ReviewEvent::RequestChanges);
+            window.focus(&send.input.read(cx).focus_handle(cx), cx);
+        });
+        cx.simulate_input("Please keep this summary");
+        submit_textarea(cx);
+        while cx.update(|_, cx| review.read(cx).comments.writing.send_task.is_some()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+        }
+        wait_for_review(cx, &review);
+        assert!(cx.debug_bounds("send-confirmation").is_some());
+        assert!(cx.debug_bounds("review-send-notice").is_some());
+        cx.update(|_, cx| {
+            let writing = &review.read(cx).comments.writing;
+            let send = writing.send.as_ref().unwrap();
+            assert_eq!(send.event, ReviewEvent::RequestChanges);
+            assert_eq!(send.input.read(cx).text(), "Please keep this summary");
+            assert_eq!(writing.notice.as_ref().unwrap().0, expected);
+            assert!(writing.drafts.as_ref().unwrap().review_body().is_none());
+        });
+        assert!(!fixture.temp.0.join("posts").exists());
     }
 }
 
@@ -1838,6 +1937,51 @@ fn comment_blocks_keep_their_rows_and_revision_until_replacement(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn failed_placement_rebuilds_provisional_blocks_installed_for_writing(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    let git_dir = &fixture.opened.repo.git_dir;
+    let moved = git_dir.with_extension("moved");
+    fs::rename(git_dir, &moved).unwrap();
+    cx.update(|window, cx| {
+        review.update(cx, |this, cx| {
+            let view = this.shown().unwrap();
+            assert!(this.thread_block_rows(&view, &this.threads()[3]).is_some());
+            this.refresh_comment_placement();
+            let old = Text::new(b"context\nanchor\nkeep\ntrailing\n".to_vec());
+            let new = Text::new(b"context\nafter\nkeep\ntrailing\n".to_vec());
+            this.comparison.fixture.pinned = Some((
+                fixture.commented.clone(),
+                Some(Arc::new(PreviousDiff {
+                    head: fixture.commented.clone(),
+                    layout: Layout::whole(b"file.txt", &old, &new),
+                    old,
+                    new,
+                })),
+            ));
+            this.pin_version(&fixture.commented, cx);
+            this.cycle_compare_from(cx);
+            assert!(view.blocks().borrow().revision.is_none());
+            this.sync_comment_blocks(window, cx);
+            assert!(view.blocks_are_current(this.comments.block_revision));
+            assert!(this.thread_block_rows(&view, &this.threads()[3]).is_none());
+            this.sync_comment_placement(cx);
+        });
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let this = review.read(cx);
+        assert!(this.comment_placement_failed());
+        assert!(
+            this.thread_block_rows(&this.shown().unwrap(), &this.threads()[3])
+                .is_some()
+        );
+    });
+    fs::rename(moved, git_dir).unwrap();
+}
+
+#[gpui::test]
 fn switching_versions_reads_comments_while_an_old_resolve_is_pending(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let opened = fixture
@@ -2673,6 +2817,91 @@ fn disappearing_historical_column_opens_the_comment_section(cx: &mut TestAppCont
         });
         wait_for_review(cx, &review);
         assert!(cx.debug_bounds("since-comment").is_some());
+    }
+}
+
+#[gpui::test]
+fn losing_a_pin_preserves_an_open_reply_when_its_inline_block_disappears(cx: &mut TestAppContext) {
+    for body in ["", "Keep this reply"] {
+        let fixture = Fixture::new();
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        let old = Text::new(b"context\nanchor\nkeep\ntrailing\n".to_vec());
+        let new = Text::new(b"context\nafter\nkeep\ntrailing\n".to_vec());
+        let previous = Arc::new(PreviousDiff {
+            head: fixture.commented.clone(),
+            layout: Layout::whole(b"file.txt", &old, &new),
+            old,
+            new,
+        });
+        cx.update(|_, cx| {
+            review.update(cx, |this, cx| {
+                let threads = Arc::make_mut(this.comments.threads.as_mut().unwrap());
+                threads.threads[0].can_reply = true;
+                threads.threads[0].comments[0].database_id = Some(42);
+                this.comparison.fixture.pinned = Some((fixture.commented.clone(), Some(previous)));
+                this.pin_version(&fixture.commented, cx);
+                this.cycle_compare_from(cx);
+            });
+        });
+        wait_for_review(cx, &review);
+        cx.update(|_, cx| review.update(cx, |this, cx| this.start_reply("buried", cx)));
+        draw(cx);
+        if !body.is_empty() {
+            cx.simulate_input(body);
+            cx.update(|_, cx| review.update(cx, |this, cx| this.cycle_compare_from(cx)));
+            draw(cx);
+            assert!(cx.debug_bounds("discard-panel").is_some());
+            cx.simulate_keystrokes("escape");
+        }
+        let has_inline_composer = |this: &Review| {
+            this.shown()
+                .unwrap()
+                .blocks()
+                .borrow()
+                .slots
+                .iter()
+                .any(|slot| slot.id == "comment-composer".into())
+        };
+        let input = cx.update(|_, cx| {
+            review.update(cx, |this, cx| {
+                assert!(has_inline_composer(this));
+                let input = this
+                    .comments
+                    .writing
+                    .compose
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .clone();
+                this.comparison.fixture.entries = Some(Vec::new());
+                this.build_timeline(cx);
+                assert!(this.pinned.is_none());
+                assert_eq!(this.compare_from, CompareFrom::Last);
+                assert!(this.comment_comparison().is_none());
+                input
+            })
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("discard-panel").is_none());
+        assert!(cx.debug_bounds("comment-composer").is_some());
+        cx.update(|_, cx| {
+            let this = review.read(cx);
+            assert!(!has_inline_composer(this));
+            let compose = this.comments.writing.compose.as_ref().unwrap();
+            assert_eq!(compose.input, input);
+            assert_eq!(compose.input.read(cx).text(), body);
+        });
+        if !body.is_empty() {
+            submit_textarea(cx);
+            cx.update(|_, cx| {
+                assert!(matches!(
+                    review.read(cx).drafts().next(),
+                    Some(hunk_review_core::drafts::Draft::Reply { reply_to: 42, body: saved, .. })
+                        if saved == body
+                ));
+            });
+        }
     }
 }
 

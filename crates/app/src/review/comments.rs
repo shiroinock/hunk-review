@@ -499,6 +499,8 @@ impl Review {
                     }
                     Err(error) => {
                         this.comments.placement_failed = Some(attempt);
+                        // Rebuild any blocks installed with provisional thread rows.
+                        this.comments.block_revision += 1;
                         if this.comments.placed.is_none()
                             && this
                                 .comments
