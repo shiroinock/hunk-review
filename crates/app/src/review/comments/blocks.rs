@@ -2,16 +2,15 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{App, Context, ElementId, Pixels, ScrollStrategy, SharedString, WeakEntity, Window, px};
+use gpui::{App, Context, ElementId, Pixels, SharedString, WeakEntity, Window, px};
 use hunk_review_core::comments::Thread;
-use lievre_gpui::tokens::space;
 use lievre_gpui::ui::ActiveTheme;
 use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::diff::{Block, BlockSide};
 
-use super::section::{History, thread_panel, thread_panel_height};
+use super::section::{History, estimated_panel_width, thread_panel, thread_panel_height};
 use super::{ColumnSide, DiffView, Review, State, TabId, Target};
-use crate::review::FileState;
+use crate::review::{FileState, comment_measurement_width};
 
 const ACTION_HEIGHT: f32 = 32.0;
 const SUMMARY_HEIGHT: f32 = ACTION_HEIGHT + 1.0;
@@ -124,30 +123,6 @@ fn block_id(thread: &Thread) -> ElementId {
     SharedString::from(thread.id.clone()).into()
 }
 
-fn block_rows(view: &DiffView, id: &ElementId) -> Option<Range<usize>> {
-    view.blocks()
-        .borrow()
-        .slots
-        .iter()
-        .find(|slot| &slot.id == id)
-        .map(|slot| slot.start..slot.end)
-}
-
-fn show_block_end(view: &DiffView, end: usize, cx: &App) {
-    let scroll = view.scroll(cx);
-    let state = scroll.0.borrow();
-    let height = state.base_handle.bounds().size.height;
-    let top = state.deferred_scroll_to_item.map_or_else(
-        || -state.base_handle.offset().y,
-        |item| px(item.item_index as f32 * ROW),
-    );
-    drop(state);
-    if height > px(0.0) && px(end as f32 * ROW) > top + height {
-        let visible_rows = (f32::from(height) / ROW).floor() as usize;
-        scroll.scroll_to_item_strict(end.saturating_sub(visible_rows.max(1)), ScrollStrategy::Top);
-    }
-}
-
 impl Review {
     pub(super) fn thread_controls(
         &self,
@@ -175,10 +150,7 @@ impl Review {
         let (history, width) = layout;
         let controls = self.thread_controls(thread, true, cx);
         let typography = PanelTypography::current(window, cx);
-        // Until prepaint supplies a width, lay out at about 40 half-width characters.
-        let width = width
-            .unwrap_or_else(|| px(20.0 * typography.body + 2.0 * space::S3))
-            .max(px(1.0));
+        let width = width.unwrap_or_else(|| comment_measurement_width(estimated_panel_width(cx)));
         let key = PanelHeightKey {
             width,
             collapsed: controls.collapsed,
@@ -267,50 +239,26 @@ impl Review {
             self.comments.block_revision += 1;
         }
         self.sync_section_block(window, cx);
-        let active = if let State::Ready(ready) = &self.state
-            && let Some(TabId::Pr(file)) = ready.active_tab()
-            && let Some(FileState::Shown { view, .. }) = ready.files.get(&file)
-        {
-            Some((file, view))
-        } else {
-            None
-        };
-        if self.comments.realign.as_ref().is_some_and(|(file, id)| {
-            active.is_none_or(|(selected, _)| selected != *file)
-                || !self
-                    .comments
-                    .reveal
-                    .as_ref()
-                    .is_some_and(|reveal| !reveal.pending && &reveal.thread.id == id)
-        }) {
-            self.comments.realign = None;
-        }
         if self.comments.placed.is_none() || self.comment_placement_is_loading() {
             // Keep the last installed rows and their scroll geometry until placement is ready.
             return;
         }
-        let Some((file, view)) = active else {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let Some(TabId::Pr(file)) = ready.active_tab() else {
+            return;
+        };
+        let Some(FileState::Shown { view, .. }) = ready.files.get(&file) else {
             return;
         };
         let revision = self.comments.block_revision;
         if !view.blocks_are_current(revision) {
-            // Consume the request even when the rebuild keeps the same height.
-            let realign = self.comments.realign.take().and_then(|(_, thread_id)| {
-                let id = SharedString::from(thread_id).into();
-                let before = block_rows(view, &id)?;
-                Some((id, before.len()))
-            });
             view.set_blocks(
                 revision,
                 self.file_comment_blocks(file, view, window, cx),
                 cx,
             );
-            if let Some((id, old_height)) = realign
-                && let Some(rows) = block_rows(view, &id)
-                && rows.len() != old_height
-            {
-                show_block_end(view, rows.end, cx);
-            }
         }
     }
 
@@ -330,7 +278,13 @@ impl Review {
         view: &DiffView,
         thread: &Thread,
     ) -> Option<Range<usize>> {
-        block_rows(view, &block_id(thread))
+        let id = block_id(thread);
+        view.blocks()
+            .borrow()
+            .slots
+            .iter()
+            .find(|slot| slot.id == id)
+            .map(|slot| slot.start..slot.end)
     }
 }
 
@@ -363,7 +317,7 @@ mod tests {
             }],
         };
         let key = PanelHeightKey {
-            width: px(300.0),
+            width: comment_measurement_width(px(300.0)),
             collapsed: false,
             pending: false,
             typography: PanelTypography {
@@ -385,12 +339,20 @@ mod tests {
             &thread,
             None,
             PanelHeightKey {
-                width: px(320.0),
+                width: comment_measurement_width(px(320.0)),
                 ..key
             },
             measure,
         );
-        let (cached, height) = cache.height(&thread, None, key, measure);
+        let (cached, height) = cache.height(
+            &thread,
+            None,
+            PanelHeightKey {
+                width: comment_measurement_width(px(303.0)),
+                ..key
+            },
+            measure,
+        );
         assert_eq!(height, 120.0);
         assert_eq!(measurements.get(), 2);
         assert!(Rc::ptr_eq(&first, &cached));

@@ -47,7 +47,6 @@ pub(super) struct ReviewComments {
     last_buried: Option<String>,
     section: Option<section::Section>,
     reveal: Option<Reveal>,
-    realign: Option<(usize, String)>,
     block_revision: u64,
     panel_heights: RefCell<blocks::PanelHeightCache>,
     panel_typography: Option<blocks::PanelTypography>,
@@ -861,7 +860,6 @@ impl Review {
     }
 
     pub(super) fn cancel_pending_comment_reveal(&mut self, cx: &mut Context<Self>) {
-        self.comments.realign = None;
         if self
             .comments
             .reveal
@@ -997,7 +995,6 @@ impl Review {
                 reveal.target = Some(latest);
                 reveal.comparison_hunk = comparison_hunk;
                 reveal.pending = false;
-                self.comments.realign = Some((latest.file, reveal.thread.id.clone()));
             }
         } else if self.timeline.is_some() {
             self.open_comment_section(thread.clone(), cx);

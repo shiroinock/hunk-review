@@ -24,7 +24,7 @@ use lievre_gpui::ui::code_view::{NUMBER_GAP, ROW};
 use lievre_gpui::ui::diff::BlockSide;
 use lievre_gpui::ui::markdown::MarkdownText;
 use lievre_gpui::ui::split::SplitDiff;
-use lievre_gpui::ui::{ActiveTheme, hsla, mono};
+use lievre_gpui::ui::{ActiveTheme, hsla, mono, sans};
 
 use crate::jump::BannerSpec;
 
@@ -303,7 +303,6 @@ impl Review {
         let expected_now = now.clone();
         let expected_base = opened.merge_base.clone();
         self.comments.reveal = None;
-        self.comments.realign = None;
         self.clear_all_hover(cx);
         self.clear_note(cx);
         self.deferred_navigation = None;
@@ -389,7 +388,6 @@ impl Review {
     }
 
     pub(in crate::review) fn leave_comment_view(&mut self, cx: &mut Context<Self>) {
-        self.comments.realign = None;
         if self.comments.section.take().is_some() | self.comments.reveal.take().is_some() {
             cx.notify();
         }
@@ -900,9 +898,16 @@ pub(super) fn thread_panel_height(
 
 fn inline_panel_text_style<E: Styled>(element: E) -> E {
     element
-        .font(mono(weight::REGULAR))
-        .text_size(px(text::MONO_MIN))
-        .line_height(px(lievre_gpui::core::line::body(text::MONO_MIN)))
+        .font(sans(weight::REGULAR))
+        .text_size(px(text::SM))
+        .line_height(px(lievre_gpui::core::line::body(text::SM)))
+}
+
+pub(super) fn estimated_panel_width(cx: &App) -> Pixels {
+    let text_system = cx.text_system();
+    let font = text_system.resolve_font(&sans(weight::REGULAR));
+    let digit = text_system.layout_width(font, px(text::SM), '0');
+    digit * 40.0 + px(2.0 * space::S3)
 }
 
 fn thread_panel_element(

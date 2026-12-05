@@ -83,6 +83,11 @@ struct BlockSlot {
     end: usize,
 }
 
+fn comment_measurement_width(width: Pixels) -> Pixels {
+    const STEP: f32 = 16.0;
+    px((f32::from(width) / STEP).floor() * STEP)
+}
+
 impl DiffBlocks {
     fn display_row(&self, line: usize) -> usize {
         let before = self.slots.partition_point(|slot| slot.line < line);
@@ -126,13 +131,17 @@ impl DiffView {
                 if width <= px(0.0) {
                     return;
                 }
+                // Use the narrower edge of the bucket so the height can safely be reused.
+                let width = comment_measurement_width(width);
                 let mut blocks = diff.blocks().borrow_mut();
                 if blocks.width != Some(width) {
                     blocks.width = Some(width);
-                    let review = review.clone();
-                    cx.defer(move |cx| {
-                        let _ = review.update(cx, |_, cx| cx.notify());
-                    });
+                    if !blocks.slots.is_empty() {
+                        let review = review.clone();
+                        cx.defer(move |cx| {
+                            let _ = review.update(cx, |_, cx| cx.notify());
+                        });
+                    }
                 }
             },
             |_, (), _, _| {},

@@ -880,7 +880,7 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
     });
     draw(cx);
     let history = cx.debug_bounds("comment-change-0").unwrap();
-    assert!(history.size.height > px(lievre_gpui::core::line::body(text::MONO_MIN)));
+    assert!(history.size.height > px(lievre_gpui::core::line::body(text::SM)));
     let badge = cx.debug_bounds("comment-since-status").unwrap();
     let body = cx.debug_bounds("comment-messages").unwrap();
     assert!(
@@ -894,7 +894,7 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
         "comment-resolve-buried",
     );
 
-    cx.simulate_resize(size(px(950.0), px(900.0)));
+    cx.simulate_resize(size(px(850.0), px(900.0)));
     draw(cx);
     draw(cx);
     let panel = cx.debug_bounds("comment-inline-buried").unwrap();
@@ -1069,79 +1069,49 @@ fn a_pending_reveal_uses_the_side_selected_after_the_file_loads(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn resizing_after_reveal_keeps_resolve_in_the_viewport(cx: &mut TestAppContext) {
-    let fixture = Fixture::build(false, false, true);
-    let paragraph = JAPANESE_PHRASE.repeat(6);
-    fixture.set_comment_body(&[paragraph.as_str(); 3].join("\n\n"));
+fn resizing_within_one_width_bucket_keeps_the_installed_blocks(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
-    let wide = px(1450.0);
-    let narrow = px(790.0);
-    let tall = px(850.0);
-    cx.simulate_resize(size(wide, tall));
     wait_for_review(cx, &review);
     draw(cx);
-    let (first, old_rows) = cx.update(|_, cx| {
-        let review = review.read(cx);
-        let view = review.shown().unwrap();
-        let first = view
-            .drawn_row(view.diff(cx).row_of_new(1).unwrap(), cx)
-            .unwrap();
-        let rows = review
-            .thread_block_rows(&view, &review.threads()[3])
-            .unwrap();
-        (first, rows)
-    });
 
-    // Account for wrapped controls above the diff at the narrow width.
-    cx.simulate_resize(size(narrow, tall));
-    draw(cx);
-    let short_height = cx.update(|window, cx| {
-        let view = review.read(cx).shown().unwrap();
-        let height = view.scroll(cx).0.borrow().base_handle.bounds().size.height;
-        let room = px((old_rows.end - first + 1) as f32 * ROW);
-        window.viewport_size().height - height + room
-    });
-    cx.simulate_resize(size(wide, short_height));
-    draw(cx);
-    draw(cx);
-    cx.update(|_, cx| review.update(cx, |review, cx| review.open_thread(3, cx)));
-    wait_for_review(cx, &review);
-    cx.update(|_, cx| {
+    let (window_size, width, measured, revision) = cx.update(|window, cx| {
         let review = review.read(cx);
         let view = review.shown().unwrap();
-        let reveal = review.comments.reveal.as_ref().unwrap();
-        assert!(!reveal.pending);
-        assert_eq!(review.comments.realign.as_ref().unwrap().1, "visible");
-        assert_eq!(top_row(view.scroll(cx)), first);
+        let width = view.scroll(cx).0.borrow().base_handle.bounds().size.width
+            - px(super::super::super::GUTTER);
+        let measured = view.blocks().borrow().installed_width.unwrap();
+        assert!(!view.blocks().borrow().slots.is_empty());
+        (
+            window.viewport_size(),
+            width,
+            measured,
+            review.comments.block_revision,
+        )
     });
+    assert!(measured <= width && width < measured + px(16.0));
 
-    cx.simulate_resize(size(narrow, short_height));
-    draw(cx);
-    draw(cx);
-    let viewport = cx.update(|_, cx| {
-        let review = review.read(cx);
-        let view = review.shown().unwrap();
-        let rows = review
-            .thread_block_rows(&view, &review.threads()[3])
-            .unwrap();
-        let viewport = view.scroll(cx).0.borrow().base_handle.bounds();
-        assert!(rows.len() > old_rows.len());
-        assert!(px((rows.end - first) as f32 * ROW) > viewport.size.height);
-        assert!(top_row(view.scroll(cx)) > first);
-        assert!(review.comments.realign.is_none());
-        assert_eq!(
-            review.comments.reveal.as_ref().unwrap().thread.id,
-            "visible"
-        );
-        assert!(!review.in_comment_section());
-        viewport
-    });
-    let resolve = cx.debug_bounds("comment-resolve-visible").unwrap();
-    assert!(
-        resolve.top() >= viewport.top() && resolve.bottom() <= viewport.bottom(),
-        "{resolve:?} exceeds {viewport:?}"
-    );
+    let centered = measured + px(4.0) - width + window_size.width;
+    for (resize, installed) in [
+        (px(0.0), measured),
+        (px(5.0), measured),
+        (px(16.0), measured + px(16.0)),
+    ] {
+        cx.simulate_resize(size(centered + resize, window_size.height));
+        draw(cx);
+        draw(cx);
+        cx.update(|_, cx| {
+            let view = review.read(cx).shown().unwrap();
+            let actual = view.scroll(cx).0.borrow().base_handle.bounds().size.width
+                - px(super::super::super::GUTTER);
+            assert_eq!(actual, measured + px(4.0) + resize);
+            let blocks = view.blocks().borrow();
+            assert_eq!(blocks.revision, Some(revision));
+            assert_eq!(blocks.width, Some(installed));
+            assert_eq!(blocks.installed_width, Some(installed));
+        });
+    }
 }
 
 #[gpui::test]
