@@ -1,4 +1,4 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ops::Range;
@@ -29,7 +29,7 @@ use lievre_gpui::ui::{ActiveTheme, hsla, mono, sans};
 use crate::jump::BannerSpec;
 
 use super::super::versions::short_sha;
-use super::super::{DiffView, Review, Session, State, file_diff};
+use super::super::{DiffBlocks, DiffMode, DiffView, Review, Session, State, file_diff};
 use super::blocks::{PANEL_MAX_HEIGHT, ThreadControls, thread_reveal_top};
 use super::{author, warn_comments};
 
@@ -328,10 +328,11 @@ impl Review {
                         {
                             return;
                         }
+                        let blocks = this.new_diff_blocks(DiffMode::Split);
                         if let Some(section) = this.comments.section.as_mut().filter(|section| {
                             section.thread.id == id && section.now == expected_now
                         }) {
-                            section.show(loaded, history, cx);
+                            section.show(loaded, history, blocks, cx);
                             cx.notify();
                         }
                     });
@@ -454,7 +455,13 @@ impl Section {
         self.content.is_some()
     }
 
-    fn show(&mut self, loaded: LoadedView, history: History, cx: &mut Context<Review>) {
+    fn show(
+        &mut self,
+        loaded: LoadedView,
+        history: History,
+        blocks: Rc<RefCell<DiffBlocks>>,
+        cx: &mut Context<Review>,
+    ) {
         let (version, view) = match loaded {
             LoadedView::Binary { version } => (version, SectionView::Binary),
             LoadedView::Diff { version, diff } => {
@@ -472,7 +479,7 @@ impl Section {
                 });
                 (
                     Some(version),
-                    SectionView::Diff(DiffView::Split(view, Default::default())),
+                    SectionView::Diff(DiffView::Split(view, blocks)),
                 )
             }
             LoadedView::Snippet { rows, right } => {
@@ -1055,9 +1062,10 @@ fn thread_panel_element(
         }
     }
     entries.extend(changes.map(|item| change(item).into_any_element()));
+    let body_selector = format!("comment-messages-{id}");
     let body = div()
         .id("comment-messages")
-        .debug_selector(|| "comment-messages".into())
+        .debug_selector(move || body_selector.clone())
         .min_h_0()
         .overflow_y_scroll()
         .flex()

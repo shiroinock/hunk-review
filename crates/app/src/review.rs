@@ -73,6 +73,9 @@ pub struct DiffBlocks {
     width: Option<Pixels>,
     installed_width: Option<Pixels>,
     slots: Vec<BlockSlot>,
+    last_width: Rc<Cell<Option<Pixels>>>,
+    observed_width: Option<Pixels>,
+    resize_task: Option<Task<()>>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -85,7 +88,7 @@ struct BlockSlot {
 
 fn comment_measurement_width(width: Pixels) -> Pixels {
     const STEP: f32 = 16.0;
-    px((f32::from(width) / STEP).floor() * STEP)
+    px((f32::from(width) / STEP).floor().max(1.0) * STEP)
 }
 
 impl DiffBlocks {
@@ -128,21 +131,7 @@ impl DiffView {
                     Self::Unified(..) => width,
                     Self::Split(..) => (width - px(DIVIDER)) / 2.0,
                 };
-                if width <= px(0.0) {
-                    return;
-                }
-                // Use the narrower edge of the bucket so the height can safely be reused.
-                let width = comment_measurement_width(width);
-                let mut blocks = diff.blocks().borrow_mut();
-                if blocks.width != Some(width) {
-                    blocks.width = Some(width);
-                    if !blocks.slots.is_empty() {
-                        let review = review.clone();
-                        cx.defer(move |cx| {
-                            let _ = review.update(cx, |_, cx| cx.notify());
-                        });
-                    }
-                }
+                diff.update_comment_width(width.max(px(0.0)), &review, cx);
             },
             |_, (), _, _| {},
         )
@@ -154,6 +143,57 @@ impl DiffView {
             .child(element)
             .child(measure)
             .into_any_element()
+    }
+
+    fn update_comment_width(
+        &self,
+        observed: Pixels,
+        review: &gpui::WeakEntity<Review>,
+        cx: &mut App,
+    ) {
+        const RESIZE_DELAY: Duration = Duration::from_millis(150);
+        let mut blocks = self.blocks().borrow_mut();
+        if blocks.observed_width == Some(observed) {
+            return;
+        }
+        let first = blocks.observed_width.replace(observed).is_none();
+        blocks.resize_task = None;
+        let width = comment_measurement_width(observed);
+        blocks.last_width.set(Some(width));
+        if blocks.width == Some(width) {
+            return;
+        }
+        if first || blocks.slots.is_empty() {
+            blocks.width = Some(width);
+            if !blocks.slots.is_empty() {
+                let review = review.clone();
+                cx.defer(move |cx| {
+                    let _ = review.update(cx, |_, cx| cx.notify());
+                });
+            }
+            return;
+        }
+
+        // Observe raw changes even within a bucket so the delay starts at the last resize.
+        let state = Rc::downgrade(self.blocks());
+        let review = review.clone();
+        let timer = cx.background_executor().timer(RESIZE_DELAY);
+        blocks.resize_task = Some(cx.spawn(async move |cx| {
+            timer.await;
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let mut blocks = state.borrow_mut();
+            if blocks.observed_width != Some(observed) {
+                return;
+            }
+            blocks.width = Some(width);
+            let has_blocks = !blocks.slots.is_empty();
+            drop(blocks);
+            if has_blocks {
+                let _ = review.update(cx, |_, cx| cx.notify());
+            }
+        }));
     }
 
     fn set_viewed(&self, viewed: Vec<bool>, cx: &mut App) {
@@ -189,7 +229,7 @@ impl DiffView {
         }
     }
 
-    fn blocks(&self) -> &RefCell<DiffBlocks> {
+    fn blocks(&self) -> &Rc<RefCell<DiffBlocks>> {
         match self {
             Self::Unified(_, blocks) | Self::Split(_, blocks) => blocks,
         }
@@ -241,12 +281,9 @@ impl DiffView {
         } else {
             None
         };
-        *layout = DiffBlocks {
-            revision: Some(revision),
-            width: layout.width,
-            installed_width: layout.width,
-            slots,
-        };
+        layout.revision = Some(revision);
+        layout.installed_width = layout.width;
+        layout.slots = slots;
         if changed {
             let new_top = new_top.unwrap_or_else(|| layout.display_row(line));
             if let Some(item) = queued {
@@ -610,6 +647,7 @@ pub struct Review {
     compare_from: CompareFrom,
     comparison: comparison::Comparison,
     comments: comments::ReviewComments,
+    comment_widths: [Rc<Cell<Option<Pixels>>>; 2],
     pinned: Option<String>,
     cleanup_started: bool,
     worker: Option<Worker>,
@@ -721,6 +759,15 @@ pub fn file_diff(layout: &Layout, old: &Text, new: &Text) -> FileDiff {
 }
 
 impl Review {
+    fn new_diff_blocks(&self, mode: DiffMode) -> Rc<RefCell<DiffBlocks>> {
+        let last_width = self.comment_widths[mode.selected()].clone();
+        Rc::new(RefCell::new(DiffBlocks {
+            width: last_width.get(),
+            last_width,
+            ..DiffBlocks::default()
+        }))
+    }
+
     pub fn new(
         session: Arc<Session>,
         pr: PrRef,
@@ -757,6 +804,7 @@ impl Review {
             compare_from: CompareFrom::Last,
             comparison: comparison::Comparison::default(),
             comments: comments::ReviewComments::default(),
+            comment_widths: Default::default(),
             pinned: None,
             cleanup_started: false,
             worker: None,
@@ -1201,6 +1249,7 @@ impl Review {
                 if this.generation != generation || this.view_generation != view_generation {
                     return;
                 }
+                let blocks = this.new_diff_blocks(this.mode);
                 let State::Ready(ready) = &mut this.state else {
                     return;
                 };
@@ -1304,7 +1353,7 @@ impl Review {
                                             save_viewed(this, unified_viewed(event), cx);
                                         }
                                     });
-                                (DiffView::Unified(view, Default::default()), subscription)
+                                (DiffView::Unified(view, blocks), subscription)
                             }
                             DiffMode::Split => {
                                 let view = cx.new(|cx| {
@@ -1373,7 +1422,7 @@ impl Review {
                                             save_viewed(this, split_viewed(event), cx);
                                         }
                                     });
-                                (DiffView::Split(view, Default::default()), subscription)
+                                (DiffView::Split(view, blocks), subscription)
                             }
                         };
                         FileState::Shown {

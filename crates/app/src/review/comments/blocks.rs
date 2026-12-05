@@ -15,6 +15,7 @@ use crate::review::{FileState, comment_measurement_width};
 const ACTION_HEIGHT: f32 = 32.0;
 const SUMMARY_HEIGHT: f32 = ACTION_HEIGHT + 1.0;
 pub(super) const PANEL_MAX_HEIGHT: f32 = 184.0;
+pub(super) const INLINE_PANEL_MAX_HEIGHT: f32 = 15.0 * ROW;
 const CACHED_HEIGHTS_PER_PANEL: usize = 8;
 
 #[derive(Default)]
@@ -56,7 +57,6 @@ impl PanelTypography {
 struct PanelHeightKey {
     width: Pixels,
     collapsed: bool,
-    pending: bool,
     typography: PanelTypography,
 }
 
@@ -154,7 +154,6 @@ impl Review {
         let key = PanelHeightKey {
             width,
             collapsed: controls.collapsed,
-            pending: controls.pending,
             typography,
         };
         let mut cache = self.comments.panel_heights.borrow_mut();
@@ -164,7 +163,7 @@ impl Review {
             }
             let measured =
                 thread_panel_height(thread, history, controls.clone(), width, window, cx);
-            ((f32::from(measured) / ROW).ceil() * ROW).min(2.0 * PANEL_MAX_HEIGHT)
+            ((f32::from(measured) / ROW).ceil() * ROW).min(INLINE_PANEL_MAX_HEIGHT)
         });
         let id = block_id(thread);
         Block {
@@ -319,7 +318,6 @@ mod tests {
         let key = PanelHeightKey {
             width: comment_measurement_width(px(300.0)),
             collapsed: false,
-            pending: false,
             typography: PanelTypography {
                 body: 16.0,
                 leading_body: 1.75,
@@ -365,15 +363,6 @@ mod tests {
             &thread,
             None,
             PanelHeightKey {
-                pending: true,
-                ..key
-            },
-            measure,
-        );
-        cache.height(
-            &thread,
-            None,
-            PanelHeightKey {
                 typography: PanelTypography {
                     body: 18.0,
                     ..key.typography
@@ -394,6 +383,6 @@ mod tests {
             },
             measure,
         );
-        assert_eq!(measurements.get(), 6);
+        assert_eq!(measurements.get(), 5);
     }
 }
