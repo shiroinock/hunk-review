@@ -102,6 +102,8 @@ impl FakeGh {
             &executable,
             r#"#!/bin/sh
 set -eu
+# The Nix build sandbox has /bin/sh but no cat.
+copy() { while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done; }
 root=${0%/*}
 at=0
 if [ -f "$root/count" ]; then read -r at < "$root/count"; fi
@@ -110,15 +112,15 @@ printf '%s\n' "$at" > "$root/count"
 printf '%s\n' "$@" > "$root/$at.args"
 if [ -f "$root/drafts-path" ]; then
     read -r drafts < "$root/drafts-path"
-    /bin/cat "$drafts" > "$root/$at.drafts"
+    copy < "$drafts" > "$root/$at.drafts"
 fi
 if [ "$4" = "-X" ] && [ -f "$root/expected-ref" ]; then
     read -r ref < "$root/expected-ref"
-    /bin/cat "$ref" > "$root/$at.ref"
+    copy < "$ref" > "$root/$at.ref"
 fi
-if [ "$4" = "-X" ]; then /bin/cat > "$root/$at.input"; fi
-if [ -f "$root/$at.out" ]; then /bin/cat "$root/$at.out"; fi
-if [ -f "$root/$at.err" ]; then /bin/cat "$root/$at.err" >&2; fi
+if [ "$4" = "-X" ]; then copy > "$root/$at.input"; fi
+if [ -f "$root/$at.out" ]; then copy < "$root/$at.out"; fi
+if [ -f "$root/$at.err" ]; then copy < "$root/$at.err" >&2; fi
 read -r status < "$root/$at.status"
 exit "$status"
 "#,
