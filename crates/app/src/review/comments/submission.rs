@@ -365,7 +365,18 @@ impl Review {
     fn finish_send(&mut self, drafts: Drafts, result: SendResult, cx: &mut Context<Self>) {
         let writing = &mut self.comments.writing;
         writing.drafts = Some(drafts);
-        if result.stopped.is_none() || result.sent > 0 || result.reviews_sent > 0 {
+        // Keep the summary only when GitHub surely created nothing; after an
+        // unknown failure a second press could post the same review twice.
+        let nothing_sent = result.sent == 0
+            && result.reviews_sent == 0
+            && matches!(
+                result.stopped,
+                Some(
+                    Stopped::Blocked(_)
+                        | Stopped::Send(SendError::Rejected { .. } | SendError::Other(_))
+                )
+            );
+        if !nothing_sent {
             writing.send = None;
         }
         writing.send_task = None;

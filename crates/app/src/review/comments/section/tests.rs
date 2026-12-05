@@ -642,7 +642,12 @@ fn confirmation_guards_and_send_results_refresh_comments(cx: &mut TestAppContext
             assert!(this.comments.read_generation > generation);
             assert_eq!(
                 this.comments.writing.send.is_none(),
-                matches!(expected, "comments.sent" | "comments.send_save")
+                // An unknown failure may have created the review on GitHub,
+                // so the confirmation closes instead of inviting a resend.
+                matches!(
+                    expected,
+                    "comments.sent" | "comments.send_save" | "comments.send_unknown"
+                )
             );
             assert_eq!(
                 this.drafts().count(),
