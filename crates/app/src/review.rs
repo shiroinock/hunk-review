@@ -191,11 +191,6 @@ impl DiffView {
         blocks.revision == Some(revision) && blocks.installed_width == blocks.width
     }
 
-    fn blocks_have_measured_width(&self) -> bool {
-        let blocks = self.blocks().borrow();
-        blocks.width.is_some() && blocks.width == blocks.installed_width
-    }
-
     fn set_blocks(&self, revision: u64, blocks: Vec<DiffBlock>, cx: &mut App) {
         let mut slots: Vec<_> = blocks
             .iter()
@@ -979,7 +974,8 @@ impl Review {
         }));
         self.invalidate_comment_targets();
         if version_changed {
-            self.refresh_comments_for_head_change(cx);
+            self.leave_comment_view(cx);
+            self.invalidate_comment_placement();
         }
         self.retry_comment_placement();
         self.retry_historical_comments();

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 
-use gpui::{App, Context, ElementId, Pixels, SharedString, WeakEntity, Window, px};
+use gpui::{App, Context, ElementId, Pixels, ScrollStrategy, SharedString, WeakEntity, Window, px};
 use hunk_review_core::comments::Thread;
 use lievre_gpui::tokens::space;
 use lievre_gpui::ui::ActiveTheme;
@@ -124,6 +124,30 @@ fn block_id(thread: &Thread) -> ElementId {
     SharedString::from(thread.id.clone()).into()
 }
 
+fn block_rows(view: &DiffView, id: &ElementId) -> Option<Range<usize>> {
+    view.blocks()
+        .borrow()
+        .slots
+        .iter()
+        .find(|slot| &slot.id == id)
+        .map(|slot| slot.start..slot.end)
+}
+
+fn show_block_end(view: &DiffView, end: usize, cx: &App) {
+    let scroll = view.scroll(cx);
+    let state = scroll.0.borrow();
+    let height = state.base_handle.bounds().size.height;
+    let top = state.deferred_scroll_to_item.map_or_else(
+        || -state.base_handle.offset().y,
+        |item| px(item.item_index as f32 * ROW),
+    );
+    drop(state);
+    if height > px(0.0) && px(end as f32 * ROW) > top + height {
+        let visible_rows = (f32::from(height) / ROW).floor() as usize;
+        scroll.scroll_to_item_strict(end.saturating_sub(visible_rows.max(1)), ScrollStrategy::Top);
+    }
+}
+
 impl Review {
     pub(super) fn thread_controls(
         &self,
@@ -243,26 +267,50 @@ impl Review {
             self.comments.block_revision += 1;
         }
         self.sync_section_block(window, cx);
+        let active = if let State::Ready(ready) = &self.state
+            && let Some(TabId::Pr(file)) = ready.active_tab()
+            && let Some(FileState::Shown { view, .. }) = ready.files.get(&file)
+        {
+            Some((file, view))
+        } else {
+            None
+        };
+        if self.comments.realign.as_ref().is_some_and(|(file, id)| {
+            active.is_none_or(|(selected, _)| selected != *file)
+                || !self
+                    .comments
+                    .reveal
+                    .as_ref()
+                    .is_some_and(|reveal| !reveal.pending && &reveal.thread.id == id)
+        }) {
+            self.comments.realign = None;
+        }
         if self.comments.placed.is_none() || self.comment_placement_is_loading() {
             // Keep the last installed rows and their scroll geometry until placement is ready.
             return;
         }
-        let State::Ready(ready) = &self.state else {
-            return;
-        };
-        let Some(TabId::Pr(file)) = ready.active_tab() else {
-            return;
-        };
-        let Some(FileState::Shown { view, .. }) = ready.files.get(&file) else {
+        let Some((file, view)) = active else {
             return;
         };
         let revision = self.comments.block_revision;
         if !view.blocks_are_current(revision) {
+            // Consume the request even when the rebuild keeps the same height.
+            let realign = self.comments.realign.take().and_then(|(_, thread_id)| {
+                let id = SharedString::from(thread_id).into();
+                let before = block_rows(view, &id)?;
+                Some((id, before.len()))
+            });
             view.set_blocks(
                 revision,
                 self.file_comment_blocks(file, view, window, cx),
                 cx,
             );
+            if let Some((id, old_height)) = realign
+                && let Some(rows) = block_rows(view, &id)
+                && rows.len() != old_height
+            {
+                show_block_end(view, rows.end, cx);
+            }
         }
     }
 
@@ -282,13 +330,7 @@ impl Review {
         view: &DiffView,
         thread: &Thread,
     ) -> Option<Range<usize>> {
-        let id = block_id(thread);
-        view.blocks()
-            .borrow()
-            .slots
-            .iter()
-            .find(|slot| slot.id == id)
-            .map(|slot| slot.start..slot.end)
+        block_rows(view, &block_id(thread))
     }
 }
 

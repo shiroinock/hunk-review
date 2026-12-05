@@ -16,7 +16,6 @@ use hunk_review_core::proc::redact;
 use hunk_review_core::session::Opened;
 use lievre_gpui::tokens::{radius, space, text};
 use lievre_gpui::ui::button::Badge;
-use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
 use super::versions::short_sha;
@@ -48,6 +47,7 @@ pub(super) struct ReviewComments {
     last_buried: Option<String>,
     section: Option<section::Section>,
     reveal: Option<Reveal>,
+    realign: Option<(usize, String)>,
     block_revision: u64,
     panel_heights: RefCell<blocks::PanelHeightCache>,
     panel_typography: Option<blocks::PanelTypography>,
@@ -105,16 +105,7 @@ struct Reveal {
     target: Option<Target>,
     comparison_hunk: Option<usize>,
     pending: bool,
-    waited_for_width: bool,
-    realign_after_resize: bool,
     placement_generation: Option<u64>,
-}
-
-fn notify_after_comment_layout(cx: &mut Context<Review>) {
-    let review = cx.weak_entity();
-    cx.defer(move |cx| {
-        let _ = review.update(cx, |_, cx| cx.notify());
-    });
 }
 
 fn author(thread: &Thread) -> &str {
@@ -290,21 +281,6 @@ fn place(
 }
 
 impl Review {
-    pub(super) fn refresh_comments_for_head_change(&mut self, cx: &mut Context<Self>) {
-        // Only a reveal already associated with a file can be resolved against the new head.
-        let mut reveal = self
-            .comments
-            .reveal
-            .take()
-            .filter(|reveal| reveal.pending && reveal.target.is_some());
-        if let Some(reveal) = &mut reveal {
-            reveal.waited_for_width = false;
-        }
-        self.leave_comment_view(cx);
-        self.comments.reveal = reveal;
-        self.invalidate_comment_placement();
-    }
-
     pub(super) fn cancel_comment_read(&mut self) {
         self.comments.read_generation += 1;
         self.comments.read_task = None;
@@ -680,10 +656,7 @@ impl Review {
         if let Some(section) = &self.comments.section {
             return Some(section.loaded());
         }
-        self.comments
-            .reveal
-            .as_ref()
-            .map(|reveal| !reveal.pending && !reveal.realign_after_resize)
+        self.comments.reveal.as_ref().map(|reveal| !reveal.pending)
     }
 
     pub(super) fn invalidate_comment_targets(&mut self) {
@@ -858,8 +831,6 @@ impl Review {
                 target: None,
                 comparison_hunk: None,
                 pending: true,
-                waited_for_width: false,
-                realign_after_resize: false,
                 placement_generation: Some(self.comments.placement_generation),
             });
             if self.comments.placement_failed == Some(self.comments.retry_epoch) {
@@ -881,8 +852,6 @@ impl Review {
                 target: Some(target),
                 comparison_hunk,
                 pending: true,
-                waited_for_width: false,
-                realign_after_resize: false,
                 placement_generation: None,
             });
             cx.notify();
@@ -892,6 +861,7 @@ impl Review {
     }
 
     pub(super) fn cancel_pending_comment_reveal(&mut self, cx: &mut Context<Self>) {
+        self.comments.realign = None;
         if self
             .comments
             .reveal
@@ -900,8 +870,6 @@ impl Review {
         {
             self.comments.reveal = None;
             cx.notify();
-        } else if let Some(reveal) = &mut self.comments.reveal {
-            reveal.realign_after_resize = false;
         }
     }
 
@@ -912,9 +880,7 @@ impl Review {
         let Some(reveal) = self.comments.reveal.as_ref() else {
             return;
         };
-        let realigning = reveal.realign_after_resize;
         if !reveal.pending
-            && !realigning
             && !reveal
                 .target
                 .is_some_and(|target| target.side == ColumnSide::Historical)
@@ -929,12 +895,12 @@ impl Review {
             self.comments.reveal = None;
             return;
         }
-        let State::Ready(ready) = &self.state else {
-            return;
-        };
         if self.comment_placement_is_loading() {
             return;
         }
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
         let index = self
             .threads()
             .iter()
@@ -949,7 +915,7 @@ impl Review {
         let destination =
             index.and_then(|index| self.comment_targets(cx).threads.get(index)?.destination);
         let thread = &reveal.thread;
-        if !reveal.pending && !realigning {
+        if !reveal.pending {
             if target.side == ColumnSide::Historical
                 && !destination.is_some_and(|destination| destination.target == target)
             {
@@ -970,43 +936,26 @@ impl Review {
             }
             return;
         }
-        let latest = destination.map_or(target, |destination| destination.target);
         if target.side == ColumnSide::Historical
             && self.comments.placed.is_some()
-            && (self.historical_reveal_is_loading(latest.file) || self.comparison_is_loading())
+            && (self.historical_reveal_is_loading(target.file) || self.comparison_is_loading())
         {
             return;
         }
-        if ready.active_tab() != Some(TabId::Pr(latest.file)) {
-            self.comments.reveal = None;
+        let latest = destination.map_or(target, |destination| destination.target);
+        if latest.file != target.file {
+            let mut reveal = self.comments.reveal.take().unwrap();
+            self.open_file(latest.file, cx);
+            reveal.target = Some(latest);
+            self.comments.reveal = Some(reveal);
+            cx.notify();
             return;
         }
-        let mut realign_after_resize = false;
         let revealed = match ready.files.get(&latest.file) {
             None | Some(FileState::Loading) => return,
             Some(FileState::Shown { view, .. }) => {
                 let rows = view.diff(cx).rows.len();
                 if let Some(destination) = destination {
-                    if destination.after.is_some() {
-                        let blocks = view.blocks().borrow();
-                        let width_changed = blocks.installed_width != blocks.width;
-                        if blocks.revision != Some(self.comments.block_revision)
-                            || (realigning && width_changed)
-                        {
-                            return;
-                        }
-                        if !reveal.waited_for_width
-                            && blocks.installed_width.is_none()
-                            && blocks.width.is_none()
-                        {
-                            // Allow the active diff one prepaint. A zero-width diff may never
-                            // supply a measurement, so schedule the retry independently.
-                            self.comments.reveal.as_mut().unwrap().waited_for_width = true;
-                            notify_after_comment_layout(cx);
-                            return;
-                        }
-                        realign_after_resize = !realigning && width_changed;
-                    }
                     let scroll = view.scroll(cx);
                     let draw = |row: Option<usize>| {
                         row.and_then(|row| view.drawn_row(row.min(rows.saturating_sub(1)), cx))
@@ -1020,19 +969,7 @@ impl Review {
                         } else {
                             self.body_height.get()
                         };
-                        let top = blocks::thread_reveal_top(
-                            first,
-                            draw(destination.after),
-                            block.end,
-                            height,
-                        );
-                        if realigning {
-                            // If the block itself now exceeds the viewport, show its end.
-                            let visible_rows = (f32::from(height) / ROW).floor() as usize;
-                            top.map(|top| top.max(block.end.saturating_sub(visible_rows.max(1))))
-                        } else {
-                            top
-                        }
+                        blocks::thread_reveal_top(first, draw(destination.after), block.end, height)
                     } else {
                         first.or_else(|| draw(destination.after))
                     };
@@ -1060,10 +997,7 @@ impl Review {
                 reveal.target = Some(latest);
                 reveal.comparison_hunk = comparison_hunk;
                 reveal.pending = false;
-                reveal.realign_after_resize = realign_after_resize;
-                if realign_after_resize {
-                    notify_after_comment_layout(cx);
-                }
+                self.comments.realign = Some((latest.file, reveal.thread.id.clone()));
             }
         } else if self.timeline.is_some() {
             self.open_comment_section(thread.clone(), cx);

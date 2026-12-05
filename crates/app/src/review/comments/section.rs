@@ -303,6 +303,7 @@ impl Review {
         let expected_now = now.clone();
         let expected_base = opened.merge_base.clone();
         self.comments.reveal = None;
+        self.comments.realign = None;
         self.clear_all_hover(cx);
         self.clear_note(cx);
         self.deferred_navigation = None;
@@ -366,7 +367,6 @@ impl Review {
                 if !same_anchor(&reveal.thread, thread) {
                     reveal.target = None;
                     reveal.pending = true;
-                    reveal.realign_after_resize = false;
                 }
                 reveal.thread = thread.clone();
                 self.comments.reveal = Some(reveal);
@@ -389,6 +389,7 @@ impl Review {
     }
 
     pub(in crate::review) fn leave_comment_view(&mut self, cx: &mut Context<Self>) {
+        self.comments.realign = None;
         if self.comments.section.take().is_some() | self.comments.reveal.take().is_some() {
             cx.notify();
         }
@@ -666,7 +667,7 @@ fn section_diff(
     let initial_scroll = anchor
         .as_ref()
         .zip(block_end)
-        .filter(|_| !initial_scroll_done.get() && view.blocks_have_measured_width())
+        .filter(|_| !initial_scroll_done.get())
         .map(|(range, block_end)| {
             let diff = view.diff(cx);
             let first = diff
