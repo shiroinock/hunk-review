@@ -820,6 +820,8 @@ fn assert_thread_fits(
         last.bottom() <= action.top(),
         "{last:?} overlaps {action:?}"
     );
+    // These fixtures wrap identically at the drawn width and the rounded-down width.
+    // Other widths may leave one extra line box for each extra measurement wrap.
     assert!(
         body.bottom() - last.bottom() < px(ROW),
         "extra space after {last_entry}: {last:?} in {body:?}"
@@ -1156,6 +1158,61 @@ fn resizing_remeasures_after_the_last_width_change(cx: &mut TestAppContext) {
     });
     advance_resize_clock(cx, 150);
     assert_eq!(view.blocks().borrow().installed_width, Some(target));
+}
+
+#[gpui::test]
+fn returning_to_a_tab_applies_the_new_width_without_waiting(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_second_file();
+    let paragraph = JAPANESE_PHRASE.repeat(6);
+    fixture.set_comment_body(&[paragraph.as_str(); 3].join("\n\n"));
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    cx.simulate_resize(size(px(1450.0), px(900.0)));
+    wait_for_review(cx, &review);
+    advance_resize_clock(cx, 150);
+    let (first, wide, rows) = cx.update(|_, cx| {
+        let review = review.read(cx);
+        let view = review.shown().unwrap();
+        let width = view.blocks().borrow().installed_width.unwrap();
+        let rows = review
+            .thread_block_rows(&view, &review.threads()[3])
+            .unwrap();
+        (view, width, rows)
+    });
+
+    cx.update(|_, cx| review.update(cx, |review, cx| review.open_file(1, cx)));
+    wait_for_review(cx, &review);
+    cx.simulate_resize(size(px(810.0), px(900.0)));
+    draw(cx);
+    advance_resize_clock(cx, 150);
+    let narrow = cx.update(|_, cx| {
+        let view = review.read(cx).shown().unwrap();
+        view.blocks().borrow().width.unwrap()
+    });
+    assert!(narrow < wide);
+    assert_eq!(first.blocks().borrow().installed_width, Some(wide));
+
+    cx.update(|_, cx| review.update(cx, |review, cx| review.select_tab(TabId::Pr(0), cx)));
+    draw(cx);
+    draw(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let view = review.shown().unwrap();
+        assert!(Rc::ptr_eq(first.blocks(), view.blocks()));
+        assert_eq!(view.blocks().borrow().installed_width, Some(narrow));
+        assert!(view.blocks().borrow().resize_task.is_none());
+        let resized = review
+            .thread_block_rows(&view, &review.threads()[3])
+            .unwrap();
+        assert!(resized.len() > rows.len());
+    });
+    assert_thread_fits(
+        cx,
+        "comment-inline-visible",
+        "comment-message-0",
+        "comment-messages-visible",
+        "comment-resolve-visible",
+    );
 }
 
 #[gpui::test]

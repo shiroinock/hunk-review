@@ -3,7 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -95,10 +95,17 @@ struct BlockSlot {
 
 fn comment_measurement_width(width: Pixels) -> Pixels {
     const STEP: f32 = 16.0;
+    // A narrower measurement avoids clipping. Extra wrapped lines can leave more space
+    // at the drawn width than rounding the height to one row would add on its own.
     px((f32::from(width) / STEP).floor().max(1.0) * STEP)
 }
 
 impl DiffBlocks {
+    fn clear_width_observation(&mut self) {
+        self.observed_width = None;
+        self.resize_task = None;
+    }
+
     fn display_row(&self, line: usize) -> usize {
         let before = self.slots.partition_point(|slot| slot.line < line);
         self.slots[..before]
@@ -131,6 +138,7 @@ impl DiffView {
                 // The list has prepainted. Its viewport excludes the diff frame's border.
                 let viewport = diff.scroll(cx).0.borrow().base_handle.bounds().size.width;
                 if viewport <= px(0.0) {
+                    diff.blocks().borrow_mut().clear_width_observation();
                     return;
                 }
                 let width = viewport - px(if hunks { GUTTER } else { 0.0 });
@@ -160,7 +168,10 @@ impl DiffView {
     ) {
         const RESIZE_DELAY: Duration = Duration::from_millis(150);
         let mut blocks = self.blocks().borrow_mut();
-        if blocks.observed_width == Some(observed) {
+        let shared_changed = blocks.observed_width.is_some_and(|previous| {
+            blocks.last_width.get() != Some(comment_measurement_width(previous))
+        });
+        if blocks.observed_width == Some(observed) && !shared_changed {
             return;
         }
         let first = blocks.observed_width.replace(observed).is_none();
@@ -170,7 +181,7 @@ impl DiffView {
         if blocks.width == Some(width) {
             return;
         }
-        if first || blocks.slots.is_empty() {
+        if first || shared_changed || blocks.slots.is_empty() {
             blocks.width = Some(width);
             if !blocks.slots.is_empty() {
                 let review = review.clone();
@@ -655,6 +666,7 @@ pub struct Review {
     comparison: comparison::Comparison,
     comments: comments::ReviewComments,
     comment_widths: CommentWidths,
+    visible_comment_diff: Option<Weak<RefCell<DiffBlocks>>>,
     pinned: Option<String>,
     cleanup_started: bool,
     worker: Option<Worker>,
@@ -816,6 +828,7 @@ impl Review {
             comparison: comparison::Comparison::default(),
             comments: comments::ReviewComments::default(),
             comment_widths: Default::default(),
+            visible_comment_diff: None,
             pinned: None,
             cleanup_started: false,
             worker: None,
@@ -1833,6 +1846,33 @@ impl Review {
             .children(self.revealed_thread(cx))
             .into_any_element()
     }
+
+    fn update_comment_diff_visibility(&mut self) {
+        let visible = if self.in_comment_section() {
+            self.section_diff_view()
+        } else if let State::Ready(ready) = &self.state
+            && let Some(TabId::Pr(file)) = ready.active_tab()
+            && let Some(FileState::Shown { view, .. }) = ready.files.get(&file)
+        {
+            Some(view)
+        } else {
+            None
+        };
+        let visible = visible.map(|view| Rc::downgrade(view.blocks()));
+        if self
+            .visible_comment_diff
+            .as_ref()
+            .zip(visible.as_ref())
+            .is_some_and(|(previous, current)| previous.ptr_eq(current))
+        {
+            return;
+        }
+        let previous = self.visible_comment_diff.as_ref().and_then(Weak::upgrade);
+        if let Some(previous) = previous {
+            previous.borrow_mut().clear_width_observation();
+        }
+        self.visible_comment_diff = visible;
+    }
 }
 
 fn file_name(path: &str) -> String {
@@ -1845,6 +1885,7 @@ impl Render for Review {
         self.sync_comment_placement(cx);
         self.sync_comment_blocks(window, cx);
         self.finish_comment_reveal(cx);
+        self.update_comment_diff_visibility();
         let (focus, _) = self.focus.get_or_insert_with(|| {
             let focus = cx.focus_handle();
             window.focus(&focus, cx);

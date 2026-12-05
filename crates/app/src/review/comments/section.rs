@@ -408,6 +408,14 @@ impl Review {
         Some(self.comments.section.as_ref()?.element(self, cx))
     }
 
+    pub(in crate::review) fn section_diff_view(&self) -> Option<&DiffView> {
+        let content = self.comments.section.as_ref()?.content.as_ref()?;
+        match &content.view {
+            SectionView::Diff(view) => Some(view),
+            _ => None,
+        }
+    }
+
     pub(super) fn sync_section_block(&self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(section) = &self.comments.section else {
             return;
