@@ -1,0 +1,585 @@
+use std::collections::{HashMap, HashSet};
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Subscription, Task, div, px,
+};
+use hunk_review_core::comments::{CommentAnchor, GhSink, Preflight, ReviewEvent, SendError};
+use hunk_review_core::drafts::{Draft, Drafts};
+use hunk_review_core::i18n::{t, t_args};
+use hunk_review_core::send::{Blocked, SendResult, SendSelection, Stopped, plan_send, send};
+use hunk_review_core::session::{FileView, Opened};
+use hunk_review_core::timeline::{CommitState, TimelineEntry};
+use lievre_gpui::tokens::{space, text};
+use lievre_gpui::ui::button::{Button, Size, Variant};
+use lievre_gpui::ui::textarea::{Textarea, TextareaEvent};
+use lievre_gpui::ui::{ActiveTheme, hsla};
+
+use super::write::thread_root;
+use super::{Review, Session, State, range, short_sha};
+
+pub(super) struct Confirmation {
+    pub(super) event: ReviewEvent,
+    pub input: Entity<Textarea>,
+    pub original: String,
+    _events: Subscription,
+    validation: Option<Task<()>>,
+    scope: Option<SendScope>,
+}
+
+struct SendScope {
+    head: String,
+    versions: Vec<String>,
+    anchors: HashMap<String, Vec<CommentAnchor>>,
+}
+
+impl SendScope {
+    fn selection<'a>(
+        &'a self,
+        event: ReviewEvent,
+        summary: &'a str,
+        reply_roots: &'a HashSet<u64>,
+        in_hunk: &'a dyn Fn(&str, &CommentAnchor) -> bool,
+    ) -> SendSelection<'a> {
+        SendSelection {
+            event,
+            summary,
+            loaded_head: &self.head,
+            versions: &self.versions,
+            reply_roots,
+            in_hunk,
+            empty_comment_fallback: false,
+        }
+    }
+
+    fn contains(&self, commit: &str, anchor: &CommentAnchor) -> bool {
+        self.anchors
+            .get(commit)
+            .is_some_and(|anchors| anchors.contains(anchor))
+    }
+}
+
+fn validate(head: &Opened, session: &Session, versions: Vec<String>, drafts: &Drafts) -> SendScope {
+    let mut anchors = HashMap::new();
+    for (sha, entries) in drafts.by_commit() {
+        if !versions.iter().any(|version| version == sha) || !hunk_review_core::pr::is_oid(sha) {
+            continue;
+        }
+        // Keep confirmation local, even if a timeline commit disappeared from the cache.
+        let version = if head.shown_head() == sha {
+            head.clone()
+        } else {
+            if head
+                .repo
+                .rev_parse(&session.runner, &session.git, sha)
+                .is_none()
+            {
+                continue;
+            }
+            let Ok(version) = head.at_version(session, sha) else {
+                continue;
+            };
+            version
+        };
+        let mut files = HashMap::new();
+        let mut valid = Vec::new();
+        for draft in entries {
+            let Draft::Comment { anchor, .. } = draft else {
+                continue;
+            };
+            let file = files.entry(anchor.path.as_str()).or_insert_with(|| {
+                let file = version
+                    .files
+                    .iter()
+                    .find(|file| file.raw.path() == anchor.path.as_bytes())?;
+                if file.binary {
+                    return None;
+                }
+                let FileView::Text {
+                    layout, old, new, ..
+                } = version.load_file(session, file).ok()?
+                else {
+                    return None;
+                };
+                Some((
+                    crate::review::file_diff(&layout, &old, &new).hunks,
+                    file.raw.has_old() && file.raw.path() != file.raw.old_path,
+                ))
+            });
+            if file
+                .as_ref()
+                .is_some_and(|(hunks, renamed)| range::in_hunk(hunks, anchor, *renamed))
+            {
+                valid.push(anchor.clone());
+            }
+        }
+        anchors.insert(sha.to_owned(), valid);
+    }
+    SendScope {
+        head: head.info.head_ref_oid.clone(),
+        versions,
+        anchors,
+    }
+}
+
+fn outcome(result: &SendResult) -> (&'static str, Option<String>) {
+    let key = match &result.stopped {
+        None => "comments.sent",
+        Some(Stopped::Blocked(Blocked::PendingReview)) => "comments.pending",
+        Some(Stopped::Blocked(Blocked::HeadMoved)) => "comments.head_moved",
+        Some(Stopped::Send(SendError::Unknown { .. })) => "comments.send_unknown",
+        Some(Stopped::Send(_)) => "comments.send_failed",
+        Some(Stopped::Save(_)) if result.sent > 0 || result.reviews_sent > 0 => {
+            "comments.send_save"
+        }
+        Some(Stopped::Save(_)) => "comments.draft_error",
+    };
+    let commit = matches!(
+        result.stopped,
+        Some(Stopped::Send(SendError::Rejected { status: 422, .. }))
+    )
+    .then(|| result.rejected_commit.clone())
+    .flatten();
+    (key, commit)
+}
+
+fn can_submit(event: ReviewEvent, count: usize, summary: &str) -> bool {
+    match event {
+        ReviewEvent::Comment => count > 0 || !summary.trim().is_empty(),
+        ReviewEvent::Approve => true,
+        ReviewEvent::RequestChanges => !summary.trim().is_empty(),
+    }
+}
+
+struct DisabledReason;
+
+impl gpui::Render for DisabledReason {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.palette();
+        div()
+            .p(px(space::S2))
+            .bg(hsla(p.surface_raised))
+            .text_color(hsla(p.text))
+            .text_size(px(text::SM))
+            .child(t("comments.own_pr"))
+    }
+}
+
+impl Review {
+    fn pending_review(&self) -> bool {
+        self.comments
+            .threads
+            .as_ref()
+            .is_some_and(|threads| threads.pending_review)
+    }
+
+    fn own_pull_request(&self) -> bool {
+        self.comments.threads.as_ref().is_some_and(|threads| {
+            threads
+                .author
+                .as_deref()
+                .is_some_and(|author| author.eq_ignore_ascii_case(&threads.viewer))
+        })
+    }
+
+    pub(in crate::review::comments) fn send_available(&self) -> bool {
+        self.comments.threads.is_some()
+            && !self.comments.read_failed
+            && !self.pending_review()
+            && self.comments.writing.drafts.is_some()
+            && self.comments.writing.send_task.is_none()
+            && !self.reloading
+            && self.pending_version.is_none()
+    }
+
+    fn reply_roots(&self) -> HashSet<u64> {
+        self.threads().iter().filter_map(thread_root).collect()
+    }
+
+    fn send_versions(&self, head: &str) -> Vec<String> {
+        let mut versions: Vec<_> = self
+            .timeline_entries()
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|entry| match entry {
+                TimelineEntry::Commit(commit) if commit.state == CommitState::Current => {
+                    Some(commit.sha.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        if !versions.iter().any(|version| version == head) {
+            versions.push(head.to_owned());
+        }
+        versions
+    }
+
+    fn open_send(&mut self, cx: &mut Context<Self>) {
+        if !self.send_available()
+            || self.comments.writing.send.is_some()
+            || !self.guard_write("open-send", Self::open_send, cx)
+        {
+            return;
+        }
+        let Some(head) = self.head.clone() else {
+            return;
+        };
+        let drafts = self.comments.writing.drafts.clone().unwrap();
+        let original = drafts.review_body().unwrap_or_default().to_owned();
+        let input = cx.new(|cx| {
+            Textarea::new(t("comments.summary"), cx)
+                .min_lines(2)
+                .max_lines(5)
+                .placeholder(t("comments.summary"))
+        });
+        let events = cx.subscribe(&input, |this, _, event, cx| match event {
+            TextareaEvent::Changed => {
+                this.comments.writing.discard = None;
+                cx.notify();
+            }
+            TextareaEvent::Submit => this.submit_review(cx),
+            TextareaEvent::Cancel => this.cancel_send(cx),
+        });
+        let session = self.session.clone();
+        let versions = self.send_versions(&head.info.head_ref_oid);
+        let task = cx
+            .background_executor()
+            .spawn(async move { validate(&head, &session, versions, &drafts) });
+        let validation = cx.spawn(async move |this, cx| {
+            let scope = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(send) = &mut this.comments.writing.send {
+                    send.scope = Some(scope);
+                    send.validation = None;
+                    cx.notify();
+                }
+            });
+        });
+        self.comments.writing.notice = None;
+        self.comments.writing.pending_focus = Some((input.clone(), original.clone()));
+        self.comments.writing.send = Some(Confirmation {
+            event: ReviewEvent::Comment,
+            input,
+            original,
+            _events: events,
+            validation: Some(validation),
+            scope: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn cancel_send(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_discard("cancel-send", cx) {
+            return;
+        }
+        self.guard_write("cancel-send", |_, _| {}, cx);
+    }
+
+    fn select_event(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
+        if self.send_available()
+            && (event == ReviewEvent::Comment || !self.own_pull_request())
+            && let Some(send) = &mut self.comments.writing.send
+        {
+            send.event = event;
+            cx.notify();
+        }
+    }
+
+    pub(in crate::review::comments) fn sendable(&self, cx: &App) -> Option<(usize, Vec<String>)> {
+        let send = self.comments.writing.send.as_ref()?;
+        let scope = send.scope.as_ref()?;
+        let drafts = self.comments.writing.drafts.as_ref()?;
+        let roots = self.reply_roots();
+        let in_hunk = |commit: &str, anchor: &CommentAnchor| scope.contains(commit, anchor);
+        let selection = scope.selection(send.event, send.input.read(cx).text(), &roots, &in_hunk);
+        let plan = plan_send(
+            drafts,
+            &selection,
+            &Preflight {
+                head: scope.head.clone(),
+                pending_review: false,
+            },
+        )
+        .ok()?;
+        Some((drafts.count() - plan.unsendable.len(), plan.unsendable))
+    }
+
+    fn submit_review(&mut self, cx: &mut Context<Self>) {
+        if !self.send_available() || self.comments.writing.discard.is_some() {
+            return;
+        }
+        let Some((count, _)) = self.sendable(cx) else {
+            return;
+        };
+        let confirmation = self.comments.writing.send.as_ref().unwrap();
+        let summary = confirmation.input.read(cx).text();
+        let summary = if summary.trim().is_empty() {
+            String::new()
+        } else {
+            summary.to_owned()
+        };
+        let event = confirmation.event;
+        if !can_submit(event, count, &summary)
+            || (event != ReviewEvent::Comment && self.own_pull_request())
+        {
+            return;
+        }
+        let scope = confirmation.scope.as_ref().unwrap();
+        let Some(head) = self
+            .head
+            .clone()
+            .filter(|head| head.info.head_ref_oid == scope.head)
+        else {
+            return;
+        };
+        let scope = SendScope {
+            head: scope.head.clone(),
+            versions: scope.versions.clone(),
+            anchors: scope.anchors.clone(),
+        };
+        let mut drafts = self.comments.writing.drafts.clone().unwrap();
+        let roots = self.reply_roots();
+        let session = self.session.clone();
+        let task = cx.background_executor().spawn(async move {
+            let sink = GhSink {
+                runner: &session.runner,
+                gh: &session.gh,
+            };
+            let in_hunk = |commit: &str, anchor: &CommentAnchor| scope.contains(commit, anchor);
+            let selection = scope.selection(event, &summary, &roots, &in_hunk);
+            let url = head.pr.https_url();
+            let review = head.interdiff(&session, &url);
+            let result = head.with_attempted(|attempted| {
+                send(&sink, &mut drafts, &selection, &review, attempted)
+            });
+            (drafts, result)
+        });
+        self.comments.writing.send_task = Some(cx.spawn(async move |this, cx| {
+            let (drafts, result) = task.await;
+            let _ = this.update(cx, |this, cx| this.finish_send(drafts, result, cx));
+        }));
+        cx.notify();
+    }
+
+    fn finish_send(&mut self, drafts: Drafts, result: SendResult, cx: &mut Context<Self>) {
+        let writing = &mut self.comments.writing;
+        writing.drafts = Some(drafts);
+        // Keep the summary only when GitHub surely created nothing; after an
+        // unknown failure a second press could post the same review twice.
+        let nothing_sent = result.sent == 0
+            && result.reviews_sent == 0
+            && matches!(
+                result.stopped,
+                Some(
+                    Stopped::Blocked(_)
+                        | Stopped::Save(_)
+                        | Stopped::Send(SendError::Rejected { .. } | SendError::Other(_))
+                )
+            );
+        if !nothing_sent {
+            writing.send = None;
+        }
+        writing.send_task = None;
+        writing.notice = Some(outcome(&result));
+        self.comments.block_revision += 1;
+        self.read_comments(cx);
+        cx.notify();
+    }
+
+    pub(in crate::review) fn send_button(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .id("send-review-control")
+            .debug_selector(|| "send-review-control".into())
+            .child(
+                Button::new("send", t("comments.send"))
+                    .size(Size::Sm)
+                    .disabled(!self.send_available() || self.comments.writing.send.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_send(cx))),
+            )
+    }
+
+    pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let notice = self.comments.writing.notice.as_ref();
+        let pending =
+            self.pending_review() && !notice.is_some_and(|notice| notice.0 == "comments.pending");
+        if !pending && notice.is_none() {
+            return None;
+        }
+        let p = cx.palette();
+        Some(
+            div()
+                .id("review-send-notice")
+                .debug_selector(|| "review-send-notice".into())
+                .flex()
+                .flex_col()
+                .px(px(space::S3))
+                .py(px(space::S2))
+                .bg(hsla(p.warning_soft))
+                .text_color(hsla(p.warning))
+                .children(pending.then(|| t("comments.pending")))
+                .children(notice.map(|notice| {
+                    div().flex().gap(px(space::S2)).child(t(notice.0)).children(
+                        notice
+                            .1
+                            .as_ref()
+                            .map(|sha| t_args("comments.reviews", &[("sha", &short_sha(sha))])),
+                    )
+                }))
+                .into_any_element(),
+        )
+    }
+
+    pub(in crate::review) fn send_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let send = self.comments.writing.send.as_ref()?;
+        let summary = send.input.read(cx).text();
+        let needs_summary = send.event == ReviewEvent::RequestChanges && summary.trim().is_empty();
+        let (count, unsendable) = self.sendable(cx).unwrap_or_default();
+        let busy = self.comments.writing.send_task.is_some();
+        let own = self.own_pull_request();
+        let disabled = !self.send_available()
+            || send.scope.is_none()
+            || (send.event != ReviewEvent::Comment && own)
+            || !can_submit(send.event, count, summary);
+        let latest = match (&self.state, &self.head) {
+            (State::Ready(ready), Some(head))
+                if send.event != ReviewEvent::Comment
+                    && ready.opened.shown_head() != head.info.head_ref_oid =>
+            {
+                Some(t_args(
+                    "comments.reviews_latest",
+                    &[("sha", &short_sha(&head.info.head_ref_oid))],
+                ))
+            }
+            _ => None,
+        };
+        let p = cx.palette();
+        Some(
+            div()
+                .id("send-confirmation")
+                .debug_selector(|| "send-confirmation".into())
+                .flex()
+                .flex_col()
+                .gap(px(space::S2))
+                .p(px(space::S3))
+                .bg(hsla(p.surface))
+                .child(
+                    div().flex().gap(px(space::S2)).children(
+                        [
+                            ("review-comment", "comments.comment", ReviewEvent::Comment),
+                            ("review-approve", "comments.approve", ReviewEvent::Approve),
+                            (
+                                "review-request-changes",
+                                "comments.request_changes",
+                                ReviewEvent::RequestChanges,
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, event)| {
+                            let unavailable = own && event != ReviewEvent::Comment;
+                            div()
+                                .id(id)
+                                .debug_selector(move || id.into())
+                                .when(unavailable, |el| {
+                                    el.tooltip(|_, cx| cx.new(|_| DisabledReason).into())
+                                })
+                                .child(
+                                    Button::new(id, t(label))
+                                        .size(Size::Sm)
+                                        .variant(if event == send.event {
+                                            Variant::Primary
+                                        } else {
+                                            Variant::Secondary
+                                        })
+                                        .disabled(unavailable || busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_event(event, cx)
+                                        })),
+                                )
+                        }),
+                    ),
+                )
+                .children(latest)
+                .when_else(
+                    busy,
+                    |panel| {
+                        panel.child(
+                            div()
+                                .px(px(space::S2))
+                                .py(px(space::S1))
+                                .text_color(hsla(p.muted))
+                                .child(summary.to_owned()),
+                        )
+                    },
+                    |panel| panel.child(send.input.clone()),
+                )
+                .children(needs_summary.then(|| {
+                    div()
+                        .text_color(hsla(p.warning))
+                        .child(t("comments.needs_summary"))
+                }))
+                .children((!unsendable.is_empty()).then(|| {
+                    div()
+                        .id("unsendable-drafts")
+                        .max_h(px(168.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .child(t_args(
+                            "comments.unsendable",
+                            &[("count", &unsendable.len())],
+                        ))
+                        .children(
+                            self.drafts()
+                                .filter(|draft| unsendable.iter().any(|id| id == draft.id()))
+                                .map(|draft| self.draft_element(draft, false, cx)),
+                        )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(space::S2))
+                        .child(
+                            div()
+                                .id("submit-review-control")
+                                .debug_selector(|| "submit-review-control".into())
+                                .child(
+                                    Button::new(
+                                        "submit-review",
+                                        if count == 0 {
+                                            t("comments.send_review").to_owned()
+                                        } else {
+                                            t_args("comments.send_count", &[("count", &count)])
+                                        },
+                                    )
+                                    .size(Size::Sm)
+                                    .variant(Variant::Primary)
+                                    .disabled(disabled)
+                                    .on_click(cx.listener(|this, _, _, cx| this.submit_review(cx))),
+                                ),
+                        )
+                        .child(
+                            Button::new("cancel-send", t("comments.cancel"))
+                                .size(Size::Sm)
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_send(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn capture_open_send(&mut self, cx: &mut Context<Self>) {
+        self.open_send(cx);
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn capture_send_ready(&self) -> bool {
+        self.comments
+            .writing
+            .send
+            .as_ref()
+            .is_some_and(|send| send.scope.is_some())
+    }
+}

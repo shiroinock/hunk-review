@@ -102,6 +102,12 @@ impl Review {
             .then_some((at.file, previous.head.as_str()))
     }
 
+    pub(super) fn comment_comparison_hunk(&self, file: usize) -> Option<usize> {
+        let (compared, _) = self.comment_comparison()?;
+        let (selection, _) = self.comparison.painted.as_ref()?;
+        (compared == file).then_some(selection.hunk)
+    }
+
     pub(super) fn comment_historical_row(&self, file: usize, line: u32) -> Option<usize> {
         let (at, numbers) = self.comparison.painted.as_ref()?;
         if self.comment_comparison()?.0 != file || at.file != file {
@@ -167,10 +173,25 @@ impl Review {
         if matches!(&mode, CompareFrom::Pinned(sha) if self.pinned.as_ref() != Some(sha)) {
             return;
         }
+        if mode == self.compare_from {
+            return;
+        }
+        let requested = mode.clone();
+        if !self.guard_write(
+            format!("compare-{mode:?}"),
+            move |this, cx| this.set_compare_from(requested, cx),
+            cx,
+        ) {
+            return;
+        }
+        self.apply_compare_from(mode, cx);
+    }
+
+    fn apply_compare_from(&mut self, mode: CompareFrom, cx: &mut Context<Self>) {
         self.compare_from = mode;
         self.retry_historical_comments();
         self.clear_comparison_feedback(cx);
-        self.sync_comparison(cx);
+        self.update_comparison(cx);
         cx.notify();
     }
 
@@ -190,13 +211,23 @@ impl Review {
         if !self.timeline_contains(sha) {
             return;
         }
+        let requested = sha.to_owned();
+        if matches!(self.compare_from, CompareFrom::Pinned(_))
+            && !self.guard_write(
+                format!("pin-version-{sha}"),
+                move |this, cx| this.pin_version(&requested, cx),
+                cx,
+            )
+        {
+            return;
+        }
         self.pinned = (self.pinned.as_deref() != Some(sha)).then(|| sha.to_owned());
         if matches!(self.compare_from, CompareFrom::Pinned(_)) {
             let mode = self
                 .pinned
                 .clone()
                 .map_or(CompareFrom::Last, CompareFrom::Pinned);
-            self.set_compare_from(mode, cx);
+            self.apply_compare_from(mode, cx);
         } else {
             cx.notify();
         }
@@ -210,7 +241,8 @@ impl Review {
         {
             self.pinned = None;
             if matches!(self.compare_from, CompareFrom::Pinned(_)) {
-                self.set_compare_from(CompareFrom::Last, cx);
+                // A timeline refresh keeps editors open, even if an inline block is lost.
+                self.apply_compare_from(CompareFrom::Last, cx);
             }
         }
     }
@@ -266,6 +298,12 @@ impl Review {
     }
 
     pub(super) fn sync_comparison(&mut self, cx: &mut Context<Self>) {
+        if !self.writing_is_open() {
+            self.update_comparison(cx);
+        }
+    }
+
+    fn update_comparison(&mut self, cx: &mut Context<Self>) {
         let at = self.comparison_selection(cx);
         if self
             .comparison

@@ -22,11 +22,15 @@ use super::versions::short_sha;
 use super::{DiffView, FileState, Review, Session, State, TabId};
 
 mod blocks;
+mod range;
 mod resolve;
 mod section;
+mod submission;
+mod write;
 
 #[derive(Default)]
 pub(super) struct ReviewComments {
+    writing: write::Writing,
     read_generation: u64,
     read_task: Option<Task<()>>,
     threads: Option<Arc<Threads>>,
@@ -495,6 +499,8 @@ impl Review {
                     }
                     Err(error) => {
                         this.comments.placement_failed = Some(attempt);
+                        // Rebuild any blocks installed with provisional thread rows.
+                        this.comments.block_revision += 1;
                         if this.comments.placed.is_none()
                             && this
                                 .comments
@@ -816,6 +822,13 @@ impl Review {
     }
 
     fn open_thread(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.guard_write(
+            format!("open-thread-{index}"),
+            move |this, cx| this.open_thread(index, cx),
+            cx,
+        ) {
+            return;
+        }
         let Some(thread) = self.threads().get(index).cloned() else {
             return;
         };
@@ -872,7 +885,7 @@ impl Review {
     }
 
     pub(super) fn finish_comment_reveal(&mut self, cx: &mut Context<Self>) {
-        if self.in_comment_section() {
+        if self.in_comment_section() || self.writing_is_open() {
             return;
         }
         let Some(reveal) = self.comments.reveal.as_ref() else {
@@ -1049,12 +1062,19 @@ impl Review {
         {
             return None;
         }
-        Some(section::thread_panel(
-            &reveal.thread,
-            None,
-            self.thread_controls(&reveal.thread, false, cx),
-            cx,
-        ))
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .child(section::thread_panel(
+                    &reveal.thread,
+                    None,
+                    self.thread_controls(&reveal.thread, false, cx),
+                    cx,
+                ))
+                .children(self.fallback_thread_drafts(&reveal.thread, cx))
+                .into_any_element(),
+        )
     }
 
     fn buried_in_file(&self, cx: &App) -> Option<&[usize]> {
@@ -1168,7 +1188,26 @@ impl Review {
         cx: &Context<Self>,
     ) -> Option<AnyElement> {
         let indices: Vec<_> = self.timeline_indices(row).collect();
-        if indices.is_empty() {
+        let drafts = self
+            .drafts()
+            .filter(|draft| {
+                let sha = match row {
+                    TimelineRow::Commit(sha) | TimelineRow::Kept(sha) => sha,
+                    TimelineRow::Unavailable => return false,
+                };
+                match draft {
+                    hunk_review_core::drafts::Draft::Comment { commit, .. } => commit == sha,
+                    hunk_review_core::drafts::Draft::Reply { reply_to, .. } => {
+                        self.threads().iter().any(|thread| {
+                            write::thread_root(thread) == Some(*reply_to)
+                                && thread.commit.as_ref() == Some(sha)
+                        })
+                    }
+                }
+            })
+            .map(|draft| self.draft_list_entry(draft, cx))
+            .collect::<Vec<_>>();
+        if indices.is_empty() && drafts.is_empty() {
             return None;
         }
         let p = *cx.palette();
@@ -1217,6 +1256,7 @@ impl Review {
                                 .child(Badge::new(t("comments.resolved")))
                         }))
                 }))
+                .children(drafts)
                 .into_any_element(),
         )
     }
@@ -1304,7 +1344,11 @@ impl Review {
 
     pub(super) fn threads_group(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let threads = self.threads();
-        if threads.is_empty() {
+        let drafts = self
+            .drafts()
+            .map(|draft| self.draft_list_entry(draft, cx))
+            .collect::<Vec<_>>();
+        if threads.is_empty() && drafts.is_empty() {
             return None;
         }
         let resolved = threads.iter().filter(|thread| thread.resolved).count();
@@ -1361,6 +1405,7 @@ impl Review {
                         .text_color(hsla(p.muted))
                         .child(t_args("comments.resolved_hidden", &[("count", &resolved)]))
                 }))
+                .children(drafts)
                 .into_any_element(),
         )
     }

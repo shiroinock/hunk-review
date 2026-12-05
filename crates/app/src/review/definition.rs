@@ -371,6 +371,13 @@ impl Review {
     }
 
     fn open_pr_at(&mut self, index: usize, jump: PrJump, cx: &mut Context<Self>) {
+        if !self.guard_write(
+            format!("jump-file-{index}"),
+            move |this, cx| this.open_pr_at(index, jump, cx),
+            cx,
+        ) {
+            return;
+        }
         let State::Ready(ready) = &mut self.state else {
             return;
         };
@@ -491,6 +498,15 @@ impl Review {
         source: TabId,
         cx: &mut Context<Self>,
     ) {
+        let requested_path = path.clone();
+        let requested_source = source.clone();
+        if !self.guard_write(
+            format!("jump-outside-{path:?}-{line}"),
+            move |this, cx| this.show_outside_jump(requested_path, line, requested_source, cx),
+            cx,
+        ) {
+            return;
+        }
         let State::Ready(ready) = &mut self.state else {
             return;
         };
@@ -504,6 +520,14 @@ impl Review {
     }
 
     pub(super) fn select_tab(&mut self, tab: TabId, cx: &mut Context<Self>) {
+        let requested = tab.clone();
+        if !self.guard_write(
+            format!("tab-{tab:?}"),
+            move |this, cx| this.select_tab(requested, cx),
+            cx,
+        ) {
+            return;
+        }
         self.clear_note(cx);
         self.clear_all_hover(cx);
         self.deferred_navigation = None;
@@ -541,6 +565,14 @@ impl Review {
     }
 
     pub(super) fn close_outside(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let requested = path.clone();
+        if !self.guard_write(
+            format!("close-tab-{path:?}"),
+            move |this, cx| this.close_outside(requested, cx),
+            cx,
+        ) {
+            return;
+        }
         self.clear_all_hover(cx);
         let State::Ready(ready) = &mut self.state else {
             return;

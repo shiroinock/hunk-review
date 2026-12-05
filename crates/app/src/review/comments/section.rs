@@ -11,11 +11,13 @@ use gpui::{
     ParentElement, Pixels, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
     UniformListScrollHandle, Window, canvas, div, point, px, size, uniform_list,
 };
-use hunk_review_core::comments::{self, Fallback, FallbackRow, Side, SinceStatus, Thread, Threads};
+use hunk_review_core::comments::{
+    self, CommentAnchor, Fallback, FallbackRow, Side, SinceStatus, Thread, Threads,
+};
 use hunk_review_core::hunk::{Layout, Mode, Text};
 use hunk_review_core::i18n::t;
 use hunk_review_core::interdiff::PreviousVersion;
-use hunk_review_core::session::Opened;
+use hunk_review_core::session::{FileView, Opened};
 use hunk_review_core::timeline::Timeline;
 use lievre_gpui::core::diff::{FileDiff, Kind};
 use lievre_gpui::tokens::{space, text, weight};
@@ -46,6 +48,7 @@ pub(super) struct Section {
 struct SectionContent {
     version: Option<String>,
     view: SectionView,
+    pr_diff: Option<FileDiff>,
     history: History,
     initial_scroll_done: Rc<Cell<bool>>,
 }
@@ -82,9 +85,18 @@ struct Change {
 }
 
 enum LoadedView {
-    Diff { version: String, diff: FileDiff },
-    Snippet { rows: Fallback, right: Text },
-    Binary { version: Option<String> },
+    Diff {
+        version: String,
+        diff: FileDiff,
+        pr_diff: Option<FileDiff>,
+    },
+    Snippet {
+        rows: Fallback,
+        right: Text,
+    },
+    Binary {
+        version: Option<String>,
+    },
 }
 
 enum Blob {
@@ -231,7 +243,24 @@ fn fetch_section(
                     .commits
                     .sort_by(|a, b| (a.time.is_none(), &a.time).cmp(&(b.time.is_none(), &b.time)));
             }
-            return Ok((LoadedView::Diff { version, diff }, history));
+            let pr_diff = opened
+                .files
+                .iter()
+                .find(|file| !file.binary && file.raw.path() == target_path)
+                .and_then(|file| match opened.load_file(session, file).ok()? {
+                    FileView::Text {
+                        layout, old, new, ..
+                    } => Some(file_diff(&layout, &old, &new)),
+                    _ => None,
+                });
+            return Ok((
+                LoadedView::Diff {
+                    version,
+                    diff,
+                    pr_diff,
+                },
+                history,
+            ));
         }
     }
     Ok(snippet_fallback(
@@ -293,6 +322,18 @@ impl Review {
         thread: Thread,
         cx: &mut Context<Self>,
     ) {
+        let retry = thread.clone();
+        if !self.guard_write(
+            format!("comment-section-{}", thread.id),
+            move |this, cx| this.open_comment_section(retry, cx),
+            cx,
+        ) {
+            return;
+        }
+        self.begin_comment_section(thread, cx);
+    }
+
+    fn begin_comment_section(&mut self, thread: Thread, cx: &mut Context<Self>) {
         let (State::Ready(ready), Some(timeline)) = (&self.state, &self.timeline) else {
             return;
         };
@@ -353,7 +394,7 @@ impl Review {
                     section.thread = thread.clone();
                     self.comments.section = Some(section);
                 } else if self.timeline.is_some() {
-                    self.open_comment_section(thread.clone(), cx);
+                    self.begin_comment_section(thread.clone(), cx);
                 } else {
                     // Keep the thread and its comparison together until the timeline is usable.
                     self.comments.section = Some(section);
@@ -384,7 +425,7 @@ impl Review {
                 .find(|thread| thread.id == section.thread.id)
                 .unwrap_or(&section.thread)
                 .clone();
-            self.open_comment_section(thread, cx);
+            self.begin_comment_section(thread, cx);
         }
     }
 
@@ -399,6 +440,11 @@ impl Review {
     }
 
     pub(in crate::review) fn back_from_comment(&mut self, cx: &mut Context<Self>) {
+        if self.comments.section.is_some()
+            && !self.guard_write("back-from-comment", Self::back_from_comment, cx)
+        {
+            return;
+        }
         if self.comments.section.take().is_some() {
             cx.notify();
         }
@@ -414,6 +460,41 @@ impl Review {
             SectionView::Diff(view) => Some(view),
             _ => None,
         }
+    }
+
+    pub(super) fn section_line_destination(&self, cx: &App) -> Option<(String, CommentAnchor)> {
+        let section = self.comments.section.as_ref()?;
+        let content = section.content.as_ref()?;
+        let view = self.section_diff_view()?;
+        let DiffView::Split(split, ..) = view else {
+            return None;
+        };
+        let split = split.read(cx);
+        let (side, selection) = split.selection()?;
+        if side != lievre_gpui::ui::split::Side::Right {
+            return None;
+        }
+        let (first, last) = selection.ordered();
+        let shown = view.diff(cx);
+        let rows = shown
+            .rows
+            .get(first.line..=last.line)?
+            .iter()
+            .filter(|row| row.new.is_some())
+            .map(|row| super::range::SelectedRow {
+                row,
+                side: Side::Right,
+            })
+            .collect::<Vec<_>>();
+        let path = std::str::from_utf8(&content.history.target_path).ok()?;
+        let anchor = super::range::selection(
+            path,
+            content.pr_diff.as_ref()?,
+            &rows,
+            false,
+            self.gone(&section.now),
+        )?;
+        Some((section.now.clone(), anchor))
     }
 
     pub(super) fn sync_section_block(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -445,7 +526,15 @@ impl Review {
                     cx,
                 )
             });
-        view.set_blocks(revision, block.into_iter().collect(), cx);
+        let mut blocks = block.into_iter().collect();
+        self.section_writing_blocks(
+            (&section.thread, &content.history.target_path),
+            view,
+            &mut blocks,
+            window,
+            cx,
+        );
+        view.set_blocks(revision, blocks, cx);
     }
 }
 
@@ -470,9 +559,13 @@ impl Section {
         blocks: Rc<RefCell<DiffBlocks>>,
         cx: &mut Context<Review>,
     ) {
-        let (version, view) = match loaded {
-            LoadedView::Binary { version } => (version, SectionView::Binary),
-            LoadedView::Diff { version, diff } => {
+        let (version, view, pr_diff) = match loaded {
+            LoadedView::Binary { version } => (version, SectionView::Binary, None),
+            LoadedView::Diff {
+                version,
+                diff,
+                pr_diff,
+            } => {
                 let row = self
                     .thread
                     .anchor
@@ -488,6 +581,7 @@ impl Section {
                 (
                     Some(version),
                     SectionView::Diff(DiffView::Split(view, blocks)),
+                    pr_diff,
                 )
             }
             LoadedView::Snippet { rows, right } => {
@@ -501,12 +595,14 @@ impl Section {
                         right: Rc::new(right),
                         scroll,
                     },
+                    None,
                 )
             }
         };
         self.content = Some(SectionContent {
             version,
             view,
+            pr_diff,
             history,
             initial_scroll_done: Rc::default(),
         });
@@ -619,7 +715,10 @@ impl Section {
                     )),
             );
         let Some(content) = &self.content else {
-            return root.child("…").into_any_element();
+            return root
+                .child("…")
+                .children(review.fallback_composer(cx))
+                .into_any_element();
         };
         let diff = match &content.view {
             SectionView::Binary => div()
@@ -664,6 +763,13 @@ impl Section {
                     cx,
                 )
             }))
+            .children(
+                (!inline)
+                    .then(|| review.fallback_thread_drafts(&self.thread, cx))
+                    .into_iter()
+                    .flatten(),
+            )
+            .children(review.fallback_composer(cx))
             .into_any_element()
     }
 }
@@ -994,6 +1100,15 @@ fn thread_panel_element(
                 }
             })
     });
+    let reply = (thread.can_reply && super::write::thread_root(thread).is_some()).then(|| {
+        let id = id.clone();
+        let review = review.clone();
+        Button::new("reply", t("comments.reply"))
+            .size(Size::Sm)
+            .on_click(move |_, _, cx| {
+                let _ = review.update(cx, |review, cx| review.start_reply(&id, cx));
+            })
+    });
     let change = |(index, item): (usize, &Change)| {
         div()
             .id(("comment-change", index))
@@ -1113,13 +1228,25 @@ fn thread_panel_element(
                 .then(|| toggle("collapse", t("comments.resolved").into()).self_start()),
         )
         .child(body)
-        .children(action.map(|action| {
+        .child(
             div()
-                .id("comment-resolve-control")
-                .debug_selector(move || selector.clone())
+                .flex()
+                .gap(px(space::S2))
                 .flex_none()
-                .self_start()
-                .child(action)
-        }))
+                .children(action.map(|action| {
+                    div()
+                        .id("comment-resolve-control")
+                        .debug_selector(move || selector.clone())
+                        .flex_none()
+                        .self_start()
+                        .child(action)
+                }))
+                .children(reply.map(|reply| {
+                    div()
+                        .id("comment-reply-control")
+                        .debug_selector(|| "comment-reply-control".into())
+                        .child(reply)
+                })),
+        )
         .into_any_element()
 }

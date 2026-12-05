@@ -1,0 +1,1037 @@
+use std::rc::Rc;
+
+use gpui::{
+    AnyElement, App, AppContext, AvailableSpace, Context, Entity, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, px, size,
+};
+use hunk_review_core::comments::{CommentAnchor, Side, Thread};
+use hunk_review_core::drafts::{Draft, Drafts};
+use hunk_review_core::i18n::{t, t_args};
+use hunk_review_core::timeline::{CommitState, TimelineEntry};
+use lievre_gpui::tokens::{space, text};
+use lievre_gpui::ui::button::{Badge, Button, Size};
+use lievre_gpui::ui::code_view::ROW;
+use lievre_gpui::ui::diff::{Block, BlockSide};
+use lievre_gpui::ui::textarea::{Textarea, TextareaEvent};
+use lievre_gpui::ui::{ActiveTheme, hsla};
+
+use super::range::{self, SelectedRow};
+use super::{DiffView, FileState, Review, State, TabId};
+use crate::jump::BannerSpec;
+
+type DiscardAction = Box<dyn FnOnce(&mut Review, &mut Context<Review>)>;
+
+#[derive(Default)]
+pub(super) struct Writing {
+    pub drafts: Option<Drafts>,
+    pub load_attempted: bool,
+    pub compose: Option<Composer>,
+    pub(super) discard: Option<(String, DiscardAction)>,
+    pub pending_focus: Option<(Entity<Textarea>, String)>,
+    pub send: Option<super::submission::Confirmation>,
+    pub send_task: Option<Task<()>>,
+    pub notice: Option<(&'static str, Option<String>)>,
+}
+
+#[derive(Clone)]
+enum Destination {
+    Line {
+        commit: String,
+        anchor: CommentAnchor,
+    },
+    Reply {
+        root: u64,
+        thread: String,
+    },
+}
+
+pub(super) struct Composer {
+    destination: Destination,
+    edit: Option<String>,
+    original: String,
+    pub input: Entity<Textarea>,
+    _events: Subscription,
+}
+
+fn panel(cx: &App) -> gpui::Div {
+    let p = cx.palette();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(space::S2))
+        .p(px(space::S3))
+        .text_size(px(text::SM))
+        .border_t_1()
+        .border_color(hsla(p.border))
+        .bg(hsla(p.surface))
+}
+
+fn block_side(view: &DiffView, side: Side) -> BlockSide {
+    match (view, side) {
+        (DiffView::Unified(..), _) => BlockSide::Both,
+        (DiffView::Split(..), Side::Left) => BlockSide::Left,
+        (DiffView::Split(..), Side::Right) => BlockSide::Right,
+    }
+}
+
+pub(super) fn draft_body(draft: &Draft) -> &str {
+    match draft {
+        Draft::Comment { body, .. } | Draft::Reply { body, .. } => body,
+    }
+}
+
+pub(super) fn thread_root(thread: &Thread) -> Option<u64> {
+    thread.comments.first()?.database_id
+}
+
+impl Review {
+    pub(in crate::review) fn writing_is_open(&self) -> bool {
+        self.comments.writing.compose.is_some() || self.comments.writing.send.is_some()
+    }
+
+    pub(in crate::review) fn load_drafts(&mut self) {
+        let writing = &mut self.comments.writing;
+        if !writing.load_attempted {
+            writing.load_attempted = true;
+            match Drafts::load(&self.session.dirs, &self.pr) {
+                Ok(drafts) => writing.drafts = Some(drafts),
+                Err(error) => {
+                    super::warn_comments(&self.session, "comments.draft_error_detail", &error);
+                    writing.notice = Some(("comments.draft_error", None));
+                }
+            }
+        }
+    }
+
+    fn write_changed(&mut self, cx: &mut Context<Self>) {
+        self.comments.block_revision += 1;
+        cx.notify();
+    }
+
+    pub(in crate::review) fn guard_write(
+        &mut self,
+        key: impl Into<String>,
+        retry: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.comments.writing.send_task.is_some() && self.comments.writing.send.is_some() {
+            return false;
+        }
+        let key = key.into();
+        let writing = &mut self.comments.writing;
+        let dirty = writing
+            .compose
+            .as_ref()
+            .is_some_and(|compose| compose.input.read(cx).text() != compose.original)
+            || writing
+                .send
+                .as_ref()
+                .is_some_and(|send| send.input.read(cx).text() != send.original);
+        if dirty
+            && !writing
+                .discard
+                .as_ref()
+                .is_some_and(|(pending, _)| pending == &key)
+        {
+            writing.discard = Some((key, Box::new(retry)));
+            cx.notify();
+            return false;
+        }
+        if writing.compose.take().is_some() || writing.send.is_some() {
+            writing.send = None;
+            writing.pending_focus = None;
+            writing.discard = None;
+            self.write_changed(cx);
+        }
+        true
+    }
+
+    pub(in crate::review) fn write_handles_keys(&self, window: &Window, cx: &App) -> bool {
+        let writing = &self.comments.writing;
+        writing
+            .compose
+            .as_ref()
+            .map(|compose| &compose.input)
+            .or_else(|| writing.send.as_ref().map(|send| &send.input))
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    pub(in crate::review) fn focus_write_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((input, initial)) = self.comments.writing.pending_focus.take() {
+            if self.comments.writing.compose.is_some() {
+                let view = if self.in_comment_section() {
+                    self.section_diff_view().cloned()
+                } else {
+                    self.shown()
+                };
+                if let Some(view) = view {
+                    let layout = view.blocks().borrow();
+                    if let Some(slot) = layout
+                        .slots
+                        .iter()
+                        .find(|slot| slot.id == "comment-composer".into())
+                    {
+                        let scroll = view.scroll(cx);
+                        let state = scroll.0.borrow();
+                        let visible_top = -f32::from(state.base_handle.offset().y) / ROW;
+                        let visible_bottom =
+                            visible_top + f32::from(state.base_handle.bounds().size.height) / ROW;
+                        if slot.start as f32 >= visible_bottom || (slot.start as f32) < visible_top
+                        {
+                            drop(state);
+                            scroll.scroll_to_item_strict(slot.start, gpui::ScrollStrategy::Top);
+                        }
+                    }
+                }
+            }
+            window.defer(cx, move |window, cx| {
+                input.update(cx, |input, cx| input.set_text(initial, window, cx));
+                window.focus(&input.read(cx).focus_handle(cx), cx);
+            });
+        }
+    }
+
+    pub(in crate::review) fn write_close(&mut self, cx: &mut Context<Self>) -> bool {
+        self.guard_write("close-window", |_, _| {}, cx)
+    }
+
+    pub(in crate::review) fn discard_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let (key, _) = self.comments.writing.discard.as_ref()?;
+        let close = key == "close-window";
+        Some(
+            panel(cx)
+                .id("discard-panel")
+                .debug_selector(|| "discard-panel".into())
+                .child(t("comments.discard_question"))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(space::S2))
+                        .child(
+                            Button::new("discard", t("comments.discard"))
+                                .size(Size::Sm)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let Some((_, action)) = this.comments.writing.discard.take()
+                                    else {
+                                        return;
+                                    };
+                                    this.comments.writing.compose = None;
+                                    this.comments.writing.send = None;
+                                    this.comments.writing.pending_focus = None;
+                                    this.write_changed(cx);
+                                    if close {
+                                        window.remove_window();
+                                    } else {
+                                        action(this, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("keep-writing", t("comments.cancel"))
+                                .size(Size::Sm)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.keep_writing(window, cx)
+                                    }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(in crate::review) fn keep_writing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let writing = &mut self.comments.writing;
+        writing.discard = None;
+        if let Some(input) = writing
+            .compose
+            .as_ref()
+            .map(|compose| &compose.input)
+            .or_else(|| writing.send.as_ref().map(|send| &send.input))
+        {
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_compose(&mut self, cx: &mut Context<Self>) {
+        if self.cancel_discard("cancel-compose", cx) {
+            return;
+        }
+        self.guard_write("cancel-compose", |_, _| {}, cx);
+    }
+
+    pub(super) fn cancel_discard(&mut self, repeated: &str, cx: &mut Context<Self>) -> bool {
+        let writing = &mut self.comments.writing;
+        if writing
+            .discard
+            .as_ref()
+            .is_some_and(|(action, _)| action != repeated)
+        {
+            writing.discard = None;
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(in crate::review) fn escape_writing(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.comments.writing.compose.is_some() {
+            self.cancel_compose(cx);
+        } else if self.comments.writing.send.is_some() {
+            self.cancel_send(cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn open_composer(
+        &mut self,
+        destination: Destination,
+        edit: Option<(String, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.comments.writing.drafts.is_none()
+            || self.comments.writing.send_task.is_some()
+            || self.reloading
+            || self.pending_version.is_some()
+        {
+            return;
+        }
+        let key = match (&destination, &edit) {
+            (_, Some((id, _))) => format!("edit-{id}"),
+            (Destination::Line { anchor, .. }, None) => format!("line-{anchor:?}"),
+            (Destination::Reply { thread, .. }, None) => format!("reply-{thread}"),
+        };
+        let retry_destination = destination.clone();
+        let retry_edit = edit.clone();
+        if !self.guard_write(
+            key,
+            move |this, cx| {
+                this.open_composer(retry_destination, retry_edit, cx);
+            },
+            cx,
+        ) {
+            return;
+        }
+        let (edit, original) = edit.map_or((None, String::new()), |(id, body)| (Some(id), body));
+        let input = cx.new(|cx| {
+            Textarea::new(t("comments.comment"), cx)
+                .min_lines(2)
+                .max_lines(7)
+        });
+        let events = cx.subscribe(&input, |this, _, event, cx| match event {
+            TextareaEvent::Changed => {
+                this.comments.writing.discard = None;
+                this.write_changed(cx);
+            }
+            TextareaEvent::Submit => this.save_composer(cx),
+            TextareaEvent::Cancel => this.cancel_compose(cx),
+        });
+        self.comments.writing.pending_focus = Some((input.clone(), original.clone()));
+        self.comments.writing.compose = Some(Composer {
+            destination,
+            edit,
+            original,
+            input,
+            _events: events,
+        });
+        self.write_changed(cx);
+    }
+
+    fn save_composer(&mut self, cx: &mut Context<Self>) {
+        let writing = &self.comments.writing;
+        let (Some(compose), Some(mut drafts)) = (&writing.compose, writing.drafts.clone()) else {
+            return;
+        };
+        let body = compose.input.read(cx).text();
+        if body.trim().is_empty() || writing.discard.is_some() {
+            return;
+        }
+        let result = if let Some(id) = &compose.edit {
+            drafts.edit(id, body);
+            Ok(())
+        } else {
+            match &compose.destination {
+                Destination::Line { commit, anchor } => {
+                    Draft::comment(commit.clone(), anchor.clone(), body.to_owned())
+                }
+                Destination::Reply { root, .. } => Draft::reply(*root, body.to_owned()),
+            }
+            .and_then(|draft| drafts.add(draft))
+        };
+        if self.persist_drafts(drafts, result, cx) {
+            self.comments.writing.compose = None;
+            self.comments.writing.pending_focus = None;
+        }
+    }
+
+    pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        let writing = &self.comments.writing;
+        if writing.send_task.is_some()
+            || writing
+                .compose
+                .as_ref()
+                .is_some_and(|compose| compose.edit.as_deref() == Some(id))
+        {
+            return;
+        }
+        if let Some(mut drafts) = writing.drafts.clone()
+            && drafts.remove(id)
+        {
+            self.persist_drafts(drafts, Ok(()), cx);
+        }
+    }
+
+    fn persist_drafts(
+        &mut self,
+        drafts: Drafts,
+        change: anyhow::Result<()>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let saved = match change.and_then(|()| drafts.save()) {
+            Ok(()) => {
+                self.comments.writing.drafts = Some(drafts);
+                true
+            }
+            Err(error) => {
+                super::warn_comments(&self.session, "comments.draft_error_detail", &error);
+                self.comments.writing.notice = Some(("comments.draft_error", None));
+                false
+            }
+        };
+        self.write_changed(cx);
+        saved
+    }
+
+    pub(super) fn gone(&self, sha: &str) -> bool {
+        self.timeline_entries().is_some_and(|entries| {
+            entries.iter().any(|entry| {
+                matches!(entry, TimelineEntry::Commit(commit)
+                if commit.sha == sha && commit.state == CommitState::Gone)
+            })
+        })
+    }
+
+    pub(in crate::review) fn sync_comment_gutter(&self, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let Some(TabId::Pr(file)) = ready.active_tab() else {
+            return;
+        };
+        let Some(FileState::Shown {
+            view,
+            normal: Some(normal),
+            ..
+        }) = ready.files.get(&file)
+        else {
+            return;
+        };
+        let shown = view.diff(cx);
+        let compared = self.comment_comparison_hunk(file);
+        let raw = &ready.opened.files[file].raw;
+        let renamed = raw.has_old() && raw.old_path != raw.path();
+        let enabled = !self.gone(ready.opened.shown_head())
+            && std::str::from_utf8(raw.path()).is_ok_and(|path| {
+                (0..shown.hunks.len()).any(|hunk| {
+                    range::gutter_rows(&normal.diff, shown, hunk, compared == Some(hunk))
+                        .is_some_and(|rows| {
+                            range::selection(path, &normal.diff, &rows, renamed, false).is_some()
+                        })
+                })
+            });
+        if view.blocks().borrow().comment_gutter == Some(enabled) {
+            return;
+        }
+        view.blocks().borrow_mut().comment_gutter = Some(enabled);
+        let label = if enabled { t("comments.comment") } else { "" };
+        match view {
+            DiffView::Unified(view, ..) => {
+                view.update(cx, |view, cx| view.set_comment_label(label, cx))
+            }
+            DiffView::Split(view, ..) => {
+                view.update(cx, |view, cx| view.set_comment_label(label, cx))
+            }
+        }
+    }
+
+    pub(in crate::review) fn start_line_comment(
+        &mut self,
+        gutter: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        let destination = if self.in_comment_section() {
+            self.section_line_destination(cx)
+        } else {
+            self.line_destination(gutter, cx)
+        };
+        if let Some((commit, anchor)) = destination {
+            self.open_composer(Destination::Line { commit, anchor }, None, cx);
+        } else {
+            self.note = Some(BannerSpec::note(t("comments.cant_comment")));
+            cx.notify();
+        }
+    }
+
+    fn line_destination(&self, gutter: Option<usize>, cx: &App) -> Option<(String, CommentAnchor)> {
+        let State::Ready(ready) = &self.state else {
+            return None;
+        };
+        let Some(TabId::Pr(file)) = ready.active_tab() else {
+            return None;
+        };
+        if self.in_comment_section() {
+            return None;
+        }
+        let FileState::Shown {
+            view,
+            normal: Some(normal),
+            ..
+        } = ready.files.get(&file)?
+        else {
+            return None;
+        };
+        let shown = view.diff(cx);
+        let commit = ready.opened.shown_head();
+        let raw = &ready.opened.files.get(file)?.raw;
+        let path = std::str::from_utf8(raw.path()).ok()?;
+        let renamed = raw.has_old() && raw.old_path != raw.path();
+        let comparison = self.comment_comparison_hunk(file);
+        if let Some(hunk) = gutter {
+            range::gutter_rows(&normal.diff, shown, hunk, comparison == Some(hunk))?;
+        }
+        let mut selected = Vec::new();
+        let caret = self.cursors.get(&TabId::Pr(file)).and_then(|cursor| {
+            shown.row_of_new(u32::try_from(cursor.position.line).ok()?.checked_add(1)?)
+        });
+        let mut push = |row: usize, side: Option<Side>| -> Option<()> {
+            let row = shown.rows.get(row)?;
+            let side = side.unwrap_or(if row.new.is_some() {
+                Side::Right
+            } else {
+                Side::Left
+            });
+            selected.push(SelectedRow { row, side });
+            Some(())
+        };
+        let mut add_selection = |lines: std::ops::RangeInclusive<usize>,
+                                 to_row: &dyn Fn(usize) -> Option<usize>,
+                                 side|
+         -> Option<()> {
+            let fits = gutter.is_none_or(|hunk| {
+                shown.hunks.get(hunk).is_some_and(|hunk| {
+                    lines.clone().any(|line| {
+                        to_row(line)
+                            .and_then(|row| shown.rows.get(row))
+                            .is_some_and(|row| {
+                                row.new
+                                    .is_some_and(|line| range::contains(hunk, Side::Right, line))
+                                    || row
+                                        .old
+                                        .is_some_and(|line| range::contains(hunk, Side::Left, line))
+                            })
+                    })
+                })
+            });
+            if fits {
+                for line in lines {
+                    if let Some(row) = to_row(line) {
+                        push(row, side)?;
+                    }
+                }
+            }
+            Some(())
+        };
+        let mut from_selection = false;
+        // The diff paints the caret as a one-character selection.
+        let caret_is_selection = self.caret_is_selection(cx);
+        match view {
+            DiffView::Unified(diff, ..) => {
+                if let Some(selection) = diff
+                    .read(cx)
+                    .selection()
+                    .filter(|s| !caret_is_selection && !s.is_empty())
+                {
+                    let (start, end) = selection.ordered();
+                    add_selection(start.line..=end.line, &Some, None)?;
+                    from_selection = true;
+                }
+            }
+            DiffView::Split(diff, ..) => {
+                let split = diff.read(cx);
+                if let Some((side, selection)) = split
+                    .selection()
+                    .filter(|(_, s)| !caret_is_selection && !s.is_empty())
+                {
+                    let (start, end) = selection.ordered();
+                    add_selection(
+                        view.paired_row(start.line, cx)?..=view.paired_row(end.line, cx)?,
+                        &|line| split.rows().get(line)?.row(side),
+                        Some(if side == lievre_gpui::ui::split::Side::Left {
+                            Side::Left
+                        } else {
+                            Side::Right
+                        }),
+                    )?;
+                    from_selection = true;
+                }
+            }
+        }
+        if selected.is_empty() {
+            let caret = caret.filter(|row| {
+                !from_selection
+                    && gutter.is_none_or(|hunk| {
+                        shown.hunks.get(hunk).is_some_and(|hunk| {
+                            shown.rows[*row]
+                                .new
+                                .is_some_and(|line| range::contains(hunk, Side::Right, line))
+                        })
+                    })
+            });
+            let base_hunk = caret
+                .and_then(|row| shown.rows.get(row)?.new)
+                .and_then(|line| {
+                    normal
+                        .diff
+                        .hunks
+                        .iter()
+                        .position(|hunk| range::contains(hunk, Side::Right, line))
+                });
+            let deletion = base_hunk.filter(|&hunk| {
+                normal.diff.rows[normal.diff.hunks[hunk].rows.clone()]
+                    .iter()
+                    .all(|row| row.kind != lievre_gpui::core::diff::Kind::Add)
+            });
+            if let Some(row) = caret.filter(|_| base_hunk.is_some() && deletion.is_none()) {
+                selected.push(SelectedRow {
+                    row: shown.rows.get(row)?,
+                    side: Side::Right,
+                });
+            } else {
+                let hunk = gutter
+                    .or(deletion)
+                    .or_else(|| self.comment_current_hunk(ready, file, cx))?;
+                selected = range::gutter_rows(&normal.diff, shown, hunk, comparison == Some(hunk))?;
+            }
+        }
+        let anchor = range::selection(path, &normal.diff, &selected, renamed, self.gone(commit))?;
+        Some((commit.to_owned(), anchor))
+    }
+
+    pub(super) fn start_reply(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(root) = self
+            .threads()
+            .iter()
+            .find(|thread| thread.id == id && thread.can_reply)
+            .and_then(thread_root)
+        {
+            self.open_composer(
+                Destination::Reply {
+                    root,
+                    thread: id.to_owned(),
+                },
+                None,
+                cx,
+            );
+        }
+    }
+
+    fn edit_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(draft) = self.drafts().find(|draft| draft.id() == id) else {
+            return;
+        };
+        let destination = match draft {
+            Draft::Comment { commit, anchor, .. } if !self.gone(commit) => Destination::Line {
+                commit: commit.clone(),
+                anchor: anchor.clone(),
+            },
+            Draft::Reply { reply_to, .. } => {
+                let Some(thread) = self
+                    .threads()
+                    .iter()
+                    .find(|thread| thread_root(thread) == Some(*reply_to))
+                else {
+                    return;
+                };
+                Destination::Reply {
+                    root: *reply_to,
+                    thread: thread.id.clone(),
+                }
+            }
+            _ => return,
+        };
+        let edit = (id.to_owned(), draft_body(draft).to_owned());
+        self.open_composer(destination, Some(edit), cx);
+    }
+
+    pub(super) fn drafts(&self) -> impl Iterator<Item = &Draft> {
+        self.comments.writing.drafts.iter().flat_map(Drafts::iter)
+    }
+
+    fn inline_drafts(&self) -> impl Iterator<Item = &Draft> {
+        let editing = self
+            .comments
+            .writing
+            .compose
+            .as_ref()
+            .and_then(|compose| compose.edit.as_deref());
+        self.drafts()
+            .filter(move |draft| Some(draft.id()) != editing)
+    }
+
+    pub(super) fn draft_element(
+        &self,
+        draft: &Draft,
+        editable: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id: SharedString = draft.id().to_owned().into();
+        let edit_id = id.clone();
+        let delete_id = id.clone();
+        let busy = self.comments.writing.send_task.is_some();
+        let gone = matches!(draft, Draft::Comment { commit, .. } if self.gone(commit));
+        panel(cx)
+            .id(id)
+            .debug_selector(|| "draft-panel".into())
+            .child(Badge::new(t(if gone {
+                "comments.gone"
+            } else {
+                "comments.draft"
+            })))
+            .child(
+                div()
+                    .id("draft-body")
+                    .max_h(px(192.0))
+                    .overflow_y_scroll()
+                    .child(lievre_gpui::ui::markdown::MarkdownText::new(draft_body(
+                        draft,
+                    ))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(space::S2))
+                    .children((editable && !gone).then(|| {
+                        Button::new("edit-draft", t("comments.edit"))
+                            .size(Size::Sm)
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.edit_draft(&edit_id, cx)),
+                            )
+                    }))
+                    .child(
+                        Button::new("delete-draft", t("comments.delete"))
+                            .size(Size::Sm)
+                            .disabled(busy)
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.delete_draft(&delete_id, cx)
+                                }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn composer_element(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let compose = self.comments.writing.compose.as_ref()?;
+        Some(
+            panel(cx)
+                .id("comment-composer")
+                .debug_selector(|| "comment-composer".into())
+                .child(compose.input.clone())
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(space::S2))
+                        .child(
+                            Button::new("add-draft", t("comments.add_draft"))
+                                .size(Size::Sm)
+                                .disabled(compose.input.read(cx).text().trim().is_empty())
+                                .on_click(cx.listener(|this, _, _, cx| this.save_composer(cx))),
+                        )
+                        .child(
+                            Button::new("cancel-compose", t("comments.cancel"))
+                                .size(Size::Sm)
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_compose(cx))),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn writing_block(
+        &self,
+        id: SharedString,
+        position: (usize, BlockSide),
+        width: Pixels,
+        render: impl Fn(&Review, &Context<Self>) -> Option<AnyElement> + 'static,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Block> {
+        let contents = render(self, cx)?;
+        let measured = div()
+            .w(width)
+            .child(contents)
+            .into_any_element()
+            .layout_as_root(
+                size(AvailableSpace::Definite(width), AvailableSpace::MaxContent),
+                window,
+                cx,
+            )
+            .height;
+        let review = cx.weak_entity();
+        let (after, side) = position;
+        Some(Block {
+            id: id.into(),
+            after,
+            side,
+            height: (f32::from(measured) / ROW).ceil() * ROW,
+            render: Rc::new(move |_, cx| {
+                review
+                    .update(cx, |this, cx| render(this, cx))
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| div().into_any_element())
+            }),
+        })
+    }
+
+    pub(super) fn writing_blocks(
+        &self,
+        file: usize,
+        view: &DiffView,
+        blocks: &mut Vec<Block>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let width = view
+            .blocks()
+            .borrow()
+            .width
+            .unwrap_or_else(|| super::section::estimated_panel_width(cx));
+        let path = ready.opened.files[file].raw.path();
+        let sha = ready.opened.shown_head();
+        let line = |anchor: &CommentAnchor, cx: &App| {
+            if anchor.path.as_bytes() != path {
+                return None;
+            }
+            let row = match anchor.side {
+                Side::Left => view.diff(cx).row_of_old(anchor.end),
+                Side::Right => view.diff(cx).row_of_new(anchor.end),
+            }?;
+            Some((row, block_side(view, anchor.side)))
+        };
+        let replies: Vec<_> = self
+            .threads()
+            .iter()
+            .filter_map(|thread| {
+                let root = thread_root(thread)?;
+                let id: gpui::ElementId = SharedString::from(thread.id.clone()).into();
+                let block = blocks.iter().find(|block| block.id == id)?;
+                Some((root, block.after, block.side))
+            })
+            .collect();
+        let reply = |root| {
+            replies
+                .iter()
+                .find(|(id, _, _)| *id == root)
+                .map(|&(_, row, side)| (row, side))
+        };
+        for draft in self.inline_drafts() {
+            let point = match draft {
+                Draft::Comment { commit, anchor, .. } if commit == sha => line(anchor, cx),
+                Draft::Reply { reply_to, .. } => reply(*reply_to),
+                _ => None,
+            };
+            if let Some(point) = point {
+                let id = draft.id().to_owned();
+                blocks.extend(self.writing_block(
+                    id.clone().into(),
+                    point,
+                    width,
+                    move |this, cx| {
+                        this.drafts()
+                            .find(|draft| draft.id() == id)
+                            .map(|draft| this.draft_element(draft, true, cx))
+                    },
+                    window,
+                    cx,
+                ));
+            }
+        }
+        if let Some(compose) = &self.comments.writing.compose {
+            let point = match &compose.destination {
+                Destination::Line { commit, anchor } if commit == sha => line(anchor, cx),
+                Destination::Reply { root, .. } => reply(*root),
+                _ => None,
+            };
+            if let Some(point) = point {
+                blocks.extend(self.writing_block(
+                    "comment-composer".into(),
+                    point,
+                    width,
+                    Self::composer_element,
+                    window,
+                    cx,
+                ));
+            }
+        }
+    }
+
+    pub(super) fn section_writing_blocks(
+        &self,
+        target: (&Thread, &[u8]),
+        view: &DiffView,
+        blocks: &mut Vec<Block>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (thread, path) = target;
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let shown = ready.opened.shown_head();
+        let reply_point = thread_root(thread)
+            .zip(blocks.first())
+            .map(|(root, block)| (root, (block.after, block.side)));
+        let reply = |root| {
+            reply_point
+                .filter(|(id, _)| *id == root)
+                .map(|(_, point)| point)
+        };
+        let line = |commit: &str, anchor: &CommentAnchor, cx: &App| {
+            (commit == shown && anchor.side == Side::Right && anchor.path.as_bytes() == path)
+                .then(|| {
+                    view.diff(cx)
+                        .row_of_new(anchor.end)
+                        .map(|row| (row, BlockSide::Right))
+                })
+                .flatten()
+        };
+        let width = view
+            .blocks()
+            .borrow()
+            .width
+            .unwrap_or_else(|| super::section::estimated_panel_width(cx));
+        for draft in self.inline_drafts() {
+            let point = match draft {
+                Draft::Comment { commit, anchor, .. } => line(commit, anchor, cx),
+                Draft::Reply { reply_to, .. } => reply(*reply_to),
+            };
+            if let Some(point) = point {
+                let id = draft.id().to_owned();
+                blocks.extend(self.writing_block(
+                    id.clone().into(),
+                    point,
+                    width,
+                    move |this, cx| {
+                        this.drafts()
+                            .find(|draft| draft.id() == id)
+                            .map(|draft| this.draft_element(draft, true, cx))
+                    },
+                    window,
+                    cx,
+                ));
+            }
+        }
+        if let Some(compose) = &self.comments.writing.compose
+            && let Some(point) = match &compose.destination {
+                Destination::Line { commit, anchor } => line(commit, anchor, cx),
+                Destination::Reply { root, .. } => reply(*root),
+            }
+        {
+            blocks.extend(self.writing_block(
+                "comment-composer".into(),
+                point,
+                width,
+                Self::composer_element,
+                window,
+                cx,
+            ));
+        }
+    }
+
+    pub(super) fn fallback_thread_drafts(
+        &self,
+        thread: &Thread,
+        cx: &Context<Self>,
+    ) -> Vec<AnyElement> {
+        let Some(root) = thread_root(thread) else {
+            return Vec::new();
+        };
+        self.inline_drafts()
+            .filter(|draft| matches!(draft, Draft::Reply { reply_to, .. } if *reply_to == root))
+            .map(|draft| self.draft_element(draft, true, cx))
+            .collect()
+    }
+
+    pub(in crate::review) fn fallback_composer(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        self.comments.writing.compose.as_ref()?;
+        let view = if self.in_comment_section() {
+            self.section_diff_view().cloned()
+        } else {
+            self.shown()
+        };
+        let installed = view.is_some_and(|view| {
+            view.blocks()
+                .borrow()
+                .slots
+                .iter()
+                .any(|slot| slot.id == "comment-composer".into())
+        });
+        (!installed).then(|| self.composer_element(cx)).flatten()
+    }
+
+    pub(super) fn draft_list_entry(&self, draft: &Draft, cx: &Context<Self>) -> AnyElement {
+        let p = cx.palette();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::S2))
+            .min_w_0()
+            .child(Badge::new(t("comments.draft")))
+            .child(
+                div().truncate().text_color(hsla(p.muted)).child(
+                    draft_body(draft)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                ),
+            )
+            .into_any_element()
+    }
+
+    pub(in crate::review) fn draft_count(&self) -> String {
+        t_args("comments.draft_count", &[("count", &self.drafts().count())])
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn capture_compose(&mut self, hunk: usize, cx: &mut Context<Self>) -> bool {
+        self.back_from_comment(cx);
+        self.start_line_comment(Some(hunk), cx);
+        if let Some(view) = self.shown() {
+            view.scroll(cx)
+                .scroll_to_item_strict(view.hunk_display_row(hunk, cx), gpui::ScrollStrategy::Top);
+        }
+        self.comments.writing.compose.is_some()
+    }
+
+    #[cfg(feature = "capture")]
+    pub(crate) fn capture_cancel_compose(&mut self, cx: &mut Context<Self>) {
+        self.cancel_compose(cx);
+    }
+}

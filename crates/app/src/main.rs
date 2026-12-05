@@ -47,6 +47,8 @@ fn args() -> Result<Args, String> {
     let mut marks = Vec::new();
     #[cfg(feature = "capture")]
     let mut thread = None;
+    #[cfg(feature = "capture")]
+    let mut compose = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || {
@@ -72,6 +74,8 @@ fn args() -> Result<Args, String> {
             "--capture-mark" => marks.push(capture::parse_mark(&value()?)?),
             #[cfg(feature = "capture")]
             "--capture-thread" => thread = Some(capture::parse_thread(&value()?)?),
+            #[cfg(feature = "capture")]
+            "--capture-compose" => compose = Some(capture::parse_compose(&value()?)?),
             _ if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("-#") => {
                 return Err(t_args("main.unknown_arg", &[("arg", &arg)]));
             }
@@ -81,8 +85,13 @@ fn args() -> Result<Args, String> {
     }
     #[cfg(feature = "capture")]
     let capture = match capture {
-        Some(dir) => Some(capture::Options { dir, marks, thread }),
-        None if marks.is_empty() && thread.is_none() => None,
+        Some(dir) => Some(capture::Options {
+            dir,
+            marks,
+            thread,
+            compose,
+        }),
+        None if marks.is_empty() && thread.is_none() && compose.is_none() => None,
         None => return Err(t("main.capture_required").into()),
     };
     if clean && (target.is_some() || theme.is_some() || capture.is_some()) {
@@ -229,6 +238,7 @@ fn main() {
         .detach();
         lievre_gpui::ui::load_fonts(cx);
         lievre_gpui::ui::code_view::init(cx);
+        lievre_gpui::ui::textarea::init(cx);
         let mode = theme.resolve(is_dark(cx.window_appearance()));
         cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), mode)));
         if let Some(dir) = capture {

@@ -69,6 +69,8 @@ pub enum DiffView {
 
 #[derive(Default)]
 pub struct DiffBlocks {
+    thread_blocks: Vec<DiffBlock>,
+    comment_gutter: Option<bool>,
     revision: Option<u64>,
     width: Option<Pixels>,
     installed_width: Option<Pixels>,
@@ -974,6 +976,7 @@ impl Review {
         unavailable: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.load_drafts();
         let version_changed = matches!(&self.state, State::Ready(ready)
             if ready.opened.shown_head() != opened.shown_head()
                 || ready.opened.merge_base != opened.merge_base
@@ -1137,6 +1140,9 @@ impl Review {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
+        if !self.guard_write("reload", Self::reload, cx) {
+            return;
+        }
         if !self.reloading {
             drop(self.catchup_task.take());
             self.reloading = true;
@@ -1154,6 +1160,13 @@ impl Review {
 
     fn set_mode(&mut self, mode: DiffMode, cx: &mut Context<Self>) {
         if self.mode == mode {
+            return;
+        }
+        if !self.guard_write(
+            format!("diff-mode-{mode:?}"),
+            move |this, cx| this.set_mode(mode, cx),
+            cx,
+        ) {
             return;
         }
         self.clear_all_hover(cx);
@@ -1186,6 +1199,13 @@ impl Review {
 
     /// Opens file `index` in a tab (if it is not open yet) and shows it.
     pub fn open_file(&mut self, index: usize, cx: &mut Context<Self>) {
+        if !self.guard_write(
+            format!("open-file-{index}"),
+            move |this, cx| this.open_file(index, cx),
+            cx,
+        ) {
+            return;
+        }
         if matches!(&self.state, State::Ready(ready)
             if index < ready.opened.files.len() && ready.active_tab() != Some(TabId::Pr(index)))
         {
@@ -1337,7 +1357,9 @@ impl Review {
                                         {
                                             return;
                                         }
-                                        if let UnifiedDiffEvent::Pressed {
+                                        if let UnifiedDiffEvent::Comment { hunk } = event {
+                                            this.start_line_comment(Some(*hunk), cx);
+                                        } else if let UnifiedDiffEvent::Pressed {
                                             position,
                                             new,
                                             modifiers,
@@ -1399,7 +1421,9 @@ impl Review {
                                         {
                                             return;
                                         }
-                                        if let SplitDiffEvent::Pressed {
+                                        if let SplitDiffEvent::Comment { hunk } = event {
+                                            this.start_line_comment(Some(*hunk), cx);
+                                        } else if let SplitDiffEvent::Pressed {
                                             side,
                                             position,
                                             new,
@@ -1560,7 +1584,6 @@ impl Review {
     }
 
     /// The selected file's diff, when it is shown.
-    #[cfg(any(feature = "capture", test))]
     pub fn shown(&self) -> Option<DiffView> {
         let State::Ready(ready) = &self.state else {
             return None;
@@ -1619,6 +1642,8 @@ impl Review {
                             .flex()
                             .items_center()
                             .gap(px(space::S2))
+                            .child(div().text_size(px(text::SM)).child(self.draft_count()))
+                            .child(self.send_button(cx))
                             .children(
                                 (!self.in_comment_section()).then(|| self.compare_control(cx)),
                             )
@@ -1844,6 +1869,7 @@ impl Review {
             .children(self.buried_pill(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.revealed_thread(cx))
+            .children(self.fallback_composer(cx))
             .into_any_element()
     }
 
@@ -1882,11 +1908,19 @@ fn file_name(path: &str) -> String {
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_comparison(cx);
+        self.sync_comment_gutter(cx);
         self.sync_comment_placement(cx);
         self.sync_comment_blocks(window, cx);
         self.finish_comment_reveal(cx);
         self.update_comment_diff_visibility();
+        self.focus_write_input(window, cx);
         let (focus, _) = self.focus.get_or_insert_with(|| {
+            let review = cx.weak_entity();
+            window.on_window_should_close(cx, move |_, cx| {
+                review
+                    .update(cx, |this, cx| this.write_close(cx))
+                    .unwrap_or(true)
+            });
             let focus = cx.focus_handle();
             window.focus(&focus, cx);
             let fallback = focus.clone();
@@ -1927,8 +1961,29 @@ impl Render for Review {
                     this.clear_all_hover(cx);
                 },
             ))
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 let stroke = &event.keystroke;
+                if stroke.key == "tab"
+                    && !stroke.modifiers.control
+                    && !stroke.modifiers.platform
+                    && !stroke.modifiers.alt
+                    && !stroke.modifiers.function
+                {
+                    if stroke.modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.write_handles_keys(window, cx) {
+                    return;
+                }
+                if matches!(stroke.key.as_str(), "escape" | "esc") && this.escape_writing(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let state = this.key_state();
                 if state.typing {
                     return;
@@ -1999,6 +2054,9 @@ impl Render for Review {
                                     .children((!self.in_comment_section()).then_some(tabs))
                                     .children(self.comments_warning(cx))
                                     .children(self.resolve_warning(cx))
+                                    .children(self.send_notice(cx))
+                                    .children(self.discard_panel(cx))
+                                    .children(self.send_panel(cx))
                                     .children(banner.map(|spec| self.banner_element(&spec, cx)))
                                     .child(
                                         div()
