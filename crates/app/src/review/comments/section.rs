@@ -328,7 +328,7 @@ impl Review {
                         {
                             return;
                         }
-                        let blocks = this.new_diff_blocks(DiffMode::Split);
+                        let blocks = this.new_diff_blocks(DiffMode::Split, false);
                         if let Some(section) = this.comments.section.as_mut().filter(|section| {
                             section.thread.id == id && section.now == expected_now
                         }) {
@@ -1062,10 +1062,10 @@ fn thread_panel_element(
         }
     }
     entries.extend(changes.map(|item| change(item).into_any_element()));
-    let body_selector = format!("comment-messages-{id}");
+    let body_id = id.clone();
     let body = div()
         .id("comment-messages")
-        .debug_selector(move || body_selector.clone())
+        .debug_selector(move || format!("comment-messages-{body_id}"))
         .min_h_0()
         .overflow_y_scroll()
         .flex()

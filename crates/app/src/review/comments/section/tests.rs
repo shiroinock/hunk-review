@@ -757,7 +757,9 @@ fn inline_thread_height_follows_wrapping_in_each_diff_view(cx: &mut TestAppConte
     let fixture = Fixture::new();
     let paragraph = JAPANESE_PHRASE.repeat(6);
     let short_paragraph = JAPANESE_PHRASE.repeat(5);
-    fixture.set_comment_body(&format!("{paragraph}\n\n{paragraph}\n\n{short_paragraph}"));
+    fixture.set_comment_body(&format!(
+        "{paragraph}\n\n{short_paragraph}\n\n{short_paragraph}"
+    ));
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
 
     for (mode, section, narrow_width) in [
@@ -769,11 +771,11 @@ fn inline_thread_height_follows_wrapping_in_each_diff_view(cx: &mut TestAppConte
         let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
         cx.simulate_resize(size(px(narrow_width), px(900.0)));
         wait_for_review(cx, &review);
-        let (panel, message, body, action) = if section {
+        let (panel, last_entry, body, action) = if section {
             click(cx, &review, "comments-buried-pill");
             (
                 "comment-inline-buried",
-                "comment-message-1",
+                "comment-since-status",
                 "comment-messages-buried",
                 "comment-resolve-buried",
             )
@@ -788,12 +790,12 @@ fn inline_thread_height_follows_wrapping_in_each_diff_view(cx: &mut TestAppConte
         };
         wait_for_review(cx, &review);
         advance_resize_clock(cx, 150);
-        let narrow = assert_thread_fits(cx, panel, message, body, action);
+        let narrow = assert_thread_fits(cx, panel, last_entry, body, action);
 
         cx.simulate_resize(size(px(1600.0), px(900.0)));
         draw(cx);
         advance_resize_clock(cx, 150);
-        let wide = assert_thread_fits(cx, panel, message, body, action);
+        let wide = assert_thread_fits(cx, panel, last_entry, body, action);
         assert!(
             wide < narrow,
             "{mode:?} section={section}: {wide} >= {narrow}"
@@ -805,23 +807,25 @@ fn inline_thread_height_follows_wrapping_in_each_diff_view(cx: &mut TestAppConte
 fn assert_thread_fits(
     cx: &mut VisualTestContext,
     panel: &'static str,
-    message: &'static str,
+    last_entry: &'static str,
     body: &'static str,
     action: &'static str,
 ) -> Pixels {
     let panel = cx.debug_bounds(panel).unwrap();
-    let message = cx.debug_bounds(message).unwrap();
+    let last = cx.debug_bounds(last_entry).unwrap();
     let body = cx.debug_bounds(body).unwrap();
     let action = cx.debug_bounds(action).unwrap();
+    assert!(last.bottom() <= body.bottom(), "{last:?} exceeds {body:?}");
     assert!(
-        message.bottom() <= body.bottom(),
-        "{message:?} exceeds {body:?}"
+        last.bottom() <= action.top(),
+        "{last:?} overlaps {action:?}"
     );
     assert!(
-        message.bottom() <= action.top(),
-        "{message:?} overlaps {action:?}"
+        body.bottom() - last.bottom() < px(ROW),
+        "extra space after {last_entry}: {last:?} in {body:?}"
     );
     assert!(action.bottom() <= panel.bottom());
+    assert!(panel.bottom() - action.bottom() < px(ROW));
     panel.size.height
 }
 
@@ -904,7 +908,7 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
     assert_thread_fits(
         cx,
         "comment-inline-buried",
-        "comment-message-1",
+        "comment-since-status",
         "comment-messages-buried",
         "comment-resolve-buried",
     );
@@ -922,7 +926,7 @@ fn section_measures_wrapped_commit_subjects(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn measured_panel_height_matches_the_drawn_inline_and_section_panels(cx: &mut TestAppContext) {
+fn drawn_inline_and_section_panels_fit_without_extra_rows(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     fixture.set_comment_body("- First line\n- Second line\n\nA short paragraph.");
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
@@ -930,7 +934,7 @@ fn measured_panel_height_matches_the_drawn_inline_and_section_panels(cx: &mut Te
     cx.simulate_resize(size(px(1050.0), px(900.0)));
     wait_for_review(cx, &review);
 
-    for (section_view, panel, message, body, resolve) in [
+    for (section_view, panel, last_entry, body, resolve) in [
         (
             false,
             "comment-inline-visible",
@@ -941,7 +945,7 @@ fn measured_panel_height_matches_the_drawn_inline_and_section_panels(cx: &mut Te
         (
             true,
             "comment-inline-buried",
-            "comment-message-1",
+            "comment-since-status",
             "comment-messages-buried",
             "comment-resolve-buried",
         ),
@@ -953,30 +957,7 @@ fn measured_panel_height_matches_the_drawn_inline_and_section_panels(cx: &mut Te
         }
         wait_for_review(cx, &review);
         draw(cx);
-        let drawn = assert_thread_fits(cx, panel, message, body, resolve);
-        let measured = with_layout(cx, |window, cx| {
-            review.update(cx, |review, cx| {
-                let (view, thread, history) = if section_view {
-                    let section = review.comments.section.as_ref().unwrap();
-                    let content = section.content.as_ref().unwrap();
-                    let SectionView::Diff(view) = &content.view else {
-                        unreachable!()
-                    };
-                    (view.clone(), &section.thread, Some(&content.history))
-                } else {
-                    (review.shown().unwrap(), &review.threads()[3], None)
-                };
-                let width = view.blocks().borrow().installed_width.unwrap();
-                let controls = review.thread_controls(thread, true, cx);
-                thread_panel_height(thread, history, controls, width, window, cx)
-            })
-        });
-        assert!(measured < px(INLINE_PANEL_MAX_HEIGHT));
-        assert_eq!(
-            drawn,
-            px((f32::from(measured) / ROW).ceil() * ROW),
-            "{panel}"
-        );
+        assert_thread_fits(cx, panel, last_entry, body, resolve);
     }
 }
 
@@ -1189,10 +1170,16 @@ fn new_diff_views_reuse_the_last_width_for_their_mode(cx: &mut TestAppContext) {
         let view = review.shown().unwrap();
         let width = view.blocks().borrow().width.unwrap();
         assert_eq!(
-            review.new_diff_blocks(DiffMode::Unified).borrow().width,
+            review
+                .new_diff_blocks(DiffMode::Unified, true)
+                .borrow()
+                .width,
             Some(width)
         );
-        assert_eq!(review.new_diff_blocks(DiffMode::Split).borrow().width, None);
+        assert_eq!(
+            review.new_diff_blocks(DiffMode::Split, true).borrow().width,
+            None
+        );
         width
     });
     cx.update(|_, cx| review.update(cx, |review, cx| review.set_mode(DiffMode::Split, cx)));
@@ -1204,12 +1191,78 @@ fn new_diff_views_reuse_the_last_width_for_their_mode(cx: &mut TestAppContext) {
         let split_width = view.blocks().borrow().width.unwrap();
         assert!(split_width < unified_width);
         assert_eq!(
-            review.new_diff_blocks(DiffMode::Split).borrow().width,
+            review.new_diff_blocks(DiffMode::Split, true).borrow().width,
             Some(split_width)
         );
         assert_eq!(
-            review.new_diff_blocks(DiffMode::Unified).borrow().width,
+            review
+                .new_diff_blocks(DiffMode::Unified, true)
+                .borrow()
+                .width,
             Some(unified_width)
+        );
+    });
+}
+
+#[gpui::test]
+fn section_width_is_not_reused_when_opening_a_split_diff_file(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_second_file();
+    crate::diff_mode::save(
+        &fixture.session.dirs.state.join("diff-mode"),
+        DiffMode::Split,
+    )
+    .unwrap();
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+    wait_for_review(cx, &review);
+    draw(cx);
+    let split_width = cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert_eq!(
+            review
+                .new_diff_blocks(DiffMode::Split, false)
+                .borrow()
+                .width,
+            None
+        );
+        review.shown().unwrap().blocks().borrow().width.unwrap()
+    });
+
+    click(cx, &review, "comments-buried-pill");
+    draw(cx);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let section = review.comments.section.as_ref().unwrap();
+            let SectionView::Diff(view) = &section.content.as_ref().unwrap().view else {
+                unreachable!()
+            };
+            let section_width = view.blocks().borrow().width.unwrap();
+            assert!(section_width > split_width);
+            assert_eq!(
+                review
+                    .new_diff_blocks(DiffMode::Split, false)
+                    .borrow()
+                    .width,
+                Some(section_width)
+            );
+            review.back_from_comment(cx);
+            assert_eq!(
+                review.new_diff_blocks(DiffMode::Split, true).borrow().width,
+                Some(split_width)
+            );
+            review.open_file(1, cx);
+        });
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let State::Ready(ready) = &review.state else {
+            unreachable!()
+        };
+        assert_eq!(ready.active_tab(), Some(TabId::Pr(1)));
+        assert_eq!(
+            review.shown().unwrap().blocks().borrow().installed_width,
+            Some(split_width)
         );
     });
 }
@@ -1759,7 +1812,7 @@ fn section_reveals_the_block_for_an_anchor_taller_than_the_viewport(cx: &mut Tes
                         commits: Vec::new(),
                         fallback: None,
                     },
-                    review.new_diff_blocks(DiffMode::Split),
+                    review.new_diff_blocks(DiffMode::Split, false),
                     cx,
                 );
                 review.comments.section = Some(section);

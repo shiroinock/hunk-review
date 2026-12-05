@@ -78,6 +78,13 @@ pub struct DiffBlocks {
     resize_task: Option<Task<()>>,
 }
 
+#[derive(Default)]
+struct CommentWidths {
+    unified: Rc<Cell<Option<Pixels>>>,
+    split: Rc<Cell<Option<Pixels>>>,
+    section: Rc<Cell<Option<Pixels>>>,
+}
+
 #[derive(PartialEq, Eq)]
 struct BlockSlot {
     id: gpui::ElementId,
@@ -647,7 +654,7 @@ pub struct Review {
     compare_from: CompareFrom,
     comparison: comparison::Comparison,
     comments: comments::ReviewComments,
-    comment_widths: [Rc<Cell<Option<Pixels>>>; 2],
+    comment_widths: CommentWidths,
     pinned: Option<String>,
     cleanup_started: bool,
     worker: Option<Worker>,
@@ -759,8 +766,12 @@ pub fn file_diff(layout: &Layout, old: &Text, new: &Text) -> FileDiff {
 }
 
 impl Review {
-    fn new_diff_blocks(&self, mode: DiffMode) -> Rc<RefCell<DiffBlocks>> {
-        let last_width = self.comment_widths[mode.selected()].clone();
+    fn new_diff_blocks(&self, mode: DiffMode, hunks: bool) -> Rc<RefCell<DiffBlocks>> {
+        let last_width = match (mode, hunks) {
+            (DiffMode::Unified, true) => self.comment_widths.unified.clone(),
+            (DiffMode::Split, true) => self.comment_widths.split.clone(),
+            (_, false) => self.comment_widths.section.clone(),
+        };
         Rc::new(RefCell::new(DiffBlocks {
             width: last_width.get(),
             last_width,
@@ -1249,7 +1260,7 @@ impl Review {
                 if this.generation != generation || this.view_generation != view_generation {
                     return;
                 }
-                let blocks = this.new_diff_blocks(this.mode);
+                let blocks = this.new_diff_blocks(this.mode, true);
                 let State::Ready(ready) = &mut this.state else {
                     return;
                 };
