@@ -23,8 +23,6 @@ use crate::review_progress::{FileProgress, pending_order, restore_tabs};
 
 /// Width of the state badge on the left of each Hunks at T row, the same for every row.
 const BADGE_WIDTH: f32 = 88.0;
-/// The least height Hunks at T keeps when the left column is short.
-const HUNKS_MIN_HEIGHT: f32 = 160.0;
 
 pub(super) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
@@ -646,10 +644,7 @@ impl Review {
         };
         Some(
             div()
-                .flex_1()
-                .min_h(px(HUNKS_MIN_HEIGHT))
-                .flex()
-                .flex_col()
+                .flex_none()
                 .text_size(px(text::SM))
                 .children(marks.map(|_| {
                     div()
@@ -668,9 +663,6 @@ impl Review {
                 .child(
                     div()
                         .id(("catchup-rows", generation as usize))
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
                         .children(group("catchup-changed", "review.hunks_changed", changed))
                         .children(group("catchup-never", "review.hunks_never", never))
                         .children(group("catchup-notes", "review.hunks_notes", notes))

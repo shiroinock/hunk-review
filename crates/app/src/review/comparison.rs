@@ -99,18 +99,28 @@ impl Review {
     }
 
     /// The PR file and hunk the diff is on, for the Hunks at T list.
-    /// While the comparison is held (a comment input is open), its hunk, not the caret's.
+    /// The hunk under the caret, or none above the first hunk. While a comment input is open
+    /// the comparison is held, so only its hunk (if any) is the current one.
     pub(super) fn selected_hunk_position(&self, cx: &App) -> Option<(usize, usize)> {
-        let held = self.comparison.request.as_ref().filter(|request| {
-            request.at.generation == self.generation
-                && request.at.view_generation == self.view_generation
-                && self.writing_is_open()
-        });
-        held.map(|request| (request.at.file, request.at.hunk))
-            .or_else(|| {
-                self.comparison_selection(cx)
-                    .map(|selection| (selection.file, selection.hunk))
-            })
+        if self.writing_is_open() {
+            return self
+                .comparison
+                .request
+                .as_ref()
+                .filter(|request| {
+                    request.at.generation == self.generation
+                        && request.at.view_generation == self.view_generation
+                })
+                .map(|request| (request.at.file, request.at.hunk));
+        }
+        let State::Ready(ready) = &self.state else {
+            return None;
+        };
+        let Some(TabId::Pr(file)) = ready.active_tab() else {
+            return None;
+        };
+        self.comment_current_hunk(ready, file, cx)
+            .map(|hunk| (file, hunk))
     }
 
     pub(super) fn comment_comparison(&self) -> Option<(usize, &str)> {

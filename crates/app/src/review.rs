@@ -696,6 +696,8 @@ pub struct Review {
 const LIST_WIDTH: f32 = 440.0;
 /// Height of the file list under Hunks at T.
 const FILES_HEIGHT: f32 = 200.0;
+/// Height of the file list when there is no Hunks at T (no marks).
+const FILES_HEIGHT_ALONE: f32 = 480.0;
 
 type SyntaxSpans = (Vec<Vec<Span>>, Vec<Vec<Span>>);
 
@@ -1800,57 +1802,62 @@ impl Review {
                     .text_size(px(text::MD))
                     .child("hunk-review"),
             )
-            .children(self.timeline_panel(cx))
-            .children(hunks)
+            // Below the title the column scrolls as a whole, so no part is squeezed away in
+            // a short window. The timeline keeps its own scroll for a long history.
             .child(
                 div()
-                    .id("files-toggle")
-                    .debug_selector(|| "files-toggle".into())
-                    .flex_none()
-                    .role(gpui::Role::Button)
-                    .cursor_pointer()
-                    .px(px(space::S4))
-                    .py(px(space::S2))
-                    .text_size(px(text::SM))
-                    .text_color(hsla(p.muted))
-                    .border_t_1()
-                    .border_color(hsla(p.border))
-                    .child(t_args(
-                        if self.files_folded {
-                            "review.files_closed"
-                        } else {
-                            "review.files_open"
-                        },
-                        &[("count", &(files.len() + ready.outside.len()))],
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.files_folded = !this.files_folded;
-                        cx.notify();
+                    .id("left-column")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(self.timeline_panel(cx))
+                    .children(hunks)
+                    .child(
+                        div()
+                            .id("files-toggle")
+                            .debug_selector(|| "files-toggle".into())
+                            .role(gpui::Role::Button)
+                            .cursor_pointer()
+                            .px(px(space::S4))
+                            .py(px(space::S2))
+                            .text_size(px(text::SM))
+                            .text_color(hsla(p.muted))
+                            .border_t_1()
+                            .border_color(hsla(p.border))
+                            .child(t_args(
+                                if self.files_folded {
+                                    "review.files_closed"
+                                } else {
+                                    "review.files_open"
+                                },
+                                &[("count", &(files.len() + ready.outside.len()))],
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.files_folded = !this.files_folded;
+                                cx.notify();
+                            })),
+                    )
+                    .children((!self.files_folded).then(|| {
+                        // The list scrolls itself, so it needs a height of its own.
+                        div()
+                            .h(px(if has_hunks {
+                                FILES_HEIGHT
+                            } else {
+                                FILES_HEIGHT_ALONE
+                            }))
+                            .child(FileList::new("pr-files", rows, selected).on_select(
+                                move |i, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        if this.generation == generation
+                                            && let Some(tab) = order.get(i)
+                                        {
+                                            this.select_tab(tab.clone(), cx);
+                                        }
+                                    })
+                                },
+                            ))
                     })),
             )
-            .children((!self.files_folded).then(|| {
-                let list =
-                    div()
-                        .min_h_0()
-                        .child(FileList::new("pr-files", rows, selected).on_select(
-                            move |i, _, cx| {
-                                view.update(cx, |this, cx| {
-                                    if this.generation == generation
-                                        && let Some(tab) = order.get(i)
-                                    {
-                                        this.select_tab(tab.clone(), cx);
-                                    }
-                                })
-                            },
-                        ));
-                // With Hunks at T the list keeps a fixed share; without it, the list fills.
-                if has_hunks {
-                    list.flex_1().max_h(px(FILES_HEIGHT))
-                } else {
-                    list.flex_1()
-                }
-            }))
-            .children((self.files_folded && !has_hunks).then(|| div().flex_1()))
             .into_any_element()
     }
 
