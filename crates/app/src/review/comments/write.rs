@@ -32,6 +32,9 @@ pub(super) struct Writing {
     pub send: Option<super::submission::Confirmation>,
     pub send_task: Option<Task<()>>,
     pub notice: Option<(&'static str, Option<String>)>,
+    /// Why the last key press or click did nothing. Shown beside `notice`, never over
+    /// it, and only while the reason still holds (see `send_notice`).
+    pub hint: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -106,6 +109,11 @@ impl Review {
         }
     }
 
+    /// Forget the last reason; called when work that makes writing wait starts.
+    pub(in crate::review) fn clear_hint(&mut self) {
+        self.comments.writing.hint = None;
+    }
+
     /// A send, a reload or a version switch is running, so writing waits.
     pub(in crate::review) fn writes_wait(&self) -> bool {
         self.comments.writing.send_task.is_some()
@@ -113,22 +121,14 @@ impl Review {
             || self.pending_version.is_some()
     }
 
-    /// Say why a key press or click did nothing, instead of ignoring it. It
-    /// never covers a result that must stay until the user acts on it (such as
-    /// "check GitHub before sending again"); only an earlier reason is replaced.
+    /// Say why a key press or click did nothing, instead of ignoring it.
     pub(in crate::review) fn transient_notice(
         &mut self,
         key: &'static str,
         cx: &mut Context<Self>,
     ) {
-        let writing = &mut self.comments.writing;
-        // Only the warnings that tell the user to act stay.
-        if writing.notice.as_ref().is_none_or(|notice| {
-            !matches!(notice.0, "comments.send_unknown" | "comments.send_save")
-        }) {
-            writing.notice = Some((key, None));
-            self.write_changed(cx);
-        }
+        self.comments.writing.hint = Some(key);
+        self.write_changed(cx);
     }
 
     fn write_changed(&mut self, cx: &mut Context<Self>) {
@@ -402,7 +402,7 @@ impl Review {
 
     pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
         let writing = &self.comments.writing;
-        if writing.send_task.is_some() {
+        if self.writes_wait() {
             self.transient_notice("comments.busy", cx);
             return;
         }

@@ -315,6 +315,7 @@ impl Review {
         let session = self.session.clone();
         let sha = sha.to_owned();
         self.pending_version = Some(sha.clone());
+        self.clear_hint();
         let requested = sha.clone();
         let task = cx
             .background_executor()

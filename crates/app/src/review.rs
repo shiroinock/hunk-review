@@ -1146,6 +1146,7 @@ impl Review {
         if !self.reloading {
             drop(self.catchup_task.take());
             self.reloading = true;
+            self.clear_hint();
             self.cancel_version();
             self.version_error = None;
             self.reload_error = None;

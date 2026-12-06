@@ -226,6 +226,7 @@ impl Review {
         let Some(head) = self.head.clone() else {
             return;
         };
+        self.clear_hint();
         let drafts = self.comments.writing.drafts.clone().unwrap();
         let original = drafts.review_body().unwrap_or_default().to_owned();
         let input = cx.new(|cx| {
@@ -364,6 +365,7 @@ impl Review {
             });
             (drafts, result)
         });
+        self.clear_hint();
         self.comments.writing.send_task = Some(cx.spawn(async move |this, cx| {
             let (drafts, result) = task.await;
             let _ = this.update(cx, |this, cx| this.finish_send(drafts, result, cx));
@@ -390,6 +392,7 @@ impl Review {
             writing.send = None;
         }
         writing.send_task = None;
+        writing.hint = None;
         writing.notice = Some(outcome(&result));
         self.comments.block_revision += 1;
         self.read_comments(cx);
@@ -409,17 +412,16 @@ impl Review {
     }
 
     pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        // "Busy" only holds while the work it names is still running.
-        let busy = self.writes_wait();
-        let notice = self
-            .comments
-            .writing
-            .notice
-            .as_ref()
-            .filter(|notice| busy || notice.0 != "comments.busy");
+        let notice = self.comments.writing.notice.as_ref();
+        // A hint holds only while its reason does; it is not cleared when it stops
+        // holding, so work that starts later clears it (see `clear_hint`).
+        let hint = self.comments.writing.hint.filter(|hint| match *hint {
+            "comments.busy" => self.writes_wait(),
+            _ => self.comments.writing.send.is_some(),
+        });
         let pending =
             self.pending_review() && !notice.is_some_and(|notice| notice.0 == "comments.pending");
-        if !pending && notice.is_none() {
+        if !pending && notice.is_none() && hint.is_none() {
             return None;
         }
         let p = cx.palette();
@@ -434,6 +436,7 @@ impl Review {
                 .bg(hsla(p.warning_soft))
                 .text_color(hsla(p.warning))
                 .children(pending.then(|| t("comments.pending")))
+                .children(hint.map(t))
                 .children(notice.map(|notice| {
                     div().flex().gap(px(space::S2)).child(t(notice.0)).children(
                         notice
