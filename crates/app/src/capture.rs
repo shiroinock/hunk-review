@@ -172,7 +172,7 @@ pub fn run(
                 return Ok(0);
             };
             let current = review.read(cx);
-            if (!marks.is_empty() || thread.is_some())
+            if (!marks.is_empty() || thread.is_some() || compose.is_some())
                 && let State::Failed(error) = &current.state
             {
                 return Err(error.to_string());
