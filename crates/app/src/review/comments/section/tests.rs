@@ -2055,6 +2055,115 @@ fn switching_versions_reads_comments_while_an_old_resolve_is_pending(cx: &mut Te
 }
 
 #[gpui::test]
+fn comment_badges_and_hidden_toggle_follow_the_thread_on_both_surfaces(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    for (file_only, index, panel) in [
+        (false, 3, "comment-inline-visible"),
+        (true, 0, "comment-thread-panel"),
+    ] {
+        let fixture = Fixture::with_file_comment(file_only);
+        let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+        cx.simulate_resize(size(px(900.0), px(900.0)));
+        wait_for_review(cx, &review);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let thread =
+                    &mut Arc::make_mut(review.comments.threads.as_mut().unwrap()).threads[index];
+                thread.outdated = true;
+                thread.can_reply = true;
+                let comment = &mut thread.comments[0];
+                comment.id = "node-comment".into();
+                comment.database_id = Some(1);
+                comment.minimized = true;
+                comment.minimized_reason = Some("OFF_TOPIC".into());
+                comment.edited = true;
+                comment.body = "First paragraph\n\nSecond paragraph\n\nThird paragraph".into();
+                review.invalidate_comment_targets();
+                review.open_thread(index, cx);
+            });
+        });
+        wait_for_review(cx, &review);
+        let collapsed_height = cx.debug_bounds(panel).unwrap().size.height;
+        assert!(cx.debug_bounds("comment-outdated").is_some());
+        assert!(cx.debug_bounds("comment-detail-0").is_none());
+        assert!(cx.debug_bounds("comment-edited-0").is_none());
+        assert!(cx.debug_bounds("comment-reply-control").is_some());
+
+        click(cx, &review, "comment-hidden-toggle-0");
+        assert!(cx.debug_bounds("comment-detail-0").is_some());
+        assert!(cx.debug_bounds("comment-edited-0").is_some());
+        assert!(cx.debug_bounds(panel).unwrap().size.height > collapsed_height);
+        click(cx, &review, "comment-hidden-toggle-0");
+        assert!(cx.debug_bounds("comment-detail-0").is_none());
+        assert_eq!(
+            cx.debug_bounds(panel).unwrap().size.height,
+            collapsed_height
+        );
+
+        for rootless in [Rootless::Rootless, Rootless::Unknown] {
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+                    let thread = &mut threads.threads[index];
+                    thread.rootless = rootless;
+                    thread.outdated = false;
+                    thread.comments[0].edited = false;
+                    thread.comments[0].minimized = false;
+                    review.update_comment_threads(threads, cx);
+                });
+            });
+            wait_for_review(cx, &review);
+            assert!(cx.debug_bounds("comment-outdated").is_none());
+            assert!(cx.debug_bounds("comment-detail-0").is_some());
+            assert!(cx.debug_bounds("comment-edited-0").is_none());
+            assert!(cx.debug_bounds("comment-hidden-toggle-0").is_none());
+            assert!(cx.debug_bounds("comment-reply-control").is_none());
+        }
+    }
+}
+
+#[test]
+fn hidden_comment_labels_localize_known_reasons_and_preserve_unknown_ones() {
+    for (wire, key) in [
+        ("SPAM", "comments.hidden_reason.spam"),
+        ("AbUsE", "comments.hidden_reason.abuse"),
+        ("OFF_TOPIC", "comments.hidden_reason.off_topic"),
+        ("Off-Topic", "comments.hidden_reason.off_topic"),
+        ("OUTDATED", "comments.hidden_reason.outdated"),
+        ("Duplicate", "comments.hidden_reason.duplicate"),
+        ("RESOLVED", "comments.hidden_reason.resolved"),
+    ] {
+        assert_eq!(minimized_reason(wire), t(key));
+    }
+    assert_eq!(minimized_reason("NEW_REASON"), "NEW_REASON");
+    let mut comment = Comment {
+        author: Some("reviewer".into()),
+        minimized_reason: Some("OFF_TOPIC".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        hidden_label(&comment),
+        t_args(
+            "comments.hidden_with_reason",
+            &[
+                ("reason", &t("comments.hidden_reason.off_topic")),
+                ("login", &"reviewer"),
+            ],
+        )
+    );
+    comment.minimized_reason = None;
+    assert_eq!(
+        hidden_label(&comment),
+        t_args("comments.hidden", &[("login", &"reviewer")])
+    );
+    let ghost = t_args("comments.hidden", &[("login", &t("comments.ghost"))]);
+    comment.author = Some("GhOsT".into());
+    assert_eq!(hidden_label(&comment), ghost);
+    comment.author = None;
+    assert_eq!(hidden_label(&comment), ghost);
+}
+
+#[gpui::test]
 fn thread_actions_require_the_permission_for_the_current_state(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     for (file_only, index, id, panel, expand, action) in [
