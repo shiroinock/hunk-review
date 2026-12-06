@@ -4,7 +4,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -249,39 +249,30 @@ fn try_draft_lock(path: &Path, create: bool) -> Result<LockAttempt> {
     if create {
         fs::create_dir_all(path.parent().unwrap())?;
     }
-    let deadline = Instant::now() + Duration::from_millis(250);
-    loop {
-        let open = if create {
-            match lock_file(path, true) {
-                Ok(file) => Ok(file),
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => lock_file(path, false),
-                Err(error) => Err(error),
-            }
-        } else {
-            lock_file(path, false)
-        };
-        match open {
-            Ok(file) => match file.try_lock() {
-                Ok(()) => {
-                    let lock = DraftLock(file);
-                    if lock_matches(&lock.0, path)? {
-                        return Ok(LockAttempt::Held(Arc::new(lock)));
-                    }
+    let open = if create {
+        match lock_file(path, true) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => lock_file(path, false),
+            result => result,
+        }
+    } else {
+        lock_file(path, false)
+    };
+    match open {
+        Ok(file) => match file.try_lock() {
+            Ok(()) => {
+                let lock = DraftLock(file);
+                if lock_matches(&lock.0, path)? {
+                    Ok(LockAttempt::Held(Arc::new(lock)))
+                } else {
+                    Ok(LockAttempt::Busy)
                 }
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error.into()),
-            },
-            Err(error) if error.kind() == ErrorKind::NotFound && !create => {
-                return Ok(LockAttempt::Missing);
             }
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            return Ok(LockAttempt::Busy);
-        }
-        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            Err(TryLockError::WouldBlock) => Ok(LockAttempt::Busy),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        },
+        Err(error) if error.kind() == ErrorKind::NotFound && !create => Ok(LockAttempt::Missing),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(LockAttempt::Busy),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -552,7 +543,7 @@ impl Drafts {
         Ok(())
     }
 
-    /// Reconcile each draft against a different returned comment.
+    /// Match distinct returned comments and settle linked reviews as a unit.
     pub fn reconcile(&mut self, threads: &Threads) -> bool {
         self.reconcile_at(threads, SystemTime::now())
     }
@@ -569,17 +560,22 @@ impl Drafts {
             .collect();
         let mut changed = false;
         let mut review_sent = false;
+        let mut review_grace_elapsed = false;
         let mut linked = &[][..];
-        if let Some(review) = &mut self.document.review {
-            if let Some(time) = &review.unconfirmed
-                && chrono::DateTime::parse_from_rfc3339(time).is_err()
-            {
-                review.unconfirmed = None;
-                review.unconfirmed_drafts.clear();
-                changed = true;
-            }
-            if review.unconfirmed.is_some() {
-                linked = &review.unconfirmed_drafts;
+        if let Some(review) = &mut self.document.review
+            && let Some(time) = &review.unconfirmed
+        {
+            match chrono::DateTime::parse_from_rfc3339(time) {
+                Ok(started) => {
+                    review_grace_elapsed = now.signed_duration_since(started.to_utc())
+                        >= chrono::TimeDelta::minutes(2);
+                    linked = &review.unconfirmed_drafts;
+                }
+                Err(_) => {
+                    review.unconfirmed = None;
+                    review.unconfirmed_drafts.clear();
+                    changed = true;
+                }
             }
         }
         let mut comments: Vec<_> = threads
@@ -605,6 +601,10 @@ impl Drafts {
             })
             .collect();
         self.document.drafts.retain_mut(|entry| {
+            let linked_draft = linked.iter().any(|id| id == entry.draft.id());
+            if review_sent && linked_draft {
+                return false;
+            }
             let Some(time) = entry.unconfirmed.as_deref() else {
                 return true;
             };
@@ -647,7 +647,7 @@ impl Drafts {
                 });
             if let Some(index) = matching {
                 comments.swap_remove(index);
-                review_sent |= linked.iter().any(|id| id == entry.draft.id());
+                review_sent |= linked_draft;
                 changed = true;
                 return false;
             }
@@ -672,7 +672,24 @@ impl Drafts {
             true
         });
         if review_sent {
+            self.document
+                .drafts
+                .retain(|entry| !linked.iter().any(|id| id == entry.draft.id()));
             self.clear_review();
+        } else if review_grace_elapsed
+            && self
+                .document
+                .drafts
+                .iter()
+                .any(|entry| linked.iter().any(|id| id == entry.draft.id()))
+            && !self.document.drafts.iter().any(|entry| {
+                entry.unconfirmed.is_some() && linked.iter().any(|id| id == entry.draft.id())
+            })
+            && let Some(review) = &mut self.document.review
+        {
+            review.unconfirmed = None;
+            review.unconfirmed_drafts.clear();
+            changed = true;
         }
         changed
     }

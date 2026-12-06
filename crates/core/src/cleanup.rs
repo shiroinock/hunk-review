@@ -509,6 +509,11 @@ pub fn run(
             }
         }
     }
+    if let Err(failure) = cleaner.orphan_draft_locks(&mut report)
+        && error.is_none()
+    {
+        error = Some(failure);
+    }
     let repos = dirs.repos();
     for repo in repository_dirs(&repos)? {
         let Some(pr) = pr_in_repo(&repos, &repo, ".git", "1") else {
@@ -548,6 +553,37 @@ enum CleanupLock {
     Held { _file: HeldLock },
     Absent,
     Busy,
+}
+
+struct DraftSweepLock {
+    lock: CleanupLock,
+    existing: bool,
+    temporary_path: Option<PathBuf>,
+}
+
+impl DraftSweepLock {
+    fn absent() -> Self {
+        Self {
+            lock: CleanupLock::Absent,
+            existing: false,
+            temporary_path: None,
+        }
+    }
+}
+
+impl Drop for DraftSweepLock {
+    fn drop(&mut self) {
+        if let (
+            Some(path),
+            CleanupLock::Held {
+                _file: HeldLock(file),
+            },
+        ) = (&self.temporary_path, &self.lock)
+            && lock_matches(file, path).unwrap_or(false)
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 fn existing_lock(path: &Path) -> Result<CleanupLock> {
@@ -689,9 +725,9 @@ impl Cleaner<'_> {
         let draft_lock = if expired {
             self.expiry_draft_lock(pr)?
         } else {
-            (CleanupLock::Absent, false)
+            DraftSweepLock::absent()
         };
-        if matches!(draft_lock.0, CleanupLock::Busy) {
+        if matches!(draft_lock.lock, CleanupLock::Busy) {
             return Ok(());
         }
         let new_lock = if lock.is_some() {
@@ -778,31 +814,69 @@ impl Cleaner<'_> {
         Ok(())
     }
 
-    fn expiry_draft_lock(&self, pr: &PrRef) -> Result<(CleanupLock, bool)> {
+    fn expiry_draft_lock(&self, pr: &PrRef) -> Result<DraftSweepLock> {
         let draft = Drafts::path(self.dirs, pr);
         if !matches!(
             directory_state(&Drafts::root(self.dirs), draft.parent().unwrap())?,
             DirectoryState::Present
         ) || modified(&draft)?.is_none()
         {
-            return Ok((CleanupLock::Absent, false));
+            return Ok(DraftSweepLock::absent());
         }
         let path = draft.with_extension("json.lock");
         if self.dry_run {
             let lock = existing_lock(&path)?;
             let existed = !matches!(lock, CleanupLock::Absent);
-            return Ok((lock, existed));
+            return Ok(DraftSweepLock {
+                lock,
+                existing: existed,
+                temporary_path: None,
+            });
         }
         let (file, created) = open_lock(&path)?;
         if !try_lock(&file)? || !lock_matches(&file, &path)? {
-            return Ok((CleanupLock::Busy, !created));
+            return Ok(DraftSweepLock {
+                lock: CleanupLock::Busy,
+                existing: !created,
+                temporary_path: None,
+            });
         }
-        Ok((
-            CleanupLock::Held {
+        Ok(DraftSweepLock {
+            lock: CleanupLock::Held {
                 _file: HeldLock(file),
             },
-            !created,
-        ))
+            existing: !created,
+            temporary_path: created.then_some(path),
+        })
+    }
+
+    fn orphan_draft_locks(&self, report: &mut impl FnMut(&Path, &str)) -> Result<()> {
+        let root = Drafts::root(self.dirs);
+        for repo in repository_dirs(&root)? {
+            if !matches!(directory_state(&root, &repo)?, DirectoryState::Present) {
+                continue;
+            }
+            for entry in fs::read_dir(repo)? {
+                let entry = entry?;
+                let lock_path = entry.path();
+                if pr_at(&root, &lock_path, ".json.lock").is_none() || !entry.file_type()?.is_file()
+                {
+                    continue;
+                }
+                let draft_path = lock_path.with_extension("");
+                if present(&draft_path)? {
+                    continue;
+                }
+                let lock = existing_lock(&lock_path)?;
+                if matches!(lock, CleanupLock::Held { .. }) && !present(&draft_path)? {
+                    if !self.dry_run {
+                        fs::remove_file(&lock_path)?;
+                    }
+                    report(&lock_path, t("cleanup.expired"));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn cache_lock(&self, git_dir: &Path) -> Result<CleanupLock> {
@@ -890,7 +964,7 @@ impl Cleaner<'_> {
         &mut self,
         candidate: &Candidate,
         (worktree_lock, had_worktree_lock): (&Path, bool),
-        (draft_guard, had_draft_lock): &(CleanupLock, bool),
+        draft_lock: &DraftSweepLock,
         git_dir: &Path,
         has_clone: bool,
         report: &mut impl FnMut(&Path, &str),
@@ -908,7 +982,7 @@ impl Cleaner<'_> {
         };
         if draft_stamp.is_some()
             && !self.dry_run
-            && !matches!(draft_guard, CleanupLock::Held { .. })
+            && !matches!(draft_lock.lock, CleanupLock::Held { .. })
         {
             return Ok(());
         }
@@ -942,7 +1016,7 @@ impl Cleaner<'_> {
         {
             return Ok(());
         }
-        let draft_lock = draft.with_extension("json.lock");
+        let draft_lock_path = draft.with_extension("json.lock");
         if has_clone && Repo::cache_exists(self.dirs, git_dir)? {
             for namespace in [MARK_REFS, COMMENT_REFS] {
                 let prefix = format!("{namespace}pr-{}/", pr.number);
@@ -958,11 +1032,11 @@ impl Cleaner<'_> {
             if !self.dry_run {
                 fs::remove_file(&draft)?;
                 self.removed_drafts += 1;
-                fs::remove_file(&draft_lock)?;
+                fs::remove_file(&draft_lock_path)?;
             }
             report(&draft, t("cleanup.expired"));
-            if *had_draft_lock {
-                report(&draft_lock, t("cleanup.expired"));
+            if draft_lock.existing {
+                report(&draft_lock_path, t("cleanup.expired"));
             }
         }
         for path in [mark.as_path(), mark_lock.as_path(), worktree_lock] {

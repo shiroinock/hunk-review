@@ -28,7 +28,7 @@ type DiscardAction = Box<dyn FnOnce(&mut Review, &mut Context<Review>)>;
 pub(super) struct Writing {
     pub drafts: Option<Drafts>,
     lock_error_reported: bool,
-    check_loaded_drafts: bool,
+    pub(super) check_loaded_drafts: bool,
     comment_read_started: Option<(u64, SystemTime)>,
     read_only_release_registered: bool,
     pub compose: Option<Composer>,
@@ -855,7 +855,11 @@ impl Review {
     }
 
     fn edit_draft(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.writes_wait() || !self.begin_drafts_write(cx) {
+        if self.writes_wait() {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        if !self.begin_drafts_write(cx) {
             return;
         }
         let Some(draft) = self.drafts().find(|draft| draft.id() == id) else {

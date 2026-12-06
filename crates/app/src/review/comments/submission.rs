@@ -363,7 +363,7 @@ impl Review {
             .drafts
             .as_ref()
             .is_some_and(Drafts::review_is_unconfirmed);
-        if waiting && !summary.is_empty() {
+        if waiting && !summary.trim().is_empty() {
             return;
         }
         let summary = if summary.trim().is_empty() {
@@ -427,6 +427,7 @@ impl Review {
         } else if result.drafts_saved {
             writing.unconfirmed_save_failed = false;
         }
+        writing.check_loaded_drafts = drafts.has_unconfirmed();
         writing.drafts = Some(drafts);
         // Keep the summary only when GitHub surely created nothing; after an
         // unknown failure a second press could post the same review twice.
@@ -533,7 +534,7 @@ impl Review {
         let (count, mut unsendable) = self.sendable(cx).unwrap_or_default();
         let drafts = self.comments.writing.drafts.as_ref()?;
         let waiting = drafts.review_is_unconfirmed();
-        let waiting_with_input = waiting && !summary.is_empty();
+        let waiting_with_input = waiting && !summary.trim().is_empty();
         unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
         let own = self.own_pull_request();

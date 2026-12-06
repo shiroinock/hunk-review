@@ -510,7 +510,10 @@ case "$4" in
     case "$6" in
       *'reviewThreads(first: 50, after: $cursor)'*)
         printf '%s\n' read >> "$root/reads"
-        file=comments.json ;;
+        file=comments.json
+        if [ -f "$root/posts" ] && [ -f "$root/sent-comments.json" ]; then
+          file=sent-comments.json
+        fi ;;
       *headRefOid*) file=preflight.json ;;
       *) exit 2 ;;
     esac
@@ -532,6 +535,62 @@ esac
 "#,
     )
     .unwrap();
+}
+
+#[gpui::test]
+fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let root = &fixture.temp.0;
+    let thread = r#"{"id":"visible","path":"file.txt","diffSide":"RIGHT","originalLine":2,"isResolved":false,"subjectType":"LINE","comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"fullDatabaseId":"42","body":"Root","createdAt":"2026-12-04T00:00:00Z","diffHunk":"","originalCommit":{"oid":"HEAD"},"replyTo":null}REPLY]}}"#;
+    for (filename, reply) in [
+        ("comments.json", ""),
+        (
+            "sent-comments.json",
+            r#",{"fullDatabaseId":"43","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2099-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}"#,
+        ),
+    ] {
+        let node = thread
+            .replace("HEAD", &fixture.head)
+            .replace("REPLY", reply);
+        let page = format!(
+            r#"{{"data":{{"viewer":{{"login":"viewer"}},"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{node}]}}}}}}}}}}"#
+        );
+        fs::write(root.join(filename), page).unwrap();
+    }
+    let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    drafts
+        .add(Draft::reply(42, "May have been posted".into()).unwrap())
+        .unwrap();
+    drafts.save().unwrap();
+    drop(drafts);
+    write_send_sink(&fixture, &fixture.head, false, "unknown");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "send-review-control");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cx.update(|_, cx| review.read(cx).sendable(cx).is_some()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+        draw(cx);
+    }
+    click(cx, &review, "submit-review-control");
+    while cx.update(|_, cx| review.read(cx).comments.writing.send_task.is_some()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+        draw(cx);
+    }
+    wait_for_review(cx, &review);
+    assert_eq!(cx.update(|_, cx| review.read(cx).drafts().count()), 0);
+    assert_eq!(
+        Drafts::load(&fixture.session.dirs, &fixture.opened.pr)
+            .unwrap()
+            .count(),
+        0
+    );
 }
 
 #[gpui::test]

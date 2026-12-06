@@ -1377,6 +1377,8 @@ esac
         reports
     };
     let draft_lock = path(1).with_extension("json.lock");
+    let recent_draft_lock = path(4).with_extension("json.lock");
+    fs::remove_file(&recent_draft_lock).unwrap();
     let open_drafts = Drafts::load(&f.dirs, &review_pr(1)).unwrap();
     assert!(open_drafts.writable());
     assert!(clean(false).is_empty());
@@ -1388,10 +1390,62 @@ esac
     assert_eq!(clean(false), planned);
     assert!(!path(1).exists());
     assert!(!draft_lock.exists());
+    assert!(!recent_draft_lock.exists());
     assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_none());
     for number in 2..=5 {
         assert!(path(number).exists());
     }
+}
+
+#[test]
+fn cleanup_removes_only_unlocked_draft_locks_without_drafts() {
+    use hunk_review_core::drafts::Drafts;
+
+    let (f, runner, git, _) = mark_fixture();
+    let path = |number| {
+        f.dirs
+            .state
+            .join(format!("drafts/example.com/o/r/pr-{number}.json.lock"))
+    };
+    let mut first = Drafts::load(&f.dirs, &review_pr(1)).unwrap();
+    first.begin_write().unwrap();
+    assert!(first.owns_lock());
+    let mut second = Drafts::load(&f.dirs, &review_pr(2)).unwrap();
+    second.begin_write().unwrap();
+    assert!(second.owns_lock());
+    drop(first);
+    let clean = |dry_run| {
+        let mut reports = Vec::new();
+        run(
+            &f.dirs,
+            &Cleanup {
+                unused_days: 0,
+                closed: false,
+            },
+            &runner,
+            &git,
+            None,
+            RunOptions {
+                now: std::time::SystemTime::now(),
+                dry_run,
+            },
+            |path, _| {
+                if path.extension().is_some_and(|ext| ext == "lock") {
+                    reports.push(path.to_owned());
+                }
+            },
+        )
+        .unwrap();
+        reports
+    };
+    assert_eq!(clean(true), [path(1)]);
+    assert!(path(1).exists());
+    assert_eq!(clean(false), [path(1)]);
+    assert!(!path(1).exists());
+    assert!(path(2).exists());
+    drop(second);
+    assert_eq!(clean(false), [path(2)]);
+    assert!(!path(2).exists());
 }
 
 #[test]

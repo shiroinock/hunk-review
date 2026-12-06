@@ -1819,6 +1819,9 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
             drafts
                 .add(draft_comment("linked", &fixture.head, 2))
                 .unwrap();
+            drafts
+                .add(draft_comment("linked-not-visible", &fixture.head, 3))
+                .unwrap();
         }
         fake.preflight(1, &fixture.head, false);
         fake.preflight(2, &fixture.head, false);
@@ -1860,6 +1863,22 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
         assert!(plan.steps.is_empty());
         let mut posted = threads(Vec::new());
         if with_comment {
+            let started =
+                chrono::DateTime::parse_from_rfc3339(drafts.unconfirmed("linked").unwrap())
+                    .unwrap()
+                    .to_utc();
+            let mut missing = drafts.clone();
+            assert!(
+                !missing.reconcile_at(&posted, (started + chrono::TimeDelta::seconds(119)).into())
+            );
+            assert!(missing.review_is_unconfirmed());
+            assert!(
+                missing.reconcile_at(&posted, (started + chrono::TimeDelta::minutes(2)).into())
+            );
+            assert!(!missing.has_unconfirmed());
+            assert_eq!(missing.review_body(), Some("Summary"));
+            assert_eq!(missing.review_event(), Some(ReviewEvent::Approve));
+            assert_eq!(missing.count(), 2);
             let draft = drafts.iter().next().unwrap();
             let Draft::Comment {
                 commit,
@@ -1883,10 +1902,14 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
                 ..Thread::default()
             });
             assert!(drafts.reconcile(&posted));
+            assert_eq!(drafts.count(), 0);
             assert_eq!(drafts.review_body(), None);
             assert_eq!(drafts.review_event(), None);
         } else {
-            assert!(!drafts.reconcile(&posted));
+            assert!(!drafts.reconcile_at(
+                &posted,
+                std::time::SystemTime::now() + std::time::Duration::from_secs(600)
+            ));
             drafts.set_review("Rewritten", ReviewEvent::Comment);
             assert!(!drafts.review_is_unconfirmed());
             assert_eq!(drafts.review_body(), Some("Rewritten"));
