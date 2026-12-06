@@ -248,6 +248,35 @@ fn gh_reads_pending_comments_and_keeps_legacy_threads_filtered() {
 }
 
 #[test]
+fn gh_legacy_read_drops_empty_threads_even_when_the_root_is_unknown() {
+    let fake = FakeGh::new();
+    let mut pending_reply = wire_comment(HEAD, 1, Value::Null, json!({"fullDatabaseId":"2"}));
+    pending_reply["state"] = json!("PENDING");
+    let data = response(
+        &[
+            wire_thread(
+                "ONLY-PENDING",
+                "LINE",
+                json!(1),
+                &[Value::Null, pending_reply],
+            ),
+            wire_thread("EMPTY", "LINE", json!(1), &[]),
+        ],
+        None,
+    );
+    fake.response(1, 0, data.clone(), "");
+    fake.response(2, 0, data, "");
+    let unfiltered = fake.sink().threads_with_pending(&pr()).unwrap();
+    assert_eq!(unfiltered.threads[0].rootless, Rootless::Unknown);
+    assert!(unfiltered.threads[0].comments[0].pending);
+    assert_eq!(unfiltered.threads.len(), 2);
+    let filtered = fake.sink().threads(&pr()).unwrap();
+    assert!(filtered.pending_review);
+    assert!(!filtered.complete);
+    assert!(filtered.threads.is_empty());
+}
+
+#[test]
 fn gh_selects_substitutes_and_combines_page_completeness() {
     let fake = FakeGh::new();
     let mut pending = wire_comment(OLD, 1, Value::Null, json!({"fullDatabaseId":"legacy"}));
@@ -444,6 +473,33 @@ fn gh_preserves_comment_pages_when_an_etag_is_blank() {
 }
 
 #[test]
+fn gh_marks_later_known_pages_empty_after_short_response() {
+    let fake = FakeGh::new();
+    fake.raw_response(1, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    fake.raw_response(2, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    fake.raw_response(3, 0, "HTTP/2.0 200 OK\nETag: \"short\"\n\n[{}]", "");
+    let etags = Etags {
+        head: Some("\"head\"".into()),
+        known_comment_pages: Some(4),
+        comment_pages: (1..=5)
+            .map(|number| (number, format!("\"page-{number}\"")))
+            .collect(),
+    };
+    let comments = fake.sink().changed(&pr(), &etags).comments.unwrap();
+    assert!(comments.needs_threads);
+    assert_eq!(comments.pages.len(), 4);
+    assert!(comments.pages[0].has_comments && comments.pages[0].not_modified);
+    assert!(comments.pages[1].has_comments && !comments.pages[1].not_modified);
+    assert_eq!(comments.pages[1].etag.as_deref(), Some("\"short\""));
+    for (number, page) in (3..=4).zip(&comments.pages[2..]) {
+        assert_eq!(page.number, number);
+        assert!(!page.has_comments && !page.not_modified);
+        assert_eq!(page.etag, None);
+    }
+    assert_eq!(fake.get("count"), "3\n");
+}
+
+#[test]
 fn gh_bootstraps_and_rechecks_comment_pages_after_clearing_etags() {
     let fake = FakeGh::new();
     fake.raw_response(1, 1, "HTTP/2.0 503\n\n", "gh: HTTP 304");
@@ -541,7 +597,7 @@ fn gh_caps_full_comment_pages_and_returns_the_pages_it_read() {
 }
 
 #[test]
-fn comparison_ignores_restored_threads_after_an_incomplete_read() {
+fn comparison_reports_restored_threads_as_updated_after_an_incomplete_read() {
     let known = wire_comment(HEAD, 1, Value::Null, Value::Null);
     let restored = wire_comment(HEAD, 2, Value::Null, Value::Null);
     let mut known_thread = wire_thread("KNOWN", "LINE", json!(1), &[known]);
@@ -552,7 +608,13 @@ fn comparison_ignores_restored_threads_after_an_incomplete_read() {
 
     let after = response(&[known_thread.clone(), restored_thread.clone()], None);
     let after = parse_page(after.to_string().as_bytes()).unwrap().threads;
-    assert_eq!(compare_threads(&before, &after), ThreadChanges::default());
+    assert_eq!(
+        compare_threads(&before, &after),
+        ThreadChanges {
+            new_comments: 0,
+            updated: true,
+        }
+    );
 
     known_thread["comments"]["nodes"]
         .as_array_mut()
@@ -565,7 +627,37 @@ fn comparison_ignores_restored_threads_after_an_incomplete_read() {
         ));
     let after = response(&[known_thread, restored_thread], None);
     let after = parse_page(after.to_string().as_bytes()).unwrap().threads;
-    assert_eq!(compare_threads(&before, &after).new_comments, 1);
+    assert_eq!(
+        compare_threads(&before, &after),
+        ThreadChanges {
+            new_comments: 1,
+            updated: true,
+        }
+    );
+}
+
+#[test]
+fn comparison_reports_restored_comments_in_unknown_threads_as_updated() {
+    let root = wire_comment(HEAD, 1, Value::Null, Value::Null);
+    let reply = wire_comment(HEAD, 2, Value::Null, json!({"fullDatabaseId":"1"}));
+    let partial = wire_thread("UNKNOWN", "LINE", json!(1), &[root.clone(), Value::Null]);
+    let complete = wire_thread("UNKNOWN", "LINE", json!(1), &[root, reply]);
+    let before = parse_page(response(&[partial], None).to_string().as_bytes())
+        .unwrap()
+        .threads;
+    let after = parse_page(response(&[complete], None).to_string().as_bytes())
+        .unwrap()
+        .threads;
+    assert!(!before.complete);
+    assert_eq!(before.threads[0].rootless, Rootless::Unknown);
+    assert!(after.complete);
+    assert_eq!(
+        compare_threads(&before, &after),
+        ThreadChanges {
+            new_comments: 0,
+            updated: true,
+        }
+    );
 }
 
 #[test]
@@ -920,8 +1012,18 @@ fn reads_graphql_pages_and_keeps_root_first() {
     );
     second["viewerCanResolve"] = json!(false);
     second["viewerCanUnresolve"] = json!(true);
-    let third = wire_thread("NO-LINE", "LINE", Value::Null, &[]);
-    let unknown = wire_thread("UNKNOWN", "NEW_SUBJECT_TYPE", json!(3), &[]);
+    let third = wire_thread(
+        "NO-LINE",
+        "LINE",
+        Value::Null,
+        &[wire_comment(&fixture.head, 9, Value::Null, Value::Null)],
+    );
+    let unknown = wire_thread(
+        "UNKNOWN",
+        "NEW_SUBJECT_TYPE",
+        json!(3),
+        &[wire_comment(&fixture.head, 10, Value::Null, Value::Null)],
+    );
     let cursor = "opaque==";
     let repeated_error = "Partial GitHub reply ghp_example_token";
     let mut first_page = response(&[first], Some(cursor));

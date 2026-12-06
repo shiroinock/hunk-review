@@ -38,6 +38,9 @@ wrapper = ["ghtkn", "exec", "-e", "GH_TOKEN:<app>", "--"]
 # git fetch の認証。"auto"(非公開のリポジトリだけ gh の包みと credential を通す)・"gh"・"none"
 fetch_auth = "auto"
 
+[comments]
+refresh_minutes = 3                         # 0〜1440 分。0 で自動の読み直しを止める
+
 [clones]
 "github.com/owner/repo" = "~/git/repo"       # ~ と $HOME を展開。絶対 path が要る
 

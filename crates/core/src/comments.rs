@@ -151,7 +151,7 @@ pub enum HeadCheck {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommentsCheck {
-    /// Pages requested through the first short response, the probe, or the page limit.
+    /// Requested pages and any later known pages inferred empty from a short response.
     /// The caller owns validator adoption.
     pub pages: Vec<CommentPageCheck>,
     /// Whether this poll calls for a GraphQL read.
@@ -235,7 +235,7 @@ pub trait ReviewSink {
                 return false;
             }
             thread.comments.retain(|comment| !comment.pending);
-            true
+            !thread.comments.is_empty()
         });
         Ok(threads)
     }
@@ -578,7 +578,9 @@ impl GhSink<'_> {
 
     fn check_comment_pages(&self, pr: &PrRef, etags: &Etags) -> Result<CommentsCheck> {
         let mut pages = Vec::new();
-        let known = etags.known_comment_pages;
+        let known = etags
+            .known_comment_pages
+            .map(|count| count.min(MAX_COMMENT_PAGES));
         let mut needs_threads = known.is_none() || etags.comment_pages.is_empty();
         for number in 1..=MAX_COMMENT_PAGES {
             let endpoint = format!(
@@ -616,7 +618,18 @@ impl GhSink<'_> {
                 }
             };
             pages.push(page);
-            if short || (known.is_some() && !was_known) {
+            if short {
+                pages.extend(
+                    (number + 1..=known.unwrap_or(0)).map(|number| CommentPageCheck {
+                        number,
+                        etag: None,
+                        has_comments: false,
+                        not_modified: false,
+                    }),
+                );
+                break;
+            }
+            if known.is_some() && !was_known {
                 break;
             }
         }
@@ -1038,12 +1051,18 @@ pub fn compare_threads(before: &Threads, after: &Threads) -> ThreadChanges {
                     || old.minimized != comment.minimized
                     || old.minimized_reason != comment.minimized_reason;
             }
-            None if (before.complete || old_threads.contains_key(thread.id.as_str()))
-                && !is_truncated(thread, &old_threads) =>
-            {
-                changes.new_comments += 1;
+            None => {
+                let old_thread = old_threads.get(thread.id.as_str());
+                if !before.complete
+                    && old_thread.is_some_and(|old| old.rootless == Rootless::Unknown)
+                {
+                    changes.updated = true;
+                } else if (before.complete || old_thread.is_some())
+                    && !is_truncated(thread, &old_threads)
+                {
+                    changes.new_comments += 1;
+                }
             }
-            None => {}
         }
     }
     if after.complete {
@@ -1054,7 +1073,11 @@ pub fn compare_threads(before: &Threads, after: &Threads) -> ThreadChanges {
         }
     }
     for (&id, thread) in &new_threads {
-        if let Some(old) = old_threads.get(id)
+        let old_thread = old_threads.get(id);
+        if !before.complete && old_thread.is_none() {
+            changes.updated = true;
+        }
+        if let Some(old) = old_thread
             && old.resolved != thread.resolved
             && old
                 .comments
