@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use gpui::{
@@ -7,7 +8,7 @@ use gpui::{
     InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, size,
 };
-use hunk_review_core::comments::{CommentAnchor, Rootless, Side, Thread};
+use hunk_review_core::comments::{CommentAnchor, Rootless, Side, Thread, Threads};
 use hunk_review_core::drafts::{Draft, Drafts, DraftsLocked};
 use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::timeline::{CommitState, TimelineEntry};
@@ -34,6 +35,7 @@ pub(super) struct Writing {
     pub(super) draft_lock_retry: Option<Task<()>>,
     reconciled_dirty: bool,
     draft_reconcile_observer_registered: bool,
+    last_confirmation_threads: Weak<Threads>,
     comment_read_started: Option<(u64, SystemTime)>,
     read_only_release_registered: bool,
     pub compose: Option<Composer>,
@@ -386,12 +388,14 @@ impl Review {
         let Some(read_at) = self.comment_read_started() else {
             return;
         };
+        let threads = self.comments.threads.as_ref().unwrap();
         self.comments.writing.check_loaded_drafts = false;
+        self.comments.writing.last_confirmation_threads = Arc::downgrade(threads);
         if let Some(drafts) = self.comments.writing.drafts.as_mut()
             && drafts.has_unconfirmed()
         {
             let was_waiting = drafts.review_is_unconfirmed();
-            if drafts.reconcile_at(self.comments.threads.as_ref().unwrap(), read_at) {
+            if drafts.reconcile_at(threads, read_at) {
                 self.comments.writing.reconciled_dirty = true;
                 if was_waiting && !drafts.review_is_unconfirmed() {
                     self.restore_reconciled_review(cx);
@@ -399,6 +403,22 @@ impl Review {
                 self.write_changed(cx);
             }
         }
+    }
+
+    fn should_reconcile_drafts(&self) -> bool {
+        let writing = &self.comments.writing;
+        writing.check_loaded_drafts
+            || (writing
+                .drafts
+                .as_ref()
+                .is_some_and(Drafts::has_incomplete_confirmation)
+                && self.comments.threads.as_ref().is_some_and(|threads| {
+                    threads.complete
+                        && !writing
+                            .last_confirmation_threads
+                            .upgrade()
+                            .is_some_and(|previous| Arc::ptr_eq(&previous, threads))
+                }))
     }
 
     /// Forget the last reason; called when work that makes writing wait starts.
@@ -796,7 +816,7 @@ impl Review {
         if !self.comments.writing.draft_reconcile_observer_registered {
             self.comments.writing.draft_reconcile_observer_registered = true;
             cx.observe_self(|this, cx| {
-                if this.comments.writing.check_loaded_drafts {
+                if this.should_reconcile_drafts() {
                     this.reconcile_drafts(cx);
                 }
                 this.schedule_confirmation_read(cx);
@@ -805,7 +825,7 @@ impl Review {
             let review = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = review.update(cx, |this, cx| {
-                    if this.comments.writing.check_loaded_drafts {
+                    if this.should_reconcile_drafts() {
                         this.reconcile_drafts(cx);
                     }
                     this.schedule_confirmation_read(cx);

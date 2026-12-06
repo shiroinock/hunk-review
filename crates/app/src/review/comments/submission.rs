@@ -474,7 +474,11 @@ impl Review {
             }
         }
         let mut drafts = self.comments.writing.drafts.clone().unwrap();
-        let comment_baseline = CommentBaseline::from_threads(self.threads());
+        let comment_baseline = self
+            .comments
+            .threads
+            .as_deref()
+            .map(CommentBaseline::from_threads);
         let roots = self.reply_roots();
         let session = self.session.clone();
         let task = cx.background_executor().spawn(async move {

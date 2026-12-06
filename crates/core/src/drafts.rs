@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::comments::{Comment, CommentAnchor, ReviewEvent, Side, Thread, Threads};
+use crate::comments::{Comment, CommentAnchor, ReviewEvent, Side, Threads};
 use crate::config::Dirs;
 use crate::i18n::{t, t_args};
 use crate::pr::PrRef;
@@ -21,27 +21,32 @@ type CommentTime = chrono::DateTime<chrono::FixedOffset>;
 type Extra = BTreeMap<String, Value>;
 
 pub struct CommentBaseline {
-    latest: chrono::DateTime<chrono::FixedOffset>,
+    latest: Option<CommentTime>,
     existing_ids: Option<Vec<String>>,
+    incomplete: bool,
 }
 
 impl CommentBaseline {
-    pub fn from_threads(threads: &[Thread]) -> Option<Self> {
+    pub fn from_threads(threads: &Threads) -> Self {
         let comments = || {
             threads
+                .threads
                 .iter()
                 .flat_map(|thread| &thread.comments)
                 .filter_map(|comment| Some((comment.timestamp()?, comment.id.as_str())))
         };
-        let latest = comments().map(|(time, _)| time).max()?;
-        let existing_ids = comments()
-            .filter(|(time, _)| time.timestamp() == latest.timestamp())
-            .map(|(_, id)| (!id.is_empty()).then(|| id.to_owned()))
-            .collect();
-        Some(Self {
+        let latest = comments().map(|(time, _)| time).max();
+        let existing_ids = latest.and_then(|latest| {
+            comments()
+                .filter(|(time, _)| time.timestamp() == latest.timestamp())
+                .map(|(_, id)| (!id.is_empty()).then(|| id.to_owned()))
+                .collect()
+        });
+        Self {
             latest,
             existing_ids,
-        })
+            incomplete: !threads.complete,
+        }
     }
 }
 
@@ -215,6 +220,13 @@ struct Entry {
     unconfirmed: Option<String>,
     #[serde(
         default,
+        rename = "unconfirmedBaselineIncomplete",
+        deserialize_with = "read_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    unconfirmed_baseline_incomplete: bool,
+    #[serde(
+        default,
         rename = "unconfirmedAfter",
         deserialize_with = "read_optional_string",
         skip_serializing_if = "Option::is_none"
@@ -264,6 +276,7 @@ impl Entry {
             "body",
             "createdAt",
             "unconfirmed",
+            "unconfirmedBaselineIncomplete",
             "unconfirmedAfter",
             "unconfirmedAfterIds",
             "unconfirmedPriorPosts",
@@ -344,6 +357,13 @@ struct ReviewSummary {
     unconfirmed: Option<String>,
     #[serde(
         default,
+        rename = "unconfirmedBaselineIncomplete",
+        deserialize_with = "read_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    unconfirmed_baseline_incomplete: bool,
+    #[serde(
+        default,
         rename = "unconfirmedGroup",
         deserialize_with = "read_optional_string",
         skip_serializing_if = "Option::is_none"
@@ -370,10 +390,19 @@ struct ReviewSummary {
 impl ReviewSummary {
     fn clear_confirmation(&mut self) {
         self.unconfirmed = None;
+        self.unconfirmed_baseline_incomplete = false;
         self.unconfirmed_group = None;
         self.unconfirmed_drafts.clear();
         self.unconfirmed_draft_misses.clear();
     }
+}
+
+fn read_bool<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<bool, D::Error> {
+    Ok(Value::deserialize(deserializer)?
+        .as_bool()
+        .unwrap_or_default())
 }
 
 fn read_optional_string<'de, D: serde::Deserializer<'de>>(
@@ -702,6 +731,7 @@ impl Drafts {
         );
         self.document.drafts.push(Entry {
             unconfirmed: None,
+            unconfirmed_baseline_incomplete: false,
             unconfirmed_after: None,
             unconfirmed_after_ids: None,
             unconfirmed_prior_posts: 0,
@@ -760,6 +790,7 @@ impl Drafts {
             body: String::new(),
             event: None,
             unconfirmed: None,
+            unconfirmed_baseline_incomplete: false,
             unconfirmed_group: None,
             unconfirmed_drafts: Vec::new(),
             unconfirmed_draft_misses: Vec::new(),
@@ -797,6 +828,13 @@ impl Drafts {
                 .drafts
                 .iter()
                 .any(|entry| entry.unconfirmed.is_some())
+    }
+
+    pub fn has_incomplete_confirmation(&self) -> bool {
+        self.document
+            .drafts
+            .iter()
+            .any(|entry| entry.unconfirmed.is_some() && entry.unconfirmed_baseline_incomplete)
     }
 
     pub fn review_is_unconfirmed(&self) -> bool {
@@ -880,8 +918,10 @@ impl Drafts {
         for entry in &mut self.document.drafts {
             if ids.iter().any(|id| id == entry.draft.id()) {
                 entry.unconfirmed = Some(timestamp.clone());
-                entry.unconfirmed_after =
-                    comment_baseline.map(|baseline| baseline.latest.to_rfc3339());
+                entry.unconfirmed_baseline_incomplete =
+                    comment_baseline.is_some_and(|baseline| baseline.incomplete);
+                entry.unconfirmed_after = comment_baseline
+                    .and_then(|baseline| baseline.latest.map(|time| time.to_rfc3339()));
                 entry.unconfirmed_after_ids =
                     comment_baseline.and_then(|baseline| baseline.existing_ids.clone());
                 entry.unconfirmed_prior_posts = acknowledged
@@ -899,6 +939,7 @@ impl Drafts {
         &mut self,
         ids: &[String],
         started: SystemTime,
+        comment_baseline: Option<&CommentBaseline>,
     ) -> Result<()> {
         if let Some(review) = &mut self.document.review
             && review.unconfirmed.is_none()
@@ -906,6 +947,8 @@ impl Drafts {
             let timestamp = crate::marks::timestamp(started)?;
             review.unconfirmed_group = confirmation_group(&timestamp, ids);
             review.unconfirmed = Some(timestamp);
+            review.unconfirmed_baseline_incomplete =
+                comment_baseline.is_some_and(|baseline| baseline.incomplete);
             review.unconfirmed_drafts = ids.to_vec();
         }
         Ok(())
@@ -933,8 +976,9 @@ impl Drafts {
         {
             match chrono::DateTime::parse_from_rfc3339(time) {
                 Ok(started) => {
-                    review_grace_elapsed = now.signed_duration_since(started.to_utc())
-                        >= chrono::TimeDelta::minutes(2);
+                    review_grace_elapsed = !review.unconfirmed_baseline_incomplete
+                        && now.signed_duration_since(started.to_utc())
+                            >= chrono::TimeDelta::minutes(2);
                     // Older files stored the group on draft entries only.
                     review_group = review
                         .unconfirmed_group
@@ -942,10 +986,11 @@ impl Drafts {
                         .or_else(|| confirmation_group(time, &review.unconfirmed_drafts));
                     linked = &review.unconfirmed_drafts;
                 }
-                Err(_) => {
+                Err(_) if !review.unconfirmed_baseline_incomplete => {
                     review.clear_confirmation();
                     changed = true;
                 }
+                Err(_) => {}
             }
         }
         let (matched, recorded_matches) = match_unconfirmed(&mut self.document.drafts, threads);
@@ -956,8 +1001,10 @@ impl Drafts {
                 return true;
             };
             let Ok(started) = chrono::DateTime::parse_from_rfc3339(time) else {
-                entry.unconfirmed = None;
-                changed = true;
+                if !entry.unconfirmed_baseline_incomplete {
+                    entry.unconfirmed = None;
+                    changed = true;
+                }
                 return true;
             };
             if matched.contains(entry.draft.id()) {
@@ -968,7 +1015,8 @@ impl Drafts {
                 changed = true;
                 return false;
             }
-            if now.signed_duration_since(started.to_utc()) >= chrono::TimeDelta::minutes(2)
+            if !entry.unconfirmed_baseline_incomplete
+                && now.signed_duration_since(started.to_utc()) >= chrono::TimeDelta::minutes(2)
                 && !truncated.iter().any(|thread| match &entry.draft {
                     Draft::Comment { anchor, .. } => {
                         thread.path == anchor.path
@@ -1006,6 +1054,7 @@ impl Drafts {
                 return false;
             }
             if entry.unconfirmed.is_none() {
+                changed |= std::mem::take(&mut entry.unconfirmed_baseline_incomplete);
                 changed |= entry.unconfirmed_group.take().is_some();
                 changed |= entry.unconfirmed_after.take().is_some();
                 changed |= entry.unconfirmed_after_ids.take().is_some();
@@ -1254,7 +1303,7 @@ mod tests {
         drafts
             .mark_send_unconfirmed(&ids, started, None, true, &[])
             .unwrap();
-        drafts.mark_review_unconfirmed(&ids, started).unwrap();
+        drafts.mark_review_unconfirmed(&ids, started, None).unwrap();
         let mut threads = Threads {
             viewer: "viewer".into(),
             author: None,

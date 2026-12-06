@@ -247,7 +247,7 @@ fn record_send_error(
             )
             .and_then(|()| {
                 if carries_summary {
-                    drafts.mark_review_unconfirmed(ids, started)
+                    drafts.mark_review_unconfirmed(ids, started, context.baseline)
                 } else {
                     Ok(())
                 }

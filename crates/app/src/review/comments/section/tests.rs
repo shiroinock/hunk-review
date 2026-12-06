@@ -545,29 +545,25 @@ fn a_partial_read_allows_send_and_supplies_its_confirmation_baseline(cx: &mut Te
     let fixture = Fixture::new();
     let root = &fixture.temp.0;
     let thread = r#"{"id":"visible","path":"file.txt","diffSide":"RIGHT","originalLine":2,"isResolved":false,"subjectType":"LINE","comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"root","fullDatabaseId":"42","body":"Root","createdAt":"2019-12-31T23:59:59Z","diffHunk":"","originalCommit":{"oid":"HEAD"},"replyTo":null},{"id":"old-reply","fullDatabaseId":"41","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}REPLY]}}"#;
-    for (filename, reply) in [
-        ("comments.json", ""),
-        (
-            "sent-comments.json",
-            r#",{"id":"new-reply","fullDatabaseId":"43","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}"#,
-        ),
-    ] {
+    let response = |reply: &str| {
         let node = thread
             .replace("HEAD", &fixture.head)
             .replace("REPLY", reply);
-        let page = format!(
+        format!(
             r#"{{"data":{{"viewer":{{"login":"viewer"}},"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{node}]}}}}}}}}}}"#
-        );
-        let page = if filename == "comments.json" {
-            format!(
-                r#"{{"errors":[{{"message":"partial"}}],{}"#,
-                page.strip_prefix('{').unwrap()
-            )
-        } else {
-            page
-        };
-        fs::write(root.join(filename), page).unwrap();
-    }
+        )
+    };
+    let initial = response("");
+    fs::write(
+        root.join("comments.json"),
+        format!(
+            r#"{{"errors":[{{"message":"partial"}}],{}"#,
+            initial.strip_prefix('{').unwrap()
+        ),
+    )
+    .unwrap();
+    let sent_comments = root.join("sent-comments.json");
+    fs::write(&sent_comments, initial).unwrap();
     let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
     drafts
         .add(Draft::reply(42, "May have been posted".into()).unwrap())
@@ -594,9 +590,16 @@ fn a_partial_read_allows_send_and_supplies_its_confirmation_baseline(cx: &mut Te
         draw(cx);
     }
     wait_for_review(cx, &review);
-    assert_eq!(cx.update(|_, cx| review.read(cx).drafts().count()), 0);
-    let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    assert_eq!(cx.update(|_, cx| review.read(cx).drafts().count()), 1);
+    let mut persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
     assert_eq!(persisted.count(), 1);
+    assert!(persisted.has_unconfirmed());
+    let no_match = cx.update(|_, cx| review.read(cx).comments.threads.clone().unwrap());
+    assert!(no_match.complete);
+    assert!(!persisted.reconcile_at(
+        &no_match,
+        std::time::SystemTime::now() + Duration::from_secs(180),
+    ));
     assert!(persisted.has_unconfirmed());
     let pr = &fixture.opened.pr;
     let path = fixture.session.dirs.state.join(format!(
@@ -605,8 +608,16 @@ fn a_partial_read_allows_send_and_supplies_its_confirmation_baseline(cx: &mut Te
     ));
     let saved = fs::read_to_string(path).unwrap();
     assert!(saved.contains(r#""unconfirmedAfter": "2020-01-01T00:00:00+00:00""#));
+    assert!(saved.contains(r#""unconfirmedBaselineIncomplete": true"#));
     assert!(saved.contains(r#""old-reply""#));
     assert!(!saved.contains(r#""new-reply""#));
+    fs::write(
+        sent_comments,
+        response(r#",{"id":"new-reply","fullDatabaseId":"43","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}"#),
+    ).unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+    wait_for_review(cx, &review);
+    assert_eq!(cx.update(|_, cx| review.read(cx).drafts().count()), 0);
     cx.update(|_, cx| {
         review.update(cx, |review, cx| assert!(review.begin_drafts_write(cx)));
     });

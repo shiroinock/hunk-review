@@ -11,7 +11,7 @@ use hunk_review_core::comments::{
     retain_commits, since,
 };
 use hunk_review_core::config::{Config, Dirs};
-use hunk_review_core::drafts::{Draft, Drafts};
+use hunk_review_core::drafts::{CommentBaseline, Draft, Drafts};
 use hunk_review_core::hunk::LineKind;
 use hunk_review_core::interdiff::Review;
 use hunk_review_core::pr::{Gh, PrRef};
@@ -1895,7 +1895,30 @@ fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
 fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() {
     let fixture = Fixture::new();
     let review = fixture.review(&fixture.head);
-    for comment_count in 0..=2 {
+    for (comment_count, complete_baseline) in [
+        (0, None),
+        (1, None),
+        (2, None),
+        (1, Some(true)),
+        (1, Some(false)),
+    ] {
+        let incomplete_baseline = complete_baseline == Some(false);
+        let baseline = complete_baseline.map(|complete| {
+            let mut snapshot = threads(if complete {
+                vec![Thread {
+                    comments: vec![Comment {
+                        id: "existing".into(),
+                        created_at: "2000-01-01T00:00:00Z".into(),
+                        ..Comment::default()
+                    }],
+                    ..Thread::default()
+                }]
+            } else {
+                Vec::new()
+            });
+            snapshot.complete = complete;
+            CommentBaseline::from_threads(&snapshot)
+        });
         let fake = FakeGh::new();
         let dirs = dirs(fake.temp.path());
         let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
@@ -1919,7 +1942,7 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
             versions: std::slice::from_ref(&fixture.head),
             reply_roots: &HashSet::new(),
             in_hunk: &|_, _| true,
-            comment_baseline: None,
+            comment_baseline: baseline.as_ref(),
             empty_comment_fallback: false,
         };
         let result = send(
@@ -1959,13 +1982,25 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
                 !missing.reconcile_at(&posted, (started + chrono::TimeDelta::seconds(119)).into())
             );
             assert!(missing.review_is_unconfirmed());
-            assert!(
-                missing.reconcile_at(&posted, (started + chrono::TimeDelta::minutes(2)).into())
+            assert_eq!(
+                missing.reconcile_at(&posted, (started + chrono::TimeDelta::minutes(2)).into()),
+                !incomplete_baseline
             );
-            assert!(!missing.has_unconfirmed());
+            assert_eq!(missing.unconfirmed("linked").is_some(), incomplete_baseline);
+            assert_eq!(missing.review_is_unconfirmed(), incomplete_baseline);
             assert_eq!(missing.review_body(), Some("Summary"));
             assert_eq!(missing.review_event(), Some(ReviewEvent::Approve));
             assert_eq!(missing.count(), comment_count);
+            let retry_plan = plan_send(
+                &missing,
+                &selection,
+                &Preflight {
+                    head: fixture.head.clone(),
+                    pending_review: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(retry_plan.steps.is_empty(), incomplete_baseline);
             let mut deleted = drafts.clone();
             assert!(deleted.remove("linked"));
             assert_eq!(deleted.remove("linked-not-visible"), comment_count > 1);
@@ -1997,6 +2032,11 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
                 }],
                 ..Thread::default()
             });
+            posted.complete = false;
+            assert!(
+                !drafts.reconcile_at(&posted, (started + chrono::TimeDelta::minutes(3)).into())
+            );
+            posted.complete = true;
             assert!(drafts.reconcile_at(&posted, std::time::SystemTime::UNIX_EPOCH));
             assert_eq!(drafts.count(), 0);
             assert_eq!(drafts.review_body(), None);
