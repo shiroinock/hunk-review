@@ -51,6 +51,7 @@ mod comparison;
 mod definition;
 mod hover;
 mod keys;
+mod timeline_view;
 mod versions;
 use definition::{OutsideTab, PrJump, PrScroll, QueuedLsp, invalidate_on_tab_change};
 use hover::{KeyHover, PointerHover, diff_hover_position};
@@ -658,7 +659,6 @@ pub struct Review {
     timeline_task: Option<Task<()>>,
     timeline_generation: u64,
     timeline_failed: bool,
-    timeline_folded: bool,
     pending_version: Option<String>,
     version_task: Option<Task<()>>,
     /// Keep the failed position so the next version key can continue past it.
@@ -692,7 +692,7 @@ pub struct Review {
     pub timings: Vec<(String, Duration)>,
 }
 
-const LIST_WIDTH: f32 = 300.0;
+const LIST_WIDTH: f32 = 440.0;
 
 type SyntaxSpans = (Vec<Vec<Span>>, Vec<Vec<Span>>);
 
@@ -821,7 +821,6 @@ impl Review {
             timeline_task: None,
             timeline_generation: 0,
             timeline_failed: false,
-            timeline_folded: false,
             pending_version: None,
             version_task: None,
             version_error: None,

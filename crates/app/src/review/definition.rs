@@ -1557,7 +1557,9 @@ mod tests {
             bounds(cx, "timeline-version-3").center().y
                 < bounds(cx, "timeline-version-4").center().y
         );
-        assert!(cx.debug_bounds("timeline-viewing").is_none());
+        // At head the Viewing pill sits on the head row.
+        let badge = bounds(cx, "timeline-viewing").center();
+        assert!(bounds(cx, "timeline-version-3").contains(&badge));
         assert!(cx.debug_bounds("catchup-never").is_some());
         cx.read(|cx| {
             let rows = &review.read(cx).timeline.as_ref().unwrap().entries;
@@ -1620,7 +1622,8 @@ mod tests {
         }
         draw(cx);
         assert!(cx.debug_bounds("lsp-off-at-version").is_none());
-        assert!(cx.debug_bounds("timeline-viewing").is_none());
+        let badge = bounds(cx, "timeline-viewing").center();
+        assert!(bounds(cx, "timeline-version-3").contains(&badge));
         // The Gone snapshot has a different file. Select a TypeScript hunk to exercise F12 at head.
         cx.update(|_, cx| review.update(cx, |review, cx| review.open_file(0, cx)));
         cx.run_until_parked();

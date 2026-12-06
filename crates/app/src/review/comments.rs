@@ -1182,83 +1182,90 @@ impl Review {
         })
     }
 
-    pub(super) fn timeline_comments(
+    /// The threads and drafts placed on a timeline row, each with whether it is buried.
+    pub(super) fn timeline_comment_items(
         &self,
         row: &TimelineRow,
         cx: &Context<Self>,
-    ) -> Option<AnyElement> {
+    ) -> Vec<(AnyElement, bool)> {
         let indices: Vec<_> = self.timeline_indices(row).collect();
-        let drafts = self
-            .drafts()
-            .filter(|draft| {
-                let sha = match row {
-                    TimelineRow::Commit(sha) | TimelineRow::Kept(sha) => sha,
-                    TimelineRow::Unavailable => return false,
-                };
-                match draft {
-                    hunk_review_core::drafts::Draft::Comment { commit, .. } => commit == sha,
-                    hunk_review_core::drafts::Draft::Reply { reply_to, .. } => {
-                        self.threads().iter().any(|thread| {
-                            write::thread_root(thread) == Some(*reply_to)
-                                && thread.commit.as_ref() == Some(sha)
-                        })
-                    }
+        let drafts = self.drafts().filter(|draft| {
+            let sha = match row {
+                TimelineRow::Commit(sha) | TimelineRow::Kept(sha) => sha,
+                TimelineRow::Unavailable => return false,
+            };
+            match draft {
+                hunk_review_core::drafts::Draft::Comment { commit, .. } => commit == sha,
+                hunk_review_core::drafts::Draft::Reply { reply_to, .. } => {
+                    self.threads().iter().any(|thread| {
+                        write::thread_root(thread) == Some(*reply_to)
+                            && thread.commit.as_ref() == Some(sha)
+                    })
                 }
-            })
-            .map(|draft| self.draft_list_entry(draft, cx))
-            .collect::<Vec<_>>();
-        if indices.is_empty() && drafts.is_empty() {
-            return None;
-        }
+            }
+        });
         let p = *cx.palette();
-        Some(
-            div()
-                .px(px(space::S4))
-                .pb(px(space::S1))
-                .flex()
-                .flex_col()
-                .gap(px(space::S1))
-                .children(indices.into_iter().map(|index| {
-                    let thread = &self.threads()[index];
-                    let buried = self.comment_targets(cx).threads[index].buried;
-                    let first_line = thread
-                        .comments
-                        .first()
-                        .and_then(|comment| comment.body.lines().next())
-                        .unwrap_or_default();
-                    let replies = thread.comments.len().saturating_sub(1);
-                    self.thread_button("timeline-comment", index, self.timeline.is_some(), cx)
-                        .px(px(space::S2))
-                        .rounded(px(radius::SM))
-                        .border_1()
-                        .border_color(hsla(p.border))
-                        .when(buried, |bubble| bubble.border_dashed())
-                        .when(thread.resolved, |bubble| bubble.opacity(0.65))
-                        .child(div().flex_none().child(author(thread).to_owned()))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(first_line.to_owned()),
-                        )
-                        .children((replies > 0).then(|| {
-                            div()
-                                .id(("comment-replies", index))
-                                .debug_selector(move || format!("comment-replies-{index}"))
-                                .flex_none()
-                                .child(format!("+{replies}"))
-                        }))
-                        .children(thread.resolved.then(|| {
-                            div()
-                                .id(("comment-resolved", index))
-                                .debug_selector(move || format!("comment-resolved-{index}"))
-                                .child(Badge::new(t("comments.resolved")))
-                        }))
-                }))
-                .children(drafts)
-                .into_any_element(),
-        )
+        let mut items: Vec<(AnyElement, bool)> = indices
+            .into_iter()
+            .map(|index| {
+                let thread = &self.threads()[index];
+                let buried = self.comment_targets(cx).threads[index].buried;
+                let first_line = thread
+                    .comments
+                    .first()
+                    .and_then(|comment| comment.body.lines().next())
+                    .unwrap_or_default();
+                let replies = thread.comments.len().saturating_sub(1);
+                let bubble = self
+                    .thread_button("timeline-comment", index, self.timeline.is_some(), cx)
+                    .px(px(space::S2))
+                    .rounded(px(radius::MD))
+                    .border_1()
+                    .border_color(hsla(if buried { p.muted } else { p.border }))
+                    .bg(hsla(if buried { p.surface_sunken } else { p.bg }))
+                    .when(buried, |bubble| bubble.border_dashed())
+                    .when(thread.resolved, |bubble| bubble.opacity(0.65))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .child(author(thread).to_owned()),
+                    )
+                    .children(buried.then(|| {
+                        div()
+                            .flex_none()
+                            .text_color(hsla(p.muted))
+                            .child(t("comments.buried"))
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(first_line.to_owned()),
+                    )
+                    .children((replies > 0).then(|| {
+                        div()
+                            .id(("comment-replies", index))
+                            .debug_selector(move || format!("comment-replies-{index}"))
+                            .flex_none()
+                            .child(format!("+{replies}"))
+                    }))
+                    .children(thread.resolved.then(|| {
+                        div()
+                            .id(("comment-resolved", index))
+                            .debug_selector(move || format!("comment-resolved-{index}"))
+                            .child(Badge::new(t("comments.resolved")))
+                    }));
+                (bubble.into_any_element(), buried)
+            })
+            .collect();
+        items.extend(
+            drafts
+                .map(|draft| (self.draft_list_entry(draft, cx), false))
+                .collect::<Vec<_>>(),
+        );
+        items
     }
 
     fn thread_button(
@@ -1296,50 +1303,13 @@ impl Review {
             })
     }
 
-    pub(super) fn extra_comment_versions(&self, cx: &Context<Self>) -> Vec<AnyElement> {
-        let Some(placed) = &self.comments.placed else {
-            return Vec::new();
-        };
-        let p = *cx.palette();
-        extra_version_rows(self.threads(), &placed.placement)
-            .into_iter()
-            .enumerate()
-            .map(|(index, row)| {
-                let label = match &row {
-                    TimelineRow::Kept(sha) => short_sha(sha).to_owned(),
-                    _ => t("comments.version_unavailable").to_owned(),
-                };
-                div()
-                    .id(("comment-version", index))
-                    .debug_selector(move || format!("comment-version-{index}"))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S2))
-                            .px(px(space::S4))
-                            .py(px(space::S1))
-                            .text_size(px(text::SM))
-                            .child(
-                                div()
-                                    .size(px(9.0))
-                                    .flex_none()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_dashed()
-                                    .border_color(hsla(p.muted)),
-                            )
-                            .child(div().flex_1().child(label))
-                            .children(
-                                matches!(row, TimelineRow::Kept(_))
-                                    .then(|| Badge::new(t("review.version_kept"))),
-                            )
-                            .children(self.timeline_comment_count(&row, cx)),
-                    )
-                    .children(self.timeline_comments(&row, cx))
-                    .into_any_element()
-            })
-            .collect()
+    /// Timeline rows for comment versions that are not commits on the timeline.
+    pub(super) fn extra_timeline_rows(&self) -> Vec<TimelineRow> {
+        self.comments
+            .placed
+            .as_ref()
+            .map(|placed| extra_version_rows(self.threads(), &placed.placement))
+            .unwrap_or_default()
     }
 
     pub(super) fn threads_group(&self, cx: &Context<Self>) -> Option<AnyElement> {
