@@ -833,7 +833,7 @@ impl Review {
         }
         if reveal {
             self.sync_comparison(cx);
-            let offset = (f32::from(self.body_height.get()) / (ROW * 4.0)).round() as usize;
+            let offset = (f32::from(self.list_body_height(&view)) / (ROW * 4.0)).round() as usize;
             view.scroll(cx).scroll_to_item_strict_with_offset(
                 view.hunk_display_row(hunk, cx),
                 ScrollStrategy::Top,

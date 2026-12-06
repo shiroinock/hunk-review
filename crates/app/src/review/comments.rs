@@ -978,12 +978,7 @@ impl Review {
                         let height = if height > px(0.0) {
                             height
                         } else {
-                            // The body includes the header row above a split's list.
-                            let header = match view {
-                                DiffView::Split(..) => px(lievre_gpui::ui::code_view::ROW),
-                                DiffView::Unified(..) => px(0.0),
-                            };
-                            (self.body_height.get() - header).max(px(0.0))
+                            self.list_body_height(view)
                         };
                         blocks::thread_reveal_top(first, draw(destination.after), block.end, height)
                     } else {

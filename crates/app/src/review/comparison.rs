@@ -282,6 +282,16 @@ impl Review {
         (from, ready.opened.shown_head(), named.is_some())
     }
 
+    /// The height of the body that the diff list can use: a split's header row above its list
+    /// is not part of the list, so the offsets that keep a revealed row off the edge ignore it.
+    pub(super) fn list_body_height(&self, view: &DiffView) -> gpui::Pixels {
+        let header = match view {
+            DiffView::Split(..) => px(ROW),
+            DiffView::Unified(..) => px(0.0),
+        };
+        (self.body_height.get() - header).max(px(0.0))
+    }
+
     pub(super) fn sync_compare_headers(&self, cx: &mut Context<Self>) {
         let State::Ready(ready) = &self.state else {
             return;
