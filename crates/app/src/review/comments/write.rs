@@ -32,6 +32,9 @@ pub(super) struct Writing {
     pub send: Option<super::submission::Confirmation>,
     pub send_task: Option<Task<()>>,
     pub notice: Option<(&'static str, Option<String>)>,
+    /// Why the last key press or click did nothing. Shown beside `notice`, never over
+    /// it, and only while the reason still holds (see `send_notice`).
+    pub hint: Option<&'static str>,
 }
 
 #[derive(Clone)]
@@ -106,6 +109,28 @@ impl Review {
         }
     }
 
+    /// Forget the last reason; called when work that makes writing wait starts.
+    pub(in crate::review) fn clear_hint(&mut self) {
+        self.comments.writing.hint = None;
+    }
+
+    /// A send, a reload or a version switch is running, so writing waits.
+    pub(in crate::review) fn writes_wait(&self) -> bool {
+        self.comments.writing.send_task.is_some()
+            || self.reloading
+            || self.pending_version.is_some()
+    }
+
+    /// Say why a key press or click did nothing, instead of ignoring it.
+    pub(in crate::review) fn transient_notice(
+        &mut self,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.writing.hint = Some(key);
+        self.write_changed(cx);
+    }
+
     fn write_changed(&mut self, cx: &mut Context<Self>) {
         self.comments.block_revision += 1;
         cx.notify();
@@ -118,6 +143,7 @@ impl Review {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.comments.writing.send_task.is_some() && self.comments.writing.send.is_some() {
+            self.transient_notice("comments.busy", cx);
             return false;
         }
         let key = key.into();
@@ -299,11 +325,11 @@ impl Review {
         edit: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        if self.comments.writing.drafts.is_none()
-            || self.comments.writing.send_task.is_some()
-            || self.reloading
-            || self.pending_version.is_some()
-        {
+        if self.comments.writing.drafts.is_none() {
+            return;
+        }
+        if self.writes_wait() {
+            self.transient_notice("comments.busy", cx);
             return;
         }
         let key = match (&destination, &edit) {
@@ -376,11 +402,14 @@ impl Review {
 
     pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
         let writing = &self.comments.writing;
-        if writing.send_task.is_some()
-            || writing
-                .compose
-                .as_ref()
-                .is_some_and(|compose| compose.edit.as_deref() == Some(id))
+        if writing.send_task.is_some() {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        if writing
+            .compose
+            .as_ref()
+            .is_some_and(|compose| compose.edit.as_deref() == Some(id))
         {
             return;
         }
