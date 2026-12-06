@@ -1514,11 +1514,14 @@ fn send_restores_review_event_and_lists_unconfirmed_drafts_while_the_read_is_par
     wait_for_review(cx, &review);
     click(cx, &review, "send-review-control");
     assert!(cx.debug_bounds("unconfirmed-drafts").is_some());
+    assert!(cx.debug_bounds("unconfirmed-review-event").is_some());
     cx.update(|_, cx| {
         let send = review.read(cx).comments.writing.send.as_ref().unwrap();
         assert_eq!(send.event, ReviewEvent::RequestChanges);
         assert_eq!(send.input.read(cx).text(), "Saved review");
     });
+    submit_textarea(cx);
+    assert!(cx.update(|_, cx| review.read(cx).comments.writing.send_task.is_none()));
     cx.simulate_keystrokes("escape");
     draw(cx);
     assert!(cx.debug_bounds("send-confirmation").is_none());

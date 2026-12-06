@@ -186,6 +186,7 @@ const HEAD: &str = "2222222222222222222222222222222222222222";
 fn gh_reads_pending_comments_and_keeps_legacy_threads_filtered() {
     let fake = FakeGh::new();
     let mut root = wire_comment(HEAD, 3, Value::Null, Value::Null);
+    root["pullRequestReview"] = json!({"fullDatabaseId":"87"});
     root["viewerCanUpdate"] = json!(true);
     root["viewerCanDelete"] = json!(true);
     root["lastEditedAt"] = json!("2026-12-04T00:05:00Z");
@@ -217,6 +218,7 @@ fn gh_reads_pending_comments_and_keeps_legacy_threads_filtered() {
     assert_eq!(rooted.commit.as_deref(), Some(HEAD));
     let root = &rooted.comments[0];
     assert_eq!(root.id, "node-3");
+    assert_eq!(root.review_database_id, Some(87));
     assert!(root.can_edit && root.can_delete && root.edited && root.minimized);
     assert_eq!(root.minimized_reason.as_deref(), Some("OFF_TOPIC"));
     assert!(!root.pending && !root.is_reply);
@@ -242,6 +244,7 @@ fn gh_reads_pending_comments_and_keeps_legacy_threads_filtered() {
         "minimizedReason",
         "isOutdated",
         "pageInfo { hasNextPage }",
+        "pullRequestReview { fullDatabaseId }",
     ] {
         assert!(args.contains(field), "{field}");
     }
@@ -796,9 +799,12 @@ fn gh_posts_review_and_reply_bodies_only_on_stdin() {
         (2, ReviewEvent::Approve, "APPROVE"),
         (3, ReviewEvent::RequestChanges, "REQUEST_CHANGES"),
     ] {
-        fake.ok(at);
-        sink.submit(&pr(), HEAD, event, "まとめ", &comments)
-            .unwrap();
+        fake.response(at, 0, json!({"id": at}), "");
+        assert_eq!(
+            sink.submit(&pr(), HEAD, event, "まとめ", &comments)
+                .unwrap(),
+            Some(at as u64)
+        );
         assert_eq!(
             fake.get(&format!("{at}.args")).lines().collect::<Vec<_>>(),
             [
@@ -823,8 +829,11 @@ fn gh_posts_review_and_reply_bodies_only_on_stdin() {
             })
         );
     }
-    fake.ok(4);
-    sink.reply(&pr(), u64::MAX, "返信").unwrap();
+    fake.response(4, 0, json!({"node_id": "posted-reply"}), "");
+    assert_eq!(
+        sink.reply(&pr(), u64::MAX, "返信").unwrap().as_deref(),
+        Some("posted-reply")
+    );
     assert_eq!(
         fake.get("4.args").lines().collect::<Vec<_>>(),
         [
@@ -1714,15 +1723,19 @@ fn send_saves_each_acknowledged_step_and_stops_before_the_next_review() {
                 assert!(persisted.unconfirmed("old").is_some());
                 assert!(persisted.unconfirmed("head").is_none());
                 assert_eq!(persisted.review_event(), Some(ReviewEvent::Approve));
-                let plan = plan_send(
-                    &persisted,
-                    &selection,
-                    &Preflight {
-                        head: fixture.head.clone(),
-                        pending_review: false,
-                    },
-                )
-                .unwrap();
+                let live = Preflight {
+                    head: fixture.head.clone(),
+                    pending_review: false,
+                };
+                assert_eq!(
+                    plan_send(&persisted, &selection, &live),
+                    Err(Blocked::UnconfirmedDrafts),
+                );
+                let comment = SendSelection {
+                    event: ReviewEvent::Comment,
+                    ..selection
+                };
+                let plan = plan_send(&persisted, &comment, &live).unwrap();
                 assert_eq!(plan.unsendable, ["old"]);
             }
             "rejected" | "pending after 422" => {
@@ -1816,7 +1829,13 @@ fn uncertain_reply_is_saved_and_excluded_from_the_next_send_plan() {
 fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
     let fixture = Fixture::new();
     let review = fixture.review(&fixture.head);
-    for (first_acknowledged, posted_count) in [(true, 1), (false, 1), (false, 2)] {
+    for (first_acknowledged, receipt, first_posted, last_posted, remaining) in [
+        (true, None, 1, 1, 1),
+        (true, Some("reply-1"), 1, 1, 1),
+        (true, Some("reply-1"), 2, 2, 0),
+        (false, None, 1, 1, 1),
+        (false, None, 1, 2, 0),
+    ] {
         let fake = FakeGh::new();
         let dirs = dirs(fake.temp.path());
         let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
@@ -1826,7 +1845,7 @@ fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
         }
         fake.preflight(1, &fixture.head, false);
         if first_acknowledged {
-            fake.ok(2);
+            fake.response(2, 0, json!({"node_id": receipt}), "");
             fake.response(3, 1, json!({}), "gh: lost connection");
         } else {
             fake.response(2, 1, json!({}), "gh: lost connection");
@@ -1859,7 +1878,7 @@ fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
         drop(drafts);
         let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
         let posted = threads(vec![Thread {
-            comments: (1..=posted_count)
+            comments: (first_posted..=last_posted)
                 .rev()
                 .map(|number| Comment {
                     id: format!("reply-{number}"),
@@ -1875,11 +1894,6 @@ fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
             ..Thread::default()
         }]);
         drafts.reconcile_at(&posted, std::time::SystemTime::UNIX_EPOCH);
-        let remaining = if first_acknowledged || posted_count == 1 {
-            1
-        } else {
-            0
-        };
         assert_eq!(drafts.count(), remaining);
         if remaining > 0 {
             drafts.save().unwrap();
@@ -1889,6 +1903,73 @@ fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
             assert_eq!(drafts.count(), 1);
         }
     }
+}
+
+#[test]
+fn a_review_receipt_excludes_its_comments_from_the_unknown_review() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    let fake = FakeGh::new();
+    let dirs = dirs(fake.temp.path());
+    let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+    drafts
+        .add(draft_comment("prior", &fixture.base, 2))
+        .unwrap();
+    drafts
+        .add(draft_comment("uncertain", &fixture.head, 2))
+        .unwrap();
+    drafts.edit("prior", "same body");
+    drafts.edit("uncertain", "same body");
+    fake.preflight(1, &fixture.head, false);
+    fake.response(2, 0, json!({"id": 55}), "");
+    fake.response(3, 1, json!({}), "gh: lost connection");
+    let versions = [fixture.base.clone(), fixture.head.clone()];
+    let selection = SendSelection {
+        event: ReviewEvent::Comment,
+        summary: "",
+        loaded_head: &fixture.head,
+        versions: &versions,
+        reply_roots: &HashSet::new(),
+        in_hunk: &|_, _| true,
+        comment_baseline: None,
+        empty_comment_fallback: false,
+    };
+    let result = send(
+        &fake.sink(),
+        &mut drafts,
+        &selection,
+        &review,
+        &mut HashSet::new(),
+    );
+    assert_eq!(result.reviews_sent, 1);
+    assert!(matches!(
+        result.stopped,
+        Some(Stopped::Send(SendError::Unknown { .. }))
+    ));
+    drop(drafts);
+    let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+    let Draft::Comment { anchor, .. } = drafts.iter().next().unwrap() else {
+        panic!("expected a comment");
+    };
+    let posted = |review_id| Comment {
+        id: format!("comment-{review_id}"),
+        review_database_id: Some(review_id),
+        author: Some("viewer".into()),
+        body: "same body".into(),
+        created_at: "2026-12-04T08:00:00Z".into(),
+        original_commit: Some(fixture.head.clone()),
+        ..Comment::default()
+    };
+    let mut observed = threads(vec![Thread {
+        anchor: Some(anchor.clone()),
+        comments: vec![posted(55)],
+        ..Thread::default()
+    }]);
+    assert!(!drafts.reconcile_at(&observed, std::time::SystemTime::UNIX_EPOCH));
+    assert!(drafts.unconfirmed("uncertain").is_some());
+    observed.threads[0].comments = vec![posted(56)];
+    assert!(drafts.reconcile_at(&observed, std::time::SystemTime::UNIX_EPOCH));
+    assert_eq!(drafts.count(), 0);
 }
 
 #[test]
@@ -1961,15 +2042,23 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
         assert!(drafts.review_is_unconfirmed());
         assert_eq!(drafts.review_body(), Some("Summary"));
         assert_eq!(drafts.review_event(), Some(ReviewEvent::Approve));
-        let plan = plan_send(
-            &drafts,
-            &selection,
-            &Preflight {
-                head: fixture.head.clone(),
-                pending_review: false,
-            },
-        )
-        .unwrap();
+        let live = Preflight {
+            head: fixture.head.clone(),
+            pending_review: false,
+        };
+        if comment_count > 0 {
+            for event in [ReviewEvent::Approve, ReviewEvent::RequestChanges] {
+                assert_eq!(
+                    plan_send(&drafts, &SendSelection { event, ..selection }, &live),
+                    Err(Blocked::UnconfirmedDrafts)
+                );
+            }
+        }
+        let comment = SendSelection {
+            event: ReviewEvent::Comment,
+            ..selection
+        };
+        let plan = plan_send(&drafts, &comment, &live).unwrap();
         assert!(plan.steps.is_empty());
         let mut posted = threads(Vec::new());
         if comment_count > 0 {
@@ -1991,16 +2080,25 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
             assert_eq!(missing.review_body(), Some("Summary"));
             assert_eq!(missing.review_event(), Some(ReviewEvent::Approve));
             assert_eq!(missing.count(), comment_count);
-            let retry_plan = plan_send(
-                &missing,
-                &selection,
-                &Preflight {
-                    head: fixture.head.clone(),
-                    pending_review: false,
-                },
-            )
-            .unwrap();
-            assert_eq!(retry_plan.steps.is_empty(), incomplete_baseline);
+            if incomplete_baseline {
+                assert_eq!(
+                    plan_send(&missing, &selection, &live),
+                    Err(Blocked::UnconfirmedDrafts)
+                );
+                assert!(
+                    plan_send(&missing, &comment, &live)
+                        .unwrap()
+                        .steps
+                        .is_empty()
+                );
+            } else {
+                assert!(
+                    !plan_send(&missing, &selection, &live)
+                        .unwrap()
+                        .steps
+                        .is_empty()
+                );
+            }
             let mut deleted = drafts.clone();
             assert!(deleted.remove("linked"));
             assert_eq!(deleted.remove("linked-not-visible"), comment_count > 1);

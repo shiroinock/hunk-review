@@ -131,6 +131,7 @@ fn outcome(result: &SendResult) -> (&'static str, Option<String>) {
         None => "comments.sent",
         Some(Stopped::Blocked(Blocked::PendingReview)) => "comments.pending",
         Some(Stopped::Blocked(Blocked::HeadMoved)) => "comments.head_moved",
+        Some(Stopped::Blocked(Blocked::UnconfirmedDrafts)) => "comments.unconfirmed_review_event",
         Some(Stopped::Blocked(Blocked::EmptySummary)) => "comments.needs_summary",
         Some(Stopped::Send(SendError::Unknown { .. })) => "comments.send_unknown",
         Some(Stopped::Send(_)) => "comments.send_failed",
@@ -368,7 +369,14 @@ impl Review {
                 .send
                 .as_ref()
                 .is_some_and(|send| self.can_choose_review_event(send.input.read(cx).text()))
-            && (event == ReviewEvent::Comment || !self.own_pull_request())
+            && (event == ReviewEvent::Comment
+                || (!self.own_pull_request()
+                    && !self
+                        .comments
+                        .writing
+                        .drafts
+                        .as_ref()
+                        .is_some_and(Drafts::has_unconfirmed_drafts)))
             && let Some(send) = &mut self.comments.writing.send
         {
             send.event = event;
@@ -681,11 +689,12 @@ impl Review {
         unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
         let own = self.own_pull_request();
+        let unconfirmed_drafts = drafts.has_unconfirmed_drafts();
         let refreshing_comments = self.comments_refresh_in_progress();
         let disabled = !self.send_available()
             || refreshing_comments
             || send.scope.is_none()
-            || (send.event != ReviewEvent::Comment && own)
+            || (send.event != ReviewEvent::Comment && (own || unconfirmed_drafts))
             || send.restoring_summary
             || !can_submit(send.event, count, send_summary);
         let latest = match (&self.state, &self.head) {
@@ -745,7 +754,13 @@ impl Review {
                                         } else {
                                             Variant::Secondary
                                         })
-                                        .disabled(unavailable || busy || !choose_event)
+                                        .disabled(
+                                            unavailable
+                                                || busy
+                                                || !choose_event
+                                                || (event != ReviewEvent::Comment
+                                                    && unconfirmed_drafts),
+                                        )
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.select_event(event, cx)
                                         })),
@@ -767,6 +782,13 @@ impl Review {
                     },
                     |panel| panel.child(send.input.clone()),
                 )
+                .children(unconfirmed_drafts.then(|| {
+                    div()
+                        .id("unconfirmed-review-event")
+                        .debug_selector(|| "unconfirmed-review-event".into())
+                        .text_color(hsla(p.warning))
+                        .child(t("comments.unconfirmed_review_event"))
+                }))
                 .children(waiting_with_input.then(|| {
                     div()
                         .id("unconfirmed-summary-input")

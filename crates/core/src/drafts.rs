@@ -63,6 +63,32 @@ impl std::fmt::Display for DraftsLocked {
 
 impl std::error::Error for DraftsLocked {}
 
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub(crate) struct PriorPostIds {
+    pub reviews: Vec<u64>,
+    pub replies: Vec<String>,
+}
+
+impl PriorPostIds {
+    fn is_empty(&self) -> bool {
+        self.reviews.is_empty() && self.replies.is_empty()
+    }
+
+    fn contains(&self, comment: &Comment) -> bool {
+        self.replies.contains(&comment.id)
+            || comment
+                .review_database_id
+                .is_some_and(|id| self.reviews.contains(&id))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AcknowledgedPosts {
+    pub ids: PriorPostIds,
+    pub without_ids: Vec<Draft>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -250,6 +276,13 @@ struct Entry {
     unconfirmed_prior_posts: usize,
     #[serde(
         default,
+        rename = "unconfirmedPriorPostIds",
+        deserialize_with = "read_prior_post_ids",
+        skip_serializing_if = "PriorPostIds::is_empty"
+    )]
+    unconfirmed_prior_post_ids: PriorPostIds,
+    #[serde(
+        default,
         rename = "unconfirmedMatchedIds",
         deserialize_with = "read_linked_drafts",
         skip_serializing_if = "Vec::is_empty"
@@ -282,6 +315,7 @@ impl Entry {
             "unconfirmedAfter",
             "unconfirmedAfterIds",
             "unconfirmedPriorPosts",
+            "unconfirmedPriorPostIds",
             "unconfirmedMatchedIds",
             "unconfirmedGroup",
         ] {
@@ -303,14 +337,16 @@ impl Entry {
         body: &str,
     ) -> bool {
         let comment = candidate.comment;
-        since.is_none_or(|since| match &self.unconfirmed_after_ids {
-            Some(ids) => {
-                candidate.created >= since
-                    && (candidate.created > since || !comment.id.is_empty())
-                    && !ids.contains(&comment.id)
-            }
-            None => candidate.created > since,
-        }) && candidate.body == body
+        !self.unconfirmed_prior_post_ids.contains(comment)
+            && since.is_none_or(|since| match &self.unconfirmed_after_ids {
+                Some(ids) => {
+                    candidate.created >= since
+                        && (candidate.created > since || !comment.id.is_empty())
+                        && !ids.contains(&comment.id)
+                }
+                None => candidate.created > since,
+            })
+            && candidate.body == body
             && match &self.draft {
                 Draft::Comment { anchor, commit, .. } => {
                     !comment.is_reply
@@ -339,6 +375,12 @@ fn is_zero(value: &usize) -> bool {
 fn read_prior_posts<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<usize, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
+fn read_prior_post_ids<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<PriorPostIds, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
@@ -737,6 +779,7 @@ impl Drafts {
             unconfirmed_after: None,
             unconfirmed_after_ids: None,
             unconfirmed_prior_posts: 0,
+            unconfirmed_prior_post_ids: PriorPostIds::default(),
             unconfirmed_matched_ids: Vec::new(),
             unconfirmed_group: None,
             draft,
@@ -824,12 +867,14 @@ impl Drafts {
     }
 
     pub fn has_unconfirmed(&self) -> bool {
-        self.review_is_unconfirmed()
-            || self
-                .document
-                .drafts
-                .iter()
-                .any(|entry| entry.unconfirmed.is_some())
+        self.review_is_unconfirmed() || self.has_unconfirmed_drafts()
+    }
+
+    pub fn has_unconfirmed_drafts(&self) -> bool {
+        self.document
+            .drafts
+            .iter()
+            .any(|entry| entry.unconfirmed.is_some())
     }
 
     pub fn has_incomplete_confirmation(&self) -> bool {
@@ -900,7 +945,7 @@ impl Drafts {
     }
 
     pub fn mark_unconfirmed(&mut self, ids: &[String], started: SystemTime) -> Result<()> {
-        self.mark_send_unconfirmed(ids, started, None, false, &[])
+        self.mark_send_unconfirmed(ids, started, None, false, &AcknowledgedPosts::default())
     }
 
     pub(crate) fn mark_send_unconfirmed(
@@ -909,7 +954,7 @@ impl Drafts {
         started: SystemTime,
         comment_baseline: Option<&CommentBaseline>,
         grouped: bool,
-        acknowledged: &[Draft],
+        acknowledged: &AcknowledgedPosts,
     ) -> Result<()> {
         let timestamp = crate::marks::timestamp(started)?;
         let group = if grouped {
@@ -927,9 +972,11 @@ impl Drafts {
                 entry.unconfirmed_after_ids =
                     comment_baseline.and_then(|baseline| baseline.existing_ids.clone());
                 entry.unconfirmed_prior_posts = acknowledged
+                    .without_ids
                     .iter()
                     .filter(|draft| entry.draft.same_destination_and_body(draft))
                     .count();
+                entry.unconfirmed_prior_post_ids = acknowledged.ids.clone();
                 entry.unconfirmed_matched_ids.clear();
                 entry.unconfirmed_group = group.clone();
             }
@@ -1061,6 +1108,7 @@ impl Drafts {
                 changed |= entry.unconfirmed_after.take().is_some();
                 changed |= entry.unconfirmed_after_ids.take().is_some();
                 changed |= std::mem::take(&mut entry.unconfirmed_prior_posts) != 0;
+                changed |= !std::mem::take(&mut entry.unconfirmed_prior_post_ids).is_empty();
                 changed |= !entry.unconfirmed_matched_ids.is_empty();
                 entry.unconfirmed_matched_ids.clear();
             }
@@ -1350,7 +1398,7 @@ mod tests {
         let retry = started + Duration::from_secs(120);
         drafts.set_review("summary", ReviewEvent::Approve);
         drafts
-            .mark_send_unconfirmed(&ids, started, None, true, &[])
+            .mark_send_unconfirmed(&ids, started, None, true, &AcknowledgedPosts::default())
             .unwrap();
         drafts.mark_review_unconfirmed(&ids, started, None).unwrap();
         let mut threads = Threads {
@@ -1379,7 +1427,7 @@ mod tests {
         // A saved link from an older version can still point at a retried draft.
         let mut stale_link = drafts.clone();
         stale_link
-            .mark_send_unconfirmed(&ids[..1], retry, None, true, &[])
+            .mark_send_unconfirmed(&ids[..1], retry, None, true, &AcknowledgedPosts::default())
             .unwrap();
         threads.threads[0].comments.push(posted(1, retry));
         assert!(stale_link.reconcile_at(&threads, retry));
@@ -1416,7 +1464,7 @@ mod tests {
         assert_eq!(original_only.count(), 1);
         threads.threads[0].comments.pop();
         drafts
-            .mark_send_unconfirmed(&ids[..1], retry, None, true, &[])
+            .mark_send_unconfirmed(&ids[..1], retry, None, true, &AcknowledgedPosts::default())
             .unwrap();
         threads.threads[0].comments.push(posted(1, retry));
         assert!(drafts.reconcile_at(&threads, retry));

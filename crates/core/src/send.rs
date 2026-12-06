@@ -6,7 +6,7 @@ use crate::comments::{
     CommentAnchor, CompareStatus, NewComment, Preflight, ReviewEvent, ReviewSink, SendError,
     retain_versions,
 };
-use crate::drafts::{CommentBaseline, Draft, Drafts};
+use crate::drafts::{AcknowledgedPosts, CommentBaseline, Draft, Drafts};
 use crate::interdiff::Review;
 use crate::proc::redact;
 
@@ -67,6 +67,7 @@ pub struct SendPlan {
 pub enum Blocked {
     PendingReview,
     HeadMoved,
+    UnconfirmedDrafts,
     /// Request changes without a summary; GitHub rejects it with a 422 after
     /// earlier comment reviews were already posted. Only `send` reports it, so
     /// planning (the panel's counts) still works while the summary is empty.
@@ -90,6 +91,9 @@ pub fn plan_send(
     selection: &SendSelection<'_>,
     preflight: &Preflight,
 ) -> Result<SendPlan, Blocked> {
+    if selection.event != ReviewEvent::Comment && drafts.has_unconfirmed_drafts() {
+        return Err(Blocked::UnconfirmedDrafts);
+    }
     let selection = &selection.without_unconfirmed_review(drafts);
     check(preflight, selection)?;
     let mut steps = Vec::new();
@@ -218,7 +222,7 @@ enum PostKind {
 
 struct ConfirmationContext<'a> {
     baseline: Option<&'a CommentBaseline>,
-    acknowledged: &'a [Draft],
+    acknowledged: &'a AcknowledgedPosts,
 }
 
 fn record_send_error(
@@ -285,10 +289,10 @@ fn execute(
 ) -> Result<(), Stopped> {
     drafts.ensure_writable().map_err(Stopped::Save)?;
     let keep_unconfirmed_review = drafts.review_is_unconfirmed();
-    let selection = &selection.without_unconfirmed_review(drafts);
     let pr = drafts.pr().clone();
     let preflight = sink.preflight(&pr).map_err(other)?;
     let plan = plan_send(drafts, selection, &preflight).map_err(Stopped::Blocked)?;
+    let selection = &selection.without_unconfirmed_review(drafts);
     result.unsendable = plan.unsendable;
     if preflight.head != selection.loaded_head {
         match sink.compare(&pr, selection.loaded_head, &preflight.head) {
@@ -313,7 +317,7 @@ fn execute(
     );
 
     let mut summary_saved = false;
-    let mut acknowledged = Vec::new();
+    let mut acknowledged = AcknowledgedPosts::default();
     for step in plan.steps {
         if matches!(
             &step,
@@ -346,7 +350,7 @@ fn execute(
         let started = SystemTime::now();
         match step {
             Step::Reply { id, reply_to, body } => {
-                sink.reply(&pr, reply_to, &body).map_err(|error| {
+                let reply_node_id = sink.reply(&pr, reply_to, &body).map_err(|error| {
                     record_send_error(
                         error,
                         drafts,
@@ -361,7 +365,12 @@ fn execute(
                     )
                 })?;
                 result.sent += 1;
-                acknowledged.extend(drafts.take(&id));
+                if let Some(node_id) = reply_node_id {
+                    acknowledged.ids.replies.push(node_id);
+                    drafts.remove(&id);
+                } else {
+                    acknowledged.without_ids.extend(drafts.take(&id));
+                }
             }
             Step::Review {
                 commit,
@@ -371,32 +380,41 @@ fn execute(
                 ids,
                 carries_summary,
             } => {
-                if let Err(error) = sink.submit(&pr, &commit, event, &body, &comments) {
-                    if matches!(error, SendError::Rejected { status: 422, .. }) {
-                        result.rejected_commit = Some(commit);
-                        if sink.preflight(&pr).is_ok_and(|state| state.pending_review) {
-                            return Err(Stopped::Blocked(Blocked::PendingReview));
+                let review_database_id = match sink.submit(&pr, &commit, event, &body, &comments) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        if matches!(error, SendError::Rejected { status: 422, .. }) {
+                            result.rejected_commit = Some(commit);
+                            if sink.preflight(&pr).is_ok_and(|state| state.pending_review) {
+                                return Err(Stopped::Blocked(Blocked::PendingReview));
+                            }
                         }
+                        return Err(record_send_error(
+                            error,
+                            drafts,
+                            &ids,
+                            started,
+                            ConfirmationContext {
+                                baseline: selection.comment_baseline,
+                                acknowledged: &acknowledged,
+                            },
+                            PostKind::Review {
+                                carries_summary: carries_summary && !keep_unconfirmed_review,
+                            },
+                            result,
+                        ));
                     }
-                    return Err(record_send_error(
-                        error,
-                        drafts,
-                        &ids,
-                        started,
-                        ConfirmationContext {
-                            baseline: selection.comment_baseline,
-                            acknowledged: &acknowledged,
-                        },
-                        PostKind::Review {
-                            carries_summary: carries_summary && !keep_unconfirmed_review,
-                        },
-                        result,
-                    ));
-                }
+                };
                 result.reviews_sent += 1;
                 result.sent += ids.len();
+                if let Some(review_id) = review_database_id {
+                    acknowledged.ids.reviews.push(review_id);
+                }
                 for id in ids {
-                    acknowledged.extend(drafts.take(&id));
+                    let draft = drafts.take(&id);
+                    if review_database_id.is_none() {
+                        acknowledged.without_ids.extend(draft);
+                    }
                 }
                 if carries_summary && !keep_unconfirmed_review {
                     drafts.clear_review();
@@ -451,7 +469,7 @@ mod tests {
             SystemTime::now(),
             ConfirmationContext {
                 baseline: None,
-                acknowledged: &[],
+                acknowledged: &AcknowledgedPosts::default(),
             },
             PostKind::Review {
                 carries_summary: true,
