@@ -1276,7 +1276,8 @@ mod tests {
                     let row = view.hunk_display_row(hunk, cx);
                     let scroll = view.scroll(cx).0.borrow();
                     let row_height = super::super::ROW;
-                    let offset = (f32::from(review.body_height.get()) / (row_height * 4.0)).round();
+                    let offset =
+                        (f32::from(review.list_body_height(view)) / (row_height * 4.0)).round();
                     let y = f32::from(scroll.base_handle.offset().y) + row_height * row as f32;
                     let expected = row_height * offset.min(row as f32);
                     assert!((y - expected).abs() < 1.0, "hunk {hunk}: {y} vs {expected}");

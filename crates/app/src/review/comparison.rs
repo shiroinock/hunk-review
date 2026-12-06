@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AvailableSpace, Context, InteractiveElement, IntoElement, ParentElement,
-    ScrollStrategy, Styled, Task, canvas, div, point, px, size,
+    ScrollStrategy, SharedString, Styled, Task, canvas, div, point, px, size,
 };
 use hunk_review_core::hunk::{Block, Layout};
 use hunk_review_core::i18n::{t, t_args};
@@ -23,6 +23,50 @@ use super::{DiffView, FileState, Ready, Review, State, SyntaxSpans, TabId};
 
 /// Height of the Compare from bar, kept when the bar is empty.
 const COMPARE_BAR_HEIGHT: f32 = 40.0;
+
+struct CompareOptions {
+    items: [(&'static str, Option<CompareFrom>); 3],
+    selected: usize,
+}
+
+impl CompareOptions {
+    fn new(pinned: Option<&str>, current: &CompareFrom) -> Self {
+        Self {
+            items: [
+                ("review.compare_last", Some(CompareFrom::Last)),
+                (
+                    "review.compare_pinned",
+                    pinned.map(|sha| CompareFrom::Pinned(sha.to_owned())),
+                ),
+                ("review.compare_main", Some(CompareFrom::Main)),
+            ],
+            selected: match current {
+                CompareFrom::Last => 0,
+                CompareFrom::Pinned(_) => 1,
+                CompareFrom::Main => 2,
+            },
+        }
+    }
+
+    fn disabled_items(&self) -> impl Iterator<Item = usize> + '_ {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, mode))| mode.is_none().then_some(index))
+    }
+}
+
+fn compare_headers(mode: &CompareFrom, from: &str, to: &str) -> (SharedString, SharedString) {
+    let left = match mode {
+        CompareFrom::Last => "review.compare_header_last",
+        CompareFrom::Pinned(_) => "review.compare_header_pinned",
+        CompareFrom::Main => "review.compare_header_main",
+    };
+    (
+        t_args(left, &[("sha", &short_sha(from))]).into(),
+        t_args("review.compare_header_viewing", &[("sha", &short_sha(to))]).into(),
+    )
+}
 
 pub struct NormalDiff {
     pub(super) diff: FileDiff,
@@ -170,16 +214,15 @@ impl Review {
     }
 
     pub(super) fn compare_control(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut options = vec![(CompareFrom::Last, t("review.compare_last"))];
-        if let Some(sha) = &self.pinned {
-            options.push((CompareFrom::Pinned(sha.clone()), t("review.compare_pinned")));
-        }
-        options.push((CompareFrom::Main, t("review.compare_main")));
-        let selected = options
-            .iter()
-            .position(|(mode, _)| mode == &self.compare_from)
-            .unwrap_or(0);
-        let labels: Vec<_> = options.iter().map(|(_, label)| *label).collect();
+        let options = CompareOptions::new(self.pinned.as_deref(), &self.compare_from);
+        let control = SegmentedControl::new(
+            "compare-from",
+            t("review.compare_from"),
+            options.items.iter().map(|(key, _)| t(key)),
+            options.selected,
+        )
+        .size(Size::Sm)
+        .disabled_items(options.disabled_items());
         let view = cx.entity();
         div()
             .flex()
@@ -187,15 +230,97 @@ impl Review {
             .gap(px(space::S2))
             .text_size(px(text::SM))
             .child(t("review.compare_from"))
-            .child(
-                SegmentedControl::new("compare-from", t("review.compare_from"), labels, selected)
-                    .size(Size::Sm)
-                    .on_select(move |i, _, cx| {
-                        if let Some((mode, _)) = options.get(i) {
-                            view.update(cx, |this, cx| this.set_compare_from(mode.clone(), cx));
-                        }
-                    }),
-            )
+            .child(control.on_select(move |i, _, cx| {
+                if let Some((_, Some(mode))) = options.items.get(i) {
+                    view.update(cx, |this, cx| this.set_compare_from(mode.clone(), cx));
+                }
+            }))
+    }
+
+    fn compare_file(&self, ready: &Ready) -> Option<usize> {
+        match ready.active_tab() {
+            Some(TabId::Pr(file)) if !self.in_comment_section() => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The two versions the diff of `file` is drawn from, and whether `from` is the one that
+    /// `Compare from` names (not the merge-base it falls back to). The bar also names a version
+    /// that is still loading (`loading`); the column header only one that is drawn.
+    fn compare_versions<'a>(
+        &'a self,
+        ready: &'a Ready,
+        file: usize,
+        loading: bool,
+    ) -> (&'a str, &'a str, bool) {
+        // The diff is built from the merge-base of the shown version, not the timeline's.
+        // Last viewed and Pinned name their version only while it is drawn for this file or
+        // being loaded for it; otherwise the diff is the PR diff from the merge-base.
+        let drawn = self
+            .comment_comparison()
+            .filter(|(compared, _)| *compared == file)
+            .map(|(_, head)| head)
+            .or_else(|| {
+                let request = self.comparison.request.as_ref().filter(|_| loading)?;
+                if request.at.file != file
+                    || request.at.generation != self.generation
+                    || request.at.view_generation != self.view_generation
+                    || self.comparison.pending.is_none()
+                {
+                    return None;
+                }
+                match &request.source {
+                    Source::Last(sha) | Source::Pinned(sha) => Some(sha.as_str()),
+                    Source::Unavailable => None,
+                }
+            });
+        let named = match &self.compare_from {
+            CompareFrom::Main => None,
+            CompareFrom::Pinned(_) | CompareFrom::Last => drawn,
+        };
+        let from = named.unwrap_or(ready.opened.merge_base.as_str());
+        (from, ready.opened.shown_head(), named.is_some())
+    }
+
+    /// The height of the body that the diff list can use: a split's header row above its list
+    /// is not part of the list, so the offsets that keep a revealed row off the edge ignore it.
+    pub(super) fn list_body_height(&self, view: &DiffView) -> gpui::Pixels {
+        let header = match view {
+            DiffView::Split(..) => px(ROW),
+            DiffView::Unified(..) => px(0.0),
+        };
+        (self.body_height.get() - header).max(px(0.0))
+    }
+
+    pub(super) fn sync_compare_headers(&self, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let Some(file) = self.compare_file(ready) else {
+            return;
+        };
+        let Some(FileState::Shown {
+            view: DiffView::Split(view, blocks),
+            ..
+        }) = ready.files.get(&file)
+        else {
+            return;
+        };
+        let (from, to, named) = self.compare_versions(ready, file, false);
+        // The left column is the merge-base where no comparison is drawn, so it says `main`.
+        let mode = if named {
+            &self.compare_from
+        } else {
+            &CompareFrom::Main
+        };
+        let headers = compare_headers(mode, from, to);
+        if blocks.borrow().split_headers.as_ref() == Some(&headers) {
+            return;
+        }
+        blocks.borrow_mut().split_headers = Some(headers.clone());
+        // PR splits always have the header from their first layout. Lievre puts it
+        // outside the scrolling list, so a queued hunk reveal still targets the same row.
+        view.update(cx, |view, cx| view.set_headers(Some(headers), cx));
     }
 
     /// The bar under the Viewing line: `Compare from`, the two versions being compared, and
@@ -213,42 +338,11 @@ impl Review {
             .px(px(space::S3))
             .rounded(px(lievre_gpui::tokens::radius::SM))
             .text_size(px(text::SM));
-        if self.in_comment_section() || !matches!(ready.active_tab(), Some(TabId::Pr(_))) {
+        let Some(file) = self.compare_file(ready) else {
             return bar.into_any_element();
-        }
+        };
         let p = cx.palette();
-        let to = ready.opened.shown_head();
-        // The diff is built from the merge-base of the shown version, not the timeline's.
-        // Last viewed and Pinned name their version only while it is drawn for this file or
-        // being loaded for it; otherwise the diff is the PR diff from the merge-base.
-        let file = match ready.active_tab() {
-            Some(TabId::Pr(file)) => Some(file),
-            _ => None,
-        };
-        let drawn = self
-            .comment_comparison()
-            .filter(|(compared, _)| Some(*compared) == file)
-            .map(|(_, head)| head)
-            .or_else(|| {
-                let request = self.comparison.request.as_ref()?;
-                if Some(request.at.file) != file
-                    || request.at.generation != self.generation
-                    || request.at.view_generation != self.view_generation
-                    || self.comparison.pending.is_none()
-                {
-                    return None;
-                }
-                match &request.source {
-                    Source::Last(sha) | Source::Pinned(sha) => Some(sha.as_str()),
-                    Source::Unavailable => None,
-                }
-            });
-        let from = match &self.compare_from {
-            CompareFrom::Main => ready.opened.merge_base.as_str(),
-            CompareFrom::Pinned(_) | CompareFrom::Last => {
-                drawn.unwrap_or(ready.opened.merge_base.as_str())
-            }
-        };
+        let (from, to, _) = self.compare_versions(ready, file, true);
         bar.debug_selector(|| "compare-bar".into())
             .bg(hsla(p.info_soft))
             .child(self.compare_control(cx))
@@ -603,7 +697,13 @@ impl Review {
                     .unwrap_or(normal_top)
             })
         };
-        *view.blocks().borrow_mut() = Default::default();
+        {
+            let mut blocks = view.blocks().borrow_mut();
+            *blocks = super::DiffBlocks {
+                split_headers: blocks.split_headers.take(),
+                ..Default::default()
+            };
+        }
         match &view {
             DiffView::Unified(view, ..) => view.update(cx, |view, cx| {
                 view.set_diff(diff, cx);
@@ -824,146 +924,161 @@ impl Review {
         // transient notice using its scroll geometry, without changing list row indices.
         let overlays = canvas(
             move |_, window, cx| {
-                let (scroll, width, pairs) = match &diff_view {
+                let build = |window: &mut gpui::Window, cx: &mut gpui::App| -> Vec<AnyElement> {
+                    let (scroll, width, pairs) = match &diff_view {
+                        DiffView::Unified(view, ..) => {
+                            let view = view.read(cx);
+                            (&view.scroll, view.number_width(), None)
+                        }
+                        DiffView::Split(view, ..) => {
+                            let view = view.read(cx);
+                            (&view.scroll, view.number_width(), Some(view.rows()))
+                        }
+                    };
+                    let (bounds, offset) = {
+                        let scroll = scroll.0.borrow();
+                        (scroll.base_handle.bounds(), scroll.base_handle.offset().y)
+                    };
+                    let top = (f32::from(-offset) / ROW).floor().max(0.0) as usize;
+                    let visible = (f32::from(bounds.size.height) / ROW).ceil() as usize + 1;
+                    let diff = diff_view.diff(cx);
+                    let count = pairs.map_or(diff.rows.len(), <[_]>::len);
+                    let y = |row| bounds.origin.y + offset + px(ROW * row as f32);
+                    let mut numbers = Vec::new();
+                    if let Some(numbers_by_row) = &historical {
+                        let blocks = diff_view.blocks().borrow();
+                        for i in top..top + visible {
+                            let (line, block) = blocks.line_at(i);
+                            if block || line >= count {
+                                continue;
+                            }
+                            let row = match pairs {
+                                Some(pairs) => pairs[line].left,
+                                None => Some(line),
+                            };
+                            let Some(row) = row else {
+                                continue;
+                            };
+                            let Some(number) = row
+                                .checked_sub(numbers_by_row.start)
+                                .and_then(|index| numbers_by_row.old.get(index))
+                                .copied()
+                                .flatten()
+                            else {
+                                continue;
+                            };
+                            let row = &diff.rows[row];
+                            let bg = match row.kind {
+                                Kind::Del => p.danger_soft,
+                                _ => p.surface_raised,
+                            };
+                            numbers.push((i, number, bg));
+                        }
+                    }
+                    let notice = notice.as_ref().and_then(|(hunk, id, message)| {
+                        diff.hunks.get(*hunk)?;
+                        let start = diff_view.hunk_display_row(*hunk, cx);
+                        let blocks = diff_view.blocks().borrow();
+                        let (line, _) = blocks.line_at(start);
+                        Some((blocks.display_row(line + 1), *id, message))
+                    });
+                    let mut elements = Vec::new();
+                    for (i, number, bg) in numbers {
+                        let mut cell = div()
+                            .id(("compare-old-number", i))
+                            .debug_selector(move || format!("compare-old-number-{number}"))
+                            .w(px(width))
+                            .h(px(ROW))
+                            .pr(px(NUMBER_GAP))
+                            .flex()
+                            .justify_end()
+                            .font(mono(weight::REGULAR))
+                            .text_size(px(text::MONO_MIN))
+                            .line_height(px(lievre_gpui::core::line::body(text::MONO_MIN)))
+                            .bg(hsla(bg))
+                            .text_color(hsla(p.info))
+                            .child(number.to_string())
+                            .into_any_element();
+                        cell.prepaint_as_root(
+                            point(bounds.origin.x + px(GUTTER + NUMBER_GAP), y(i)),
+                            size(
+                                AvailableSpace::Definite(px(width)),
+                                AvailableSpace::Definite(px(ROW)),
+                            ),
+                            window,
+                            cx,
+                        );
+                        elements.push(cell);
+                    }
+                    if let Some((row, id, message)) = notice {
+                        let left = px(GUTTER);
+                        let width = (bounds.size.width - left).max(px(0.0));
+                        let bottom = (bounds.size.height - px(ROW)).max(px(0.0));
+                        let position = (y(row) - bounds.origin.y).clamp(px(0.0), bottom);
+                        let blocks = diff_view.blocks().borrow();
+                        let origin = bounds.origin.y + position;
+                        let slot = blocks.slots.partition_point(|slot| y(slot.end) <= origin);
+                        let overlaps = blocks
+                            .slots
+                            .get(slot)
+                            .is_some_and(|slot| y(slot.start) < origin + px(ROW));
+                        let position = if overlaps {
+                            // Clamping at the viewport edge can move the notice back into a block.
+                            (top..(top + visible).min(blocks.display_row(count)))
+                                .filter(|&i| !blocks.line_at(i).1)
+                                .filter(|&i| (px(0.0)..=bottom).contains(&(y(i) - bounds.origin.y)))
+                                .min_by_key(|&i| i.abs_diff(row))
+                                .map(|i| y(i) - bounds.origin.y)
+                        } else {
+                            Some(position)
+                        };
+                        let Some(position) = position else {
+                            return elements;
+                        };
+                        let mut strip = div()
+                            .id(id)
+                            .debug_selector(move || id.into())
+                            .w(width)
+                            .h(px(ROW))
+                            .px(px(space::S2))
+                            .flex()
+                            .items_center()
+                            .bg(hsla(p.warning_soft))
+                            .text_color(hsla(p.warning))
+                            .text_size(px(text::SM))
+                            .child(div().truncate().child(message.clone()))
+                            .into_any_element();
+                        strip.prepaint_as_root(
+                            point(bounds.origin.x + left, bounds.origin.y + position),
+                            size(
+                                AvailableSpace::Definite(width),
+                                AvailableSpace::Definite(px(ROW)),
+                            ),
+                            window,
+                            cx,
+                        );
+                        elements.push(strip);
+                    }
+                    elements
+                };
+                // The list's bounds: the header row above the list is not part of them.
+                let list = match &diff_view {
                     DiffView::Unified(view, ..) => {
-                        let view = view.read(cx);
-                        (&view.scroll, view.number_width(), None)
+                        view.read(cx).scroll.0.borrow().base_handle.bounds()
                     }
                     DiffView::Split(view, ..) => {
-                        let view = view.read(cx);
-                        (&view.scroll, view.number_width(), Some(view.rows()))
+                        view.read(cx).scroll.0.borrow().base_handle.bounds()
                     }
                 };
-                let (bounds, offset) = {
-                    let scroll = scroll.0.borrow();
-                    (scroll.base_handle.bounds(), scroll.base_handle.offset().y)
-                };
-                let top = (f32::from(-offset) / ROW).floor().max(0.0) as usize;
-                let visible = (f32::from(bounds.size.height) / ROW).ceil() as usize + 1;
-                let diff = diff_view.diff(cx);
-                let count = pairs.map_or(diff.rows.len(), <[_]>::len);
-                let y = |row| bounds.origin.y + offset + px(ROW * row as f32);
-                let mut numbers = Vec::new();
-                if let Some(numbers_by_row) = &historical {
-                    let blocks = diff_view.blocks().borrow();
-                    for i in top..top + visible {
-                        let (line, block) = blocks.line_at(i);
-                        if block || line >= count {
-                            continue;
-                        }
-                        let row = match pairs {
-                            Some(pairs) => pairs[line].left,
-                            None => Some(line),
-                        };
-                        let Some(row) = row else {
-                            continue;
-                        };
-                        let Some(number) = row
-                            .checked_sub(numbers_by_row.start)
-                            .and_then(|index| numbers_by_row.old.get(index))
-                            .copied()
-                            .flatten()
-                        else {
-                            continue;
-                        };
-                        let row = &diff.rows[row];
-                        let bg = match row.kind {
-                            Kind::Del => p.danger_soft,
-                            _ => p.surface_raised,
-                        };
-                        numbers.push((i, number, bg));
-                    }
-                }
-                let notice = notice.as_ref().and_then(|(hunk, id, message)| {
-                    diff.hunks.get(*hunk)?;
-                    let start = diff_view.hunk_display_row(*hunk, cx);
-                    let blocks = diff_view.blocks().borrow();
-                    let (line, _) = blocks.line_at(start);
-                    Some((blocks.display_row(line + 1), *id, message))
-                });
-                let mut elements = Vec::new();
-                for (i, number, bg) in numbers {
-                    let mut cell = div()
-                        .id(("compare-old-number", i))
-                        .debug_selector(move || format!("compare-old-number-{number}"))
-                        .w(px(width))
-                        .h(px(ROW))
-                        .pr(px(NUMBER_GAP))
-                        .flex()
-                        .justify_end()
-                        .font(mono(weight::REGULAR))
-                        .text_size(px(text::MONO_MIN))
-                        .line_height(px(lievre_gpui::core::line::body(text::MONO_MIN)))
-                        .bg(hsla(bg))
-                        .text_color(hsla(p.info))
-                        .child(number.to_string())
-                        .into_any_element();
-                    cell.prepaint_as_root(
-                        point(bounds.origin.x + px(GUTTER + NUMBER_GAP), y(i)),
-                        size(
-                            AvailableSpace::Definite(px(width)),
-                            AvailableSpace::Definite(px(ROW)),
-                        ),
-                        window,
-                        cx,
-                    );
-                    elements.push(cell);
-                }
-                if let Some((row, id, message)) = notice {
-                    let left = px(GUTTER);
-                    let width = (bounds.size.width - left).max(px(0.0));
-                    let bottom = (bounds.size.height - px(ROW)).max(px(0.0));
-                    let position = (y(row) - bounds.origin.y).clamp(px(0.0), bottom);
-                    let blocks = diff_view.blocks().borrow();
-                    let origin = bounds.origin.y + position;
-                    let slot = blocks.slots.partition_point(|slot| y(slot.end) <= origin);
-                    let overlaps = blocks
-                        .slots
-                        .get(slot)
-                        .is_some_and(|slot| y(slot.start) < origin + px(ROW));
-                    let position = if overlaps {
-                        // Clamping at the viewport edge can move the notice back into a block.
-                        (top..(top + visible).min(blocks.display_row(count)))
-                            .filter(|&i| !blocks.line_at(i).1)
-                            .filter(|&i| (px(0.0)..=bottom).contains(&(y(i) - bounds.origin.y)))
-                            .min_by_key(|&i| i.abs_diff(row))
-                            .map(|i| y(i) - bounds.origin.y)
-                    } else {
-                        Some(position)
-                    };
-                    let Some(position) = position else {
-                        return elements;
-                    };
-                    let mut strip = div()
-                        .id(id)
-                        .debug_selector(move || id.into())
-                        .w(width)
-                        .h(px(ROW))
-                        .px(px(space::S2))
-                        .flex()
-                        .items_center()
-                        .bg(hsla(p.warning_soft))
-                        .text_color(hsla(p.warning))
-                        .text_size(px(text::SM))
-                        .child(div().truncate().child(message.clone()))
-                        .into_any_element();
-                    strip.prepaint_as_root(
-                        point(bounds.origin.x + left, bounds.origin.y + position),
-                        size(
-                            AvailableSpace::Definite(width),
-                            AvailableSpace::Definite(px(ROW)),
-                        ),
-                        window,
-                        cx,
-                    );
-                    elements.push(strip);
-                }
-                elements
+                (list, build(window, cx))
             },
-            |_, mut elements, window, cx| {
-                for element in &mut elements {
-                    element.paint(window, cx);
-                }
+            |_, (list, mut elements), window, cx| {
+                // A cell of a row scrolled half out of view must not paint over the header.
+                window.with_content_mask(Some(gpui::ContentMask { bounds: list }), |window| {
+                    for element in &mut elements {
+                        element.paint(window, cx);
+                    }
+                });
             },
         )
         .absolute()
@@ -1110,4 +1225,65 @@ fn splice_comparison(
         following.rows = relocate(following.rows.start)..relocate(following.rows.end);
     }
     (diff, Some(numbers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_options_keep_pinned_in_the_middle() {
+        let modes = [
+            CompareFrom::Last,
+            CompareFrom::Pinned("1234567".into()),
+            CompareFrom::Main,
+        ];
+        let keys = [
+            "review.compare_last",
+            "review.compare_pinned",
+            "review.compare_main",
+        ];
+
+        for (index, mode) in modes.iter().enumerate() {
+            let options = CompareOptions::new(Some("1234567"), mode);
+            assert_eq!(options.items.each_ref().map(|(key, _)| *key), keys);
+            assert_eq!(options.selected, index);
+            assert_eq!(options.items[index].1.as_ref(), Some(mode));
+            assert_eq!(options.disabled_items().next(), None);
+        }
+
+        for index in [0, 2] {
+            let options = CompareOptions::new(None, &modes[index]);
+            assert_eq!(options.items.each_ref().map(|(key, _)| *key), keys);
+            assert_eq!(options.selected, index);
+            assert_eq!(options.items[index].1.as_ref(), Some(&modes[index]));
+            assert_eq!(options.disabled_items().collect::<Vec<_>>(), [1]);
+        }
+    }
+
+    #[test]
+    fn compare_headers_show_short_shas_and_mode_labels() {
+        let from = "1234567890";
+        let to = "abcdef0123";
+        // The process-wide locale may be either language, so the texts come from the catalog.
+        for (mode, key) in [
+            (CompareFrom::Last, "review.compare_header_last"),
+            (
+                CompareFrom::Pinned(from.into()),
+                "review.compare_header_pinned",
+            ),
+            (CompareFrom::Main, "review.compare_header_main"),
+        ] {
+            let (left, right) = compare_headers(&mode, from, to);
+            assert_eq!(left.as_ref(), t_args(key, &[("sha", &"1234567")]));
+            assert!(
+                left.contains("1234567") && !left.contains("{sha}"),
+                "{left}"
+            );
+            assert_eq!(
+                right.as_ref(),
+                t_args("review.compare_header_viewing", &[("sha", &"abcdef0")])
+            );
+        }
+    }
 }

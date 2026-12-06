@@ -978,7 +978,7 @@ impl Review {
                         let height = if height > px(0.0) {
                             height
                         } else {
-                            self.body_height.get()
+                            self.list_body_height(view)
                         };
                         blocks::thread_reveal_top(first, draw(destination.after), block.end, height)
                     } else {

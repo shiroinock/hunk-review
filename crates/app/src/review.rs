@@ -71,6 +71,7 @@ pub enum DiffView {
 #[derive(Default)]
 pub struct DiffBlocks {
     thread_blocks: Vec<DiffBlock>,
+    split_headers: Option<(SharedString, SharedString)>,
     comment_gutter: Option<bool>,
     revision: Option<u64>,
     width: Option<Pixels>,
@@ -1411,6 +1412,9 @@ impl Review {
                                 let view = cx.new(|cx| {
                                     let mut view = SplitDiff::new(diff, cx);
                                     view.show_hunks(true, cx);
+                                    // Reserves the header row from the first layout, so the text that
+                                    // `sync_compare_headers` sets later never changes the list's height.
+                                    view.set_headers(Some(Default::default()), cx);
                                     view.set_viewed(viewed, cx);
                                     if let Some((base, head)) = spans {
                                         view.set_spans(base, head, cx);
@@ -1985,6 +1989,7 @@ impl Render for Review {
         self.sync_comment_placement(cx);
         self.sync_comment_blocks(window, cx);
         self.finish_comment_reveal(cx);
+        self.sync_compare_headers(cx);
         self.update_comment_diff_visibility();
         self.focus_write_input(window, cx);
         let (focus, _) = self.focus.get_or_insert_with(|| {
