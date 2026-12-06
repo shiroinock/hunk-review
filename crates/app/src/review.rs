@@ -694,6 +694,8 @@ pub struct Review {
 }
 
 const LIST_WIDTH: f32 = 440.0;
+/// The most height the file list takes at the bottom of the left column; it scrolls beyond.
+const FILES_HEIGHT: f32 = 240.0;
 
 type SyntaxSpans = (Vec<Vec<Span>>, Vec<Vec<Span>>);
 
@@ -1798,8 +1800,9 @@ impl Review {
                     .text_size(px(text::MD))
                     .child("hunk-review"),
             )
-            // Below the title the column scrolls as a whole, so no part is squeezed away in
-            // a short window. Nothing inside scrolls on its own.
+            // The timeline and Hunks at T scroll together; nothing inside them scrolls on its
+            // own (a wheel over nested scrolls moves both). The file list sits below, outside
+            // that scroll, so it keeps scrolling itself to the selected file.
             .child(
                 div()
                     .id("left-column")
@@ -1807,50 +1810,48 @@ impl Review {
                     .min_h_0()
                     .overflow_y_scroll()
                     .children(self.timeline_panel(cx))
-                    .children(hunks)
-                    .child(
-                        div()
-                            .id("files-toggle")
-                            .debug_selector(|| "files-toggle".into())
-                            .role(gpui::Role::Button)
-                            .cursor_pointer()
-                            .px(px(space::S4))
-                            .py(px(space::S2))
-                            .text_size(px(text::SM))
-                            .text_color(hsla(p.muted))
-                            .border_t_1()
-                            .border_color(hsla(p.border))
-                            .child(t_args(
-                                if self.files_folded {
-                                    "review.files_closed"
-                                } else {
-                                    "review.files_open"
-                                },
-                                &[("count", &(files.len() + ready.outside.len()))],
-                            ))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.files_folded = !this.files_folded;
-                                cx.notify();
-                            })),
-                    )
-                    .children((!self.files_folded).then(|| {
-                        // FileList scrolls inside its own height. Give it the height of all its
-                        // rows so only the column scrolls (a wheel over nested scrolls moves both).
-                        div()
-                            .h(px(file_rows as f32 * cx.theme().density.control_height))
-                            .child(FileList::new("pr-files", rows, selected).on_select(
-                                move |i, _, cx| {
-                                    view.update(cx, |this, cx| {
-                                        if this.generation == generation
-                                            && let Some(tab) = order.get(i)
-                                        {
-                                            this.select_tab(tab.clone(), cx);
-                                        }
-                                    })
-                                },
-                            ))
+                    .children(hunks),
+            )
+            .child(
+                div()
+                    .id("files-toggle")
+                    .debug_selector(|| "files-toggle".into())
+                    .flex_none()
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
+                    .px(px(space::S4))
+                    .py(px(space::S2))
+                    .text_size(px(text::SM))
+                    .text_color(hsla(p.muted))
+                    .border_t_1()
+                    .border_color(hsla(p.border))
+                    .child(t_args(
+                        if self.files_folded {
+                            "review.files_closed"
+                        } else {
+                            "review.files_open"
+                        },
+                        &[("count", &(files.len() + ready.outside.len()))],
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.files_folded = !this.files_folded;
+                        cx.notify();
                     })),
             )
+            .children((!self.files_folded).then(|| {
+                let all = file_rows as f32 * cx.theme().density.control_height;
+                div().flex_none().h(px(all.min(FILES_HEIGHT))).child(
+                    FileList::new("pr-files", rows, selected).on_select(move |i, _, cx| {
+                        view.update(cx, |this, cx| {
+                            if this.generation == generation
+                                && let Some(tab) = order.get(i)
+                            {
+                                this.select_tab(tab.clone(), cx);
+                            }
+                        })
+                    }),
+                )
+            }))
             .into_any_element()
     }
 

@@ -252,7 +252,6 @@ pub fn run(
                         Duration::from_secs(15),
                     )
                     .await
-                        && !warned_timeout
                     {
                         eprintln!("{}", t("capture.comments_timeout"));
                     }
