@@ -132,8 +132,8 @@ fn sha_label(sha: &str, color: Hsla, bold: bool) -> Div {
 }
 
 /// Whether each row is at or before the shown version T on the line (its line is the accent
-/// colour). With T a PR commit, the PR commits up to T. With T a Gone version, T and the PR
-/// commits among its ancestors. The base is always reached; with no T, every row is.
+/// colour). With T a PR commit, the PR commits up to T. With T a Gone version, T and the
+/// commits (PR or Gone) among its ancestors. The base is always reached; with no T, every row is.
 fn reached_rows(
     entries: &[TimelineEntry],
     viewing: Option<usize>,
@@ -150,10 +150,10 @@ fn reached_rows(
         .map(|(index, entry)| match entry {
             TimelineEntry::Base { .. } => true,
             _ if index == viewing => true,
-            TimelineEntry::Commit(commit) if commit.state == CommitState::Gone => false,
             TimelineEntry::Commit(commit) if viewing_gone => {
                 gone_ancestors.is_some_and(|ancestors| ancestors.contains(commit.sha.as_str()))
             }
+            TimelineEntry::Commit(commit) if commit.state == CommitState::Gone => false,
             TimelineEntry::Commit(_) => index < viewing,
         })
         .collect()
@@ -171,8 +171,8 @@ impl Review {
         let shown = ready.map(|ready| ready.opened.shown_head().to_owned());
         let viewing_index = shown.as_deref().and_then(|shown| {
             entries.iter().position(|entry| match entry {
-                TimelineEntry::Base { merge_base } => merge_base == shown,
-                TimelineEntry::Commit(commit) => commit.sha == shown,
+                TimelineEntry::Base { merge_base } => merge_base.eq_ignore_ascii_case(shown),
+                TimelineEntry::Commit(commit) => commit.sha.eq_ignore_ascii_case(shown),
             })
         });
         let gone_ancestors = viewing_index
@@ -292,12 +292,18 @@ impl Review {
                 };
                 let left = div()
                     .flex()
-                    .gap(px(space::S1))
-                    .child(sha_label(merge_base, hsla(p.text), false))
+                    .flex_col()
+                    .items_end()
                     .child(
                         div()
-                            .text_color(hsla(p.muted))
-                            .child(t("review.timeline_base")),
+                            .flex()
+                            .gap(px(space::S1))
+                            .child(sha_label(merge_base, hsla(p.text), false))
+                            .child(
+                                div()
+                                    .text_color(hsla(p.muted))
+                                    .child(t("review.timeline_base")),
+                            ),
                     )
                     .children(
                         (self.pinned.as_ref() == Some(merge_base))
@@ -522,6 +528,12 @@ mod tests {
         assert_eq!(
             reached_rows(&entries, Some(3), Some(&ancestors)),
             [true, true, false, true, false]
+        );
+        // An earlier Gone version among the ancestors is reached too.
+        let ancestors = HashSet::from(["g2", "g1", "c1"]);
+        assert_eq!(
+            reached_rows(&entries, Some(4), Some(&ancestors)),
+            [true, true, false, true, true]
         );
         assert_eq!(
             reached_rows(&entries, Some(3), None),
