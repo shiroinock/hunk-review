@@ -106,6 +106,13 @@ impl Review {
         }
     }
 
+    /// A send, a reload or a version switch is running, so writing waits.
+    pub(in crate::review) fn writes_wait(&self) -> bool {
+        self.comments.writing.send_task.is_some()
+            || self.reloading
+            || self.pending_version.is_some()
+    }
+
     /// Say why a key press or click did nothing, instead of ignoring it. It
     /// never covers a result that must stay until the user acts on it (such as
     /// "check GitHub before sending again"); only an earlier reason is replaced.
@@ -115,11 +122,10 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         let writing = &mut self.comments.writing;
-        if writing
-            .notice
-            .as_ref()
-            .is_none_or(|notice| matches!(notice.0, "comments.busy" | "comments.send_stale"))
-        {
+        // Only the warnings that tell the user to act stay.
+        if writing.notice.as_ref().is_none_or(|notice| {
+            !matches!(notice.0, "comments.send_unknown" | "comments.send_save")
+        }) {
             writing.notice = Some((key, None));
             self.write_changed(cx);
         }
@@ -322,10 +328,7 @@ impl Review {
         if self.comments.writing.drafts.is_none() {
             return;
         }
-        if self.comments.writing.send_task.is_some()
-            || self.reloading
-            || self.pending_version.is_some()
-        {
+        if self.writes_wait() {
             self.transient_notice("comments.busy", cx);
             return;
         }

@@ -308,10 +308,7 @@ impl Review {
 
     fn submit_review(&mut self, cx: &mut Context<Self>) {
         if !self.send_available() {
-            if self.comments.writing.send_task.is_some()
-                || self.reloading
-                || self.pending_version.is_some()
-            {
+            if self.writes_wait() {
                 self.transient_notice("comments.busy", cx);
             }
             return;
@@ -413,9 +410,7 @@ impl Review {
 
     pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
         // "Busy" only holds while the work it names is still running.
-        let busy = self.comments.writing.send_task.is_some()
-            || self.reloading
-            || self.pending_version.is_some();
+        let busy = self.writes_wait();
         let notice = self
             .comments
             .writing
