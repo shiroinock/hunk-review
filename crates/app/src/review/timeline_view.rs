@@ -175,14 +175,16 @@ impl Review {
                 TimelineEntry::Commit(commit) => commit.sha.eq_ignore_ascii_case(shown),
             })
         });
+        // Pass the timeline's own sha: ancestors_of matches it exactly.
         let gone_ancestors = viewing_index
-            .filter(|&viewing| {
-                matches!(&entries[viewing], TimelineEntry::Commit(commit)
-                    if commit.state == CommitState::Gone)
+            .and_then(|viewing| match &entries[viewing] {
+                TimelineEntry::Commit(commit) if commit.state == CommitState::Gone => {
+                    Some(commit.sha.as_str())
+                }
+                _ => None,
             })
             .zip(self.timeline.as_ref())
-            .zip(shown.as_deref())
-            .map(|((_, timeline), shown)| timeline.ancestors_of(shown));
+            .map(|(sha, timeline)| timeline.ancestors_of(sha));
         let reached = reached_rows(entries, viewing_index, gone_ancestors.as_ref());
         let after = |index: usize| !reached[index];
         let line_color = |index: usize| hsla(if after(index) { p.border } else { p.accent });
@@ -523,7 +525,7 @@ mod tests {
             reached_rows(&entries, Some(1), None),
             [true, true, false, false, false]
         );
-        // At a Gone version only its ancestors among the PR commits are reached.
+        // At a Gone version only its ancestors (PR or Gone) are reached.
         let ancestors = HashSet::from(["g1", "c1"]);
         assert_eq!(
             reached_rows(&entries, Some(3), Some(&ancestors)),
