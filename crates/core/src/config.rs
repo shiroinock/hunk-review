@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::i18n::t_args;
+use crate::i18n::{t, t_args};
 
 /// Where hunk-review keeps its files.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -171,6 +171,18 @@ impl Default for Cleanup {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Comments {
+    pub refresh_minutes: i64,
+}
+
+impl Default for Comments {
+    fn default() -> Self {
+        Self { refresh_minutes: 3 }
+    }
+}
+
 /// `config.toml`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default)]
@@ -182,6 +194,7 @@ pub struct Config {
     pub lsp: Lsp,
     pub clones: BTreeMap<String, PathBuf>,
     pub cleanup: Cleanup,
+    pub comments: Comments,
 }
 
 impl Config {
@@ -191,6 +204,9 @@ impl Config {
 
     fn parse_with_home(text: &str, home: Option<&Path>) -> Result<Self> {
         let mut config: Self = toml::from_str(text)?;
+        if !(0..=1440).contains(&config.comments.refresh_minutes) {
+            bail!(t("config.comments_refresh_minutes"));
+        }
         for (key, path) in std::mem::take(&mut config.clones) {
             let parts: Vec<_> = key.split('/').collect();
             let [host, owner, repo] = parts.as_slice() else {

@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use hunk_review_core::comments::{
-    Comment, CommentAnchor, CompareStatus, GhSink, NewComment, Preflight, ReviewEvent, ReviewSink,
-    SendError, Side, SinceStatus, Thread, Threads, TimelineRow, parse_page, place,
-    place_with_anchors, read, retain_commits, since,
+    Comment, CommentAnchor, CompareStatus, Etags, GhSink, HeadCheck, NewComment, Preflight,
+    ReviewEvent, ReviewSink, Rootless, SendError, Side, SinceStatus, Thread, ThreadChanges,
+    Threads, TimelineRow, compare_threads, parse_page, place, place_with_anchors, read,
+    retain_commits, since,
 };
-use hunk_review_core::config::Dirs;
+use hunk_review_core::config::{Config, Dirs};
 use hunk_review_core::drafts::{Draft, Drafts};
 use hunk_review_core::hunk::LineKind;
 use hunk_review_core::interdiff::Review;
@@ -49,6 +50,7 @@ fn response(nodes: &[Value], next: Option<&str>) -> Value {
 
 fn wire_comment(oid: &str, id: u64, author: Value, reply: Value) -> Value {
     json!({
+        "id": format!("node-{id}"),
         "fullDatabaseId": id.to_string(),
         "state": "SUBMITTED",
         "author": author,
@@ -152,8 +154,12 @@ exit "$status"
     }
 
     fn response(&self, at: usize, status: u8, stdout: Value, stderr: &str) {
+        self.raw_response(at, status, &stdout.to_string(), stderr);
+    }
+
+    fn raw_response(&self, at: usize, status: u8, stdout: &str, stderr: &str) {
         self.put(&format!("{at}.status"), format!("{status}\n"));
-        self.put(&format!("{at}.out"), stdout.to_string());
+        self.put(&format!("{at}.out"), stdout);
         self.put(&format!("{at}.err"), stderr);
     }
 
@@ -175,6 +181,595 @@ exit "$status"
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const HEAD: &str = "2222222222222222222222222222222222222222";
+
+#[test]
+fn gh_reads_pending_comments_and_keeps_legacy_threads_filtered() {
+    let fake = FakeGh::new();
+    let mut root = wire_comment(HEAD, 3, Value::Null, Value::Null);
+    root["viewerCanUpdate"] = json!(true);
+    root["viewerCanDelete"] = json!(true);
+    root["lastEditedAt"] = json!("2026-12-04T00:05:00Z");
+    root["isMinimized"] = json!(true);
+    root["minimizedReason"] = json!("OFF_TOPIC");
+    let mut pending_reply = wire_comment(OLD, 1, Value::Null, json!({"fullDatabaseId":"3"}));
+    pending_reply["state"] = json!("PENDING");
+    let mut pending_root = wire_comment(OLD, 4, Value::Null, Value::Null);
+    pending_root["state"] = json!("PENDING");
+    let mut rooted = wire_thread("LINE", "LINE", json!(1), &[pending_reply.clone(), root]);
+    rooted["isOutdated"] = json!(true);
+    let data = response(
+        &[
+            rooted,
+            wire_thread("PENDING", "LINE", json!(1), &[pending_root]),
+        ],
+        None,
+    );
+    fake.response(1, 0, data.clone(), "");
+    fake.response(2, 0, data, "");
+    let result = fake.sink().threads_with_pending(&pr()).unwrap();
+    assert!(result.pending_review);
+    assert!(result.complete);
+    assert_eq!(result.threads.len(), 2);
+    let rooted = &result.threads[0];
+    assert_eq!(rooted.rootless, Rootless::Rooted);
+    assert!(rooted.outdated);
+    assert!(rooted.truncated);
+    assert_eq!(rooted.commit.as_deref(), Some(HEAD));
+    let root = &rooted.comments[0];
+    assert_eq!(root.id, "node-3");
+    assert!(root.can_edit && root.can_delete && root.edited && root.minimized);
+    assert_eq!(root.minimized_reason.as_deref(), Some("OFF_TOPIC"));
+    assert!(!root.pending && !root.is_reply);
+    let reply = &rooted.comments[1];
+    assert!(reply.pending && reply.is_reply);
+    assert_eq!(reply.reply_to, Some(3));
+    assert!(result.threads[1].comments[0].pending);
+
+    let filtered = fake.sink().threads(&pr()).unwrap();
+    assert!(filtered.pending_review && filtered.complete);
+    assert_eq!(filtered.threads.len(), 1);
+    assert_eq!(
+        filtered.threads[0].comments.as_slice(),
+        std::slice::from_ref(root)
+    );
+    let args = fake.get("1.args");
+    for field in [
+        "id fullDatabaseId",
+        "viewerCanUpdate",
+        "viewerCanDelete",
+        "lastEditedAt",
+        "isMinimized",
+        "minimizedReason",
+        "isOutdated",
+        "pageInfo { hasNextPage }",
+    ] {
+        assert!(args.contains(field), "{field}");
+    }
+}
+
+#[test]
+fn gh_legacy_read_drops_empty_threads_even_when_the_root_is_unknown() {
+    let fake = FakeGh::new();
+    let mut pending_reply = wire_comment(HEAD, 1, Value::Null, json!({"fullDatabaseId":"2"}));
+    pending_reply["state"] = json!("PENDING");
+    let data = response(
+        &[
+            wire_thread(
+                "ONLY-PENDING",
+                "LINE",
+                json!(1),
+                &[Value::Null, pending_reply],
+            ),
+            wire_thread("EMPTY", "LINE", json!(1), &[]),
+        ],
+        None,
+    );
+    fake.response(1, 0, data.clone(), "");
+    fake.response(2, 0, data, "");
+    let unfiltered = fake.sink().threads_with_pending(&pr()).unwrap();
+    assert_eq!(unfiltered.threads[0].rootless, Rootless::Unknown);
+    assert!(unfiltered.threads[0].comments[0].pending);
+    assert_eq!(unfiltered.threads.len(), 2);
+    let filtered = fake.sink().threads(&pr()).unwrap();
+    assert!(filtered.pending_review);
+    assert!(!filtered.complete);
+    assert!(filtered.threads.is_empty());
+}
+
+#[test]
+fn gh_selects_substitutes_and_combines_page_completeness() {
+    let fake = FakeGh::new();
+    let mut pending = wire_comment(OLD, 1, Value::Null, json!({"fullDatabaseId":"legacy"}));
+    pending["state"] = json!("PENDING");
+    let oldest = wire_comment(HEAD, 2, Value::Null, json!({"fullDatabaseId":null}));
+    let latest = wire_comment(OLD, 3, Value::Null, json!({"fullDatabaseId":"legacy"}));
+    let complete = wire_thread(
+        "ROOTLESS",
+        "LINE",
+        json!(1),
+        &[latest.clone(), pending.clone(), oldest.clone()],
+    );
+    let unknown = wire_thread(
+        "UNKNOWN",
+        "LINE",
+        json!(1),
+        &[latest, Value::Null, pending, oldest],
+    );
+    let mut missing = wire_thread("MISSING", "LINE", json!(1), &[]);
+    missing["comments"] = Value::Null;
+    let mut errors = response(&[], None);
+    errors["errors"] = json!([{"message":"Partial response"}]);
+    for page in [
+        response(std::slice::from_ref(&unknown), None),
+        response(&[Value::Null], None),
+        response(&[missing], None),
+        errors,
+    ] {
+        assert!(
+            !parse_page(page.to_string().as_bytes())
+                .unwrap()
+                .threads
+                .complete
+        );
+    }
+    fake.response(
+        1,
+        0,
+        response(std::slice::from_ref(&complete), Some("next")),
+        "",
+    );
+    fake.response(2, 0, response(&[unknown], Some("last")), "");
+    fake.response(3, 0, response(&[complete], None), "");
+
+    let result = fake.sink().threads_with_pending(&pr()).unwrap();
+    assert!(!result.complete);
+    assert!(result.pending_review);
+    assert_eq!(result.threads[0].rootless, Rootless::Rootless);
+    assert_eq!(result.threads[1].rootless, Rootless::Unknown);
+    for thread in &result.threads[..2] {
+        assert_eq!(thread.commit.as_deref(), Some(HEAD));
+        assert_eq!(thread.comments[0].id, "node-2");
+        assert!(thread.comments[0].is_reply);
+        assert_eq!(thread.comments[0].reply_to, None);
+        assert!(thread.comments[1].pending);
+    }
+    assert!(fake.get("2.args").contains("cursor=next"));
+    assert!(fake.get("3.args").contains("cursor=last"));
+}
+
+#[test]
+fn gh_edits_and_deletes_by_comment_id_with_the_send_error_classification() {
+    let fake = FakeGh::new();
+    let sink = fake.sink();
+    fake.ok(1);
+    fake.ok(2);
+    fake.response(3, 1, json!({}), "gh: Not Found (HTTP 404)");
+    fake.response(4, 1, json!({}), "gh: HTTP 503");
+    let body = "日本語\n'--field=value'";
+    sink.edit(&pr(), u64::MAX, body).unwrap();
+    sink.delete(&pr(), 42).unwrap();
+    assert_eq!(
+        fake.get("1.args"),
+        format!(
+            "api\n--hostname\nexample.test\n-X\nPATCH\nrepos/owner/repo/pulls/comments/{}\n--input\n-\n",
+            u64::MAX
+        )
+    );
+    assert_eq!(fake.input(1), json!({"body":body}));
+    assert_eq!(
+        fake.get("2.args"),
+        "api\n--hostname\nexample.test\n-X\nDELETE\nrepos/owner/repo/pulls/comments/42\n"
+    );
+    assert_eq!(fake.get("2.input"), "");
+    assert!(matches!(
+        sink.delete(&pr(), 42),
+        Err(SendError::Rejected { status: 404, .. })
+    ));
+    assert!(matches!(
+        sink.edit(&pr(), 42, body),
+        Err(SendError::Unknown { .. })
+    ));
+    assert!(matches!(
+        sink.edit(
+            &PrRef {
+                owner: "../bad".into(),
+                ..pr()
+            },
+            42,
+            body
+        ),
+        Err(SendError::Other(_))
+    ));
+}
+
+#[test]
+fn gh_checks_head_and_each_comment_page_with_its_own_etag() {
+    let fake = FakeGh::new();
+    fake.raw_response(1, 1, "HTTP/2.0 304 Not Modified\n\n", "gh: HTTP 304");
+    fake.raw_response(2, 1, "HTTP/1.1 304\r\n\r\n", "");
+    fake.raw_response(3, 0, "HTTP/2.0 200 OK\r\neTaG: W/\"empty\"\r\n\r\n[]", "");
+    fake.raw_response(4, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    fake.raw_response(5, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    fake.raw_response(6, 0, "HTTP/2.0 200 OK\nETag: \"grown\"\n\n[{}]", "");
+    fake.raw_response(
+        7,
+        0,
+        &format!("HTTP/2.0 200 OK\nEtag: \"head-next\"\n\n{{\"head\":{{\"sha\":\"{HEAD}\"}}}}"),
+        "",
+    );
+    fake.raw_response(8, 0, "HTTP/2.0 200 OK\nEtag: \"shrank\"\n\n[]", "");
+
+    let sink = fake.sink();
+    let mut etags = Etags {
+        head: Some("\"head\"".into()),
+        known_comment_pages: Some(1),
+        comment_pages: [(1, "\"page-1\"".into()), (2, "\"page-2\"".into())].into(),
+    };
+    let check = sink.changed(&pr(), &etags);
+    assert_eq!(check.head.unwrap(), HeadCheck::NotModified);
+    let comments = check.comments.unwrap();
+    assert!(!comments.needs_threads);
+    assert_eq!(comments.pages.len(), 2);
+    assert_eq!(comments.pages[0].number, 1);
+    assert_eq!(comments.pages[0].etag.as_deref(), Some("\"page-1\""));
+    assert!(comments.pages[0].not_modified && comments.pages[0].has_comments);
+    assert_eq!(comments.pages[1].number, 2);
+    assert_eq!(comments.pages[1].etag.as_deref(), Some("W/\"empty\""));
+    assert!(!comments.pages[1].has_comments && !comments.pages[1].not_modified);
+    assert_eq!(
+        fake.get("1.args"),
+        "api\n--hostname\nexample.test\n-i\n-H\nIf-None-Match: \"head\"\nrepos/owner/repo/pulls/24\n"
+    );
+    for (at, number) in [(2, 1), (3, 2)] {
+        assert_eq!(
+            fake.get(&format!("{at}.args")),
+            format!(
+                "api\n--hostname\nexample.test\n-i\n-H\nIf-None-Match: \"page-{number}\"\nrepos/owner/repo/pulls/24/comments?per_page=100&page={number}\n"
+            )
+        );
+    }
+
+    etags.comment_pages.insert(2, "W/\"empty\"".into());
+    let grown = sink.changed(&pr(), &etags).comments.unwrap();
+    assert!(grown.needs_threads && grown.pages[1].has_comments);
+    let shrank = sink.changed(&pr(), &etags);
+    assert_eq!(
+        shrank.head.unwrap(),
+        HeadCheck::Updated {
+            oid: HEAD.into(),
+            etag: Some("\"head-next\"".into())
+        }
+    );
+    let shrank = shrank.comments.unwrap();
+    assert!(shrank.needs_threads && !shrank.pages[0].has_comments);
+    assert_eq!(shrank.pages.len(), 1);
+    assert_eq!(fake.get("count"), "8\n");
+}
+
+#[test]
+fn gh_preserves_comment_pages_when_an_etag_is_blank() {
+    let fake = FakeGh::new();
+    fake.raw_response(1, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    let full_page = json!(vec![json!({}); 100]);
+    fake.raw_response(
+        2,
+        0,
+        &format!("HTTP/2.0 200 OK\r\nETag: \t\r\n\r\n{full_page}"),
+        "",
+    );
+    fake.raw_response(3, 0, "HTTP/2.0 200 OK\nETag: \"next\"\n\n[{}]", "");
+    let etags = Etags {
+        head: Some("\"head\"".into()),
+        known_comment_pages: Some(1),
+        comment_pages: [(1, "\"previous\"".into())].into(),
+    };
+    let check = fake.sink().changed(&pr(), &etags);
+    assert_eq!(check.head.unwrap(), HeadCheck::NotModified);
+    let pages = check.comments.unwrap().pages;
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].etag, None);
+    assert!(pages[0].has_comments && !pages[0].not_modified);
+    assert_eq!(pages[1].etag.as_deref(), Some("\"next\""));
+}
+
+#[test]
+fn gh_marks_later_known_pages_empty_after_short_response() {
+    let fake = FakeGh::new();
+    fake.raw_response(1, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    fake.raw_response(2, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    fake.raw_response(3, 0, "HTTP/2.0 200 OK\nETag: \"short\"\n\n[{}]", "");
+    let etags = Etags {
+        head: Some("\"head\"".into()),
+        known_comment_pages: Some(4),
+        comment_pages: (1..=5)
+            .map(|number| (number, format!("\"page-{number}\"")))
+            .collect(),
+    };
+    let comments = fake.sink().changed(&pr(), &etags).comments.unwrap();
+    assert!(comments.needs_threads);
+    assert_eq!(comments.pages.len(), 4);
+    assert!(comments.pages[0].has_comments && comments.pages[0].not_modified);
+    assert!(comments.pages[1].has_comments && !comments.pages[1].not_modified);
+    assert_eq!(comments.pages[1].etag.as_deref(), Some("\"short\""));
+    for (number, page) in (3..=4).zip(&comments.pages[2..]) {
+        assert_eq!(page.number, number);
+        assert!(!page.has_comments && !page.not_modified);
+        assert_eq!(page.etag, None);
+    }
+    assert_eq!(fake.get("count"), "3\n");
+}
+
+#[test]
+fn gh_bootstraps_and_rechecks_comment_pages_after_clearing_etags() {
+    let fake = FakeGh::new();
+    fake.raw_response(1, 1, "HTTP/2.0 503\n\n", "gh: HTTP 304");
+    let full_page = json!(vec![json!({}); 100]);
+    fake.raw_response(
+        2,
+        0,
+        &format!("HTTP/2.0 200 OK\nETag: \"first\"\n\n{full_page}"),
+        "",
+    );
+    fake.raw_response(
+        3,
+        0,
+        &format!("HTTP/2.0 200 OK\nETag: \"second\"\n\n{full_page}"),
+        "",
+    );
+    fake.raw_response(4, 0, "HTTP/2.0 200 OK\nETag: \"short\"\n\n[{}]", "");
+    let head_reply = format!("HTTP/2.0 200 OK\n\n{{\"head\":{{\"sha\":\"{HEAD}\"}}}}");
+    fake.raw_response(5, 0, &head_reply, "");
+    fake.raw_response(6, 0, "HTTP/2.0 200 OK\n\n[]", "");
+    fake.raw_response(7, 0, &head_reply, "");
+    fake.raw_response(8, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    fake.raw_response(9, 0, &head_reply, "");
+
+    let sink = fake.sink();
+    let check = sink.changed(&pr(), &Etags::default());
+    assert!(check.head.is_err());
+    let comments = check.comments.unwrap();
+    assert!(comments.needs_threads);
+    assert_eq!(
+        comments
+            .pages
+            .iter()
+            .map(|page| (page.number, page.has_comments))
+            .collect::<Vec<_>>(),
+        [(1, true), (2, true), (3, true)]
+    );
+    for number in 1..=3 {
+        let args = fake.get(&format!("{}.args", number + 1));
+        assert!(!args.contains("If-None-Match"));
+        assert!(args.ends_with(&format!("comments?per_page=100&page={number}\n")));
+    }
+
+    let cleared = Etags {
+        known_comment_pages: Some(0),
+        ..Etags::default()
+    };
+    let check = sink.changed(&pr(), &cleared).comments.unwrap();
+    assert_eq!(check.pages.len(), 1);
+    assert!(check.needs_threads && !check.pages[0].has_comments);
+    let unsolicited_304 = sink.changed(&pr(), &cleared);
+    assert!(unsolicited_304.head.is_ok());
+    assert!(unsolicited_304.comments.is_err());
+
+    assert_eq!(
+        sink.head(&pr(), None).unwrap(),
+        HeadCheck::Updated {
+            oid: HEAD.into(),
+            etag: None
+        }
+    );
+    assert_eq!(
+        fake.get("9.args"),
+        "api\n--hostname\nexample.test\n-i\nrepos/owner/repo/pulls/24\n"
+    );
+    assert_eq!(fake.get("count"), "9\n");
+}
+
+#[test]
+fn gh_caps_full_comment_pages_and_returns_the_pages_it_read() {
+    let fake = FakeGh::new();
+    fake.raw_response(
+        1,
+        0,
+        &format!("HTTP/2.0 200 OK\n\n{{\"head\":{{\"sha\":\"{HEAD}\"}}}}"),
+        "",
+    );
+    let full_page = json!(vec![json!({}); 100]);
+    let reply = format!("HTTP/2.0 200 OK\nETag: \"full\"\n\n{full_page}");
+    for at in 2..=101 {
+        fake.raw_response(at, 0, &reply, "");
+    }
+    let check = fake.sink().changed(&pr(), &Etags::default());
+    let comments = check.comments.unwrap();
+    assert!(comments.needs_threads);
+    assert_eq!(comments.pages.len(), 100);
+    assert!(comments.pages.iter().all(|page| page.has_comments));
+    assert_eq!(comments.pages[99].number, 100);
+    assert_eq!(comments.pages[99].etag.as_deref(), Some("\"full\""));
+    assert_eq!(fake.get("count"), "101\n");
+    assert!(
+        fake.get("101.args")
+            .ends_with("comments?per_page=100&page=100\n")
+    );
+}
+
+#[test]
+fn comparison_reports_restored_threads_as_updated_after_an_incomplete_read() {
+    let known = wire_comment(HEAD, 1, Value::Null, Value::Null);
+    let restored = wire_comment(HEAD, 2, Value::Null, Value::Null);
+    let mut known_thread = wire_thread("KNOWN", "LINE", json!(1), &[known]);
+    let restored_thread = wire_thread("RESTORED", "LINE", json!(2), &[restored]);
+    let before = response(&[known_thread.clone(), Value::Null], None);
+    let before = parse_page(before.to_string().as_bytes()).unwrap().threads;
+    assert!(!before.complete);
+
+    let after = response(&[known_thread.clone(), restored_thread.clone()], None);
+    let after = parse_page(after.to_string().as_bytes()).unwrap().threads;
+    assert_eq!(
+        compare_threads(&before, &after),
+        ThreadChanges {
+            new_comments: 0,
+            updated: true,
+        }
+    );
+
+    known_thread["comments"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(wire_comment(
+            HEAD,
+            3,
+            Value::Null,
+            json!({"fullDatabaseId":"1"}),
+        ));
+    let after = response(&[known_thread, restored_thread], None);
+    let after = parse_page(after.to_string().as_bytes()).unwrap().threads;
+    assert_eq!(
+        compare_threads(&before, &after),
+        ThreadChanges {
+            new_comments: 1,
+            updated: true,
+        }
+    );
+}
+
+#[test]
+fn comparison_reports_restored_comments_in_unknown_threads_as_updated() {
+    let root = wire_comment(HEAD, 1, Value::Null, Value::Null);
+    let reply = wire_comment(HEAD, 2, Value::Null, json!({"fullDatabaseId":"1"}));
+    let partial = wire_thread("UNKNOWN", "LINE", json!(1), &[root.clone(), Value::Null]);
+    let complete = wire_thread("UNKNOWN", "LINE", json!(1), &[root, reply]);
+    let before = parse_page(response(&[partial], None).to_string().as_bytes())
+        .unwrap()
+        .threads;
+    let after = parse_page(response(&[complete], None).to_string().as_bytes())
+        .unwrap()
+        .threads;
+    assert!(!before.complete);
+    assert_eq!(before.threads[0].rootless, Rootless::Unknown);
+    assert!(after.complete);
+    assert_eq!(
+        compare_threads(&before, &after),
+        ThreadChanges {
+            new_comments: 0,
+            updated: true,
+        }
+    );
+}
+
+#[test]
+fn compares_comments_by_node_id_and_only_banners_visible_changes() {
+    let published = Comment {
+        id: "published".into(),
+        database_id: Some(10),
+        ..Comment::default()
+    };
+    let pending = Comment {
+        id: "pending".into(),
+        pending: true,
+        ..Comment::default()
+    };
+    let mut before = threads(vec![Thread {
+        id: "thread".into(),
+        comments: vec![published.clone(), pending.clone()],
+        ..Thread::default()
+    }]);
+    before.pending_review = true;
+    let unchanged = ThreadChanges::default();
+    let updated = ThreadChanges {
+        updated: true,
+        ..unchanged
+    };
+    let new = ThreadChanges {
+        new_comments: 1,
+        ..unchanged
+    };
+
+    let mut after = before.clone();
+    let thread = &mut after.threads[0];
+    thread.outdated = true;
+    thread.can_reply = true;
+    thread.anchor = Some(CommentAnchor {
+        path: "renamed.txt".into(),
+        start: None,
+        side: Side::Right,
+        end: 21,
+    });
+    thread.comments[0].edited = true;
+    thread.comments[0].can_edit = true;
+    thread.comments[0].can_delete = true;
+    thread.comments[0].database_id = None;
+    thread.comments[1].body = "Changed pending body".into();
+    thread.comments.push(Comment {
+        id: "extra pending".into(),
+        ..pending.clone()
+    });
+    thread.comments.reverse();
+    assert_eq!(compare_threads(&before, &after), unchanged);
+
+    let mut after = before.clone();
+    after.threads[0].comments.push(Comment {
+        id: "new reply".into(),
+        is_reply: true,
+        author: Some(before.viewer.clone()),
+        ..published.clone()
+    });
+    assert_eq!(compare_threads(&before, &after), new);
+    after.threads[0].truncated = true;
+    assert_eq!(compare_threads(&before, &after), unchanged);
+
+    let mut after = before.clone();
+    after.threads[0].comments[1].pending = false;
+    assert_eq!(compare_threads(&before, &after), new);
+
+    for edit in ["body", "minimized", "reason", "resolved", "pending review"] {
+        let mut after = before.clone();
+        let thread = &mut after.threads[0];
+        match edit {
+            "body" => thread.comments[0].body = "New body".into(),
+            "minimized" => thread.comments[0].minimized = true,
+            "reason" => thread.comments[0].minimized_reason = Some("spam".into()),
+            "resolved" => thread.resolved = true,
+            "pending review" => after.pending_review = false,
+            _ => unreachable!(),
+        }
+        assert_eq!(compare_threads(&before, &after), updated, "{edit}");
+    }
+    for removal in ["published", "pending", "thread"] {
+        let mut after = before.clone();
+        if removal == "thread" {
+            after.threads.clear();
+        } else {
+            after.threads[0]
+                .comments
+                .retain(|comment| comment.id != removal);
+        }
+        assert_eq!(compare_threads(&before, &after), updated, "{removal}");
+        after.complete = false;
+        assert_eq!(compare_threads(&before, &after), unchanged, "{removal}");
+        after.complete = true;
+        let mut truncated = before.clone();
+        truncated.threads[0].truncated = true;
+        assert_eq!(compare_threads(&truncated, &after), unchanged, "{removal}");
+    }
+}
+
+#[test]
+fn config_checks_comment_refresh_minutes() {
+    for input in ["", "[comments]"] {
+        assert_eq!(Config::parse(input).unwrap().comments.refresh_minutes, 3);
+    }
+    for minutes in [0, 12, 1440] {
+        let config = Config::parse(&format!("[comments]\nrefresh_minutes = {minutes}")).unwrap();
+        assert_eq!(config.comments.refresh_minutes, minutes);
+    }
+    for invalid in ["-1", "1441", "1.5", "\"3\""] {
+        assert!(Config::parse(&format!("[comments]\nrefresh_minutes = {invalid}")).is_err());
+    }
+}
 
 #[test]
 fn gh_posts_review_and_reply_bodies_only_on_stdin() {
@@ -417,8 +1012,18 @@ fn reads_graphql_pages_and_keeps_root_first() {
     );
     second["viewerCanResolve"] = json!(false);
     second["viewerCanUnresolve"] = json!(true);
-    let third = wire_thread("NO-LINE", "LINE", Value::Null, &[]);
-    let unknown = wire_thread("UNKNOWN", "NEW_SUBJECT_TYPE", json!(3), &[]);
+    let third = wire_thread(
+        "NO-LINE",
+        "LINE",
+        Value::Null,
+        &[wire_comment(&fixture.head, 9, Value::Null, Value::Null)],
+    );
+    let unknown = wire_thread(
+        "UNKNOWN",
+        "NEW_SUBJECT_TYPE",
+        json!(3),
+        &[wire_comment(&fixture.head, 10, Value::Null, Value::Null)],
+    );
     let cursor = "opaque==";
     let repeated_error = "Partial GitHub reply ghp_example_token";
     let mut first_page = response(&[first], Some(cursor));
@@ -1164,7 +1769,9 @@ fn thread(commit: &str, side: Side) -> Thread {
             diff_hunk: "@@ -1,2 +1,2 @@\n first\n-old\n+anchor\n\\ No newline at end of file"
                 .into(),
             reply_to: None,
+            ..Default::default()
         }],
+        ..Default::default()
     }
 }
 
@@ -1173,6 +1780,7 @@ fn threads(threads: Vec<Thread>) -> Threads {
         viewer: "viewer".into(),
         author: None,
         pending_review: false,
+        complete: true,
         threads,
     }
 }
