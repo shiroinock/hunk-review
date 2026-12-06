@@ -914,146 +914,161 @@ impl Review {
         // transient notice using its scroll geometry, without changing list row indices.
         let overlays = canvas(
             move |_, window, cx| {
-                let (scroll, width, pairs) = match &diff_view {
+                let build = |window: &mut gpui::Window, cx: &mut gpui::App| -> Vec<AnyElement> {
+                    let (scroll, width, pairs) = match &diff_view {
+                        DiffView::Unified(view, ..) => {
+                            let view = view.read(cx);
+                            (&view.scroll, view.number_width(), None)
+                        }
+                        DiffView::Split(view, ..) => {
+                            let view = view.read(cx);
+                            (&view.scroll, view.number_width(), Some(view.rows()))
+                        }
+                    };
+                    let (bounds, offset) = {
+                        let scroll = scroll.0.borrow();
+                        (scroll.base_handle.bounds(), scroll.base_handle.offset().y)
+                    };
+                    let top = (f32::from(-offset) / ROW).floor().max(0.0) as usize;
+                    let visible = (f32::from(bounds.size.height) / ROW).ceil() as usize + 1;
+                    let diff = diff_view.diff(cx);
+                    let count = pairs.map_or(diff.rows.len(), <[_]>::len);
+                    let y = |row| bounds.origin.y + offset + px(ROW * row as f32);
+                    let mut numbers = Vec::new();
+                    if let Some(numbers_by_row) = &historical {
+                        let blocks = diff_view.blocks().borrow();
+                        for i in top..top + visible {
+                            let (line, block) = blocks.line_at(i);
+                            if block || line >= count {
+                                continue;
+                            }
+                            let row = match pairs {
+                                Some(pairs) => pairs[line].left,
+                                None => Some(line),
+                            };
+                            let Some(row) = row else {
+                                continue;
+                            };
+                            let Some(number) = row
+                                .checked_sub(numbers_by_row.start)
+                                .and_then(|index| numbers_by_row.old.get(index))
+                                .copied()
+                                .flatten()
+                            else {
+                                continue;
+                            };
+                            let row = &diff.rows[row];
+                            let bg = match row.kind {
+                                Kind::Del => p.danger_soft,
+                                _ => p.surface_raised,
+                            };
+                            numbers.push((i, number, bg));
+                        }
+                    }
+                    let notice = notice.as_ref().and_then(|(hunk, id, message)| {
+                        diff.hunks.get(*hunk)?;
+                        let start = diff_view.hunk_display_row(*hunk, cx);
+                        let blocks = diff_view.blocks().borrow();
+                        let (line, _) = blocks.line_at(start);
+                        Some((blocks.display_row(line + 1), *id, message))
+                    });
+                    let mut elements = Vec::new();
+                    for (i, number, bg) in numbers {
+                        let mut cell = div()
+                            .id(("compare-old-number", i))
+                            .debug_selector(move || format!("compare-old-number-{number}"))
+                            .w(px(width))
+                            .h(px(ROW))
+                            .pr(px(NUMBER_GAP))
+                            .flex()
+                            .justify_end()
+                            .font(mono(weight::REGULAR))
+                            .text_size(px(text::MONO_MIN))
+                            .line_height(px(lievre_gpui::core::line::body(text::MONO_MIN)))
+                            .bg(hsla(bg))
+                            .text_color(hsla(p.info))
+                            .child(number.to_string())
+                            .into_any_element();
+                        cell.prepaint_as_root(
+                            point(bounds.origin.x + px(GUTTER + NUMBER_GAP), y(i)),
+                            size(
+                                AvailableSpace::Definite(px(width)),
+                                AvailableSpace::Definite(px(ROW)),
+                            ),
+                            window,
+                            cx,
+                        );
+                        elements.push(cell);
+                    }
+                    if let Some((row, id, message)) = notice {
+                        let left = px(GUTTER);
+                        let width = (bounds.size.width - left).max(px(0.0));
+                        let bottom = (bounds.size.height - px(ROW)).max(px(0.0));
+                        let position = (y(row) - bounds.origin.y).clamp(px(0.0), bottom);
+                        let blocks = diff_view.blocks().borrow();
+                        let origin = bounds.origin.y + position;
+                        let slot = blocks.slots.partition_point(|slot| y(slot.end) <= origin);
+                        let overlaps = blocks
+                            .slots
+                            .get(slot)
+                            .is_some_and(|slot| y(slot.start) < origin + px(ROW));
+                        let position = if overlaps {
+                            // Clamping at the viewport edge can move the notice back into a block.
+                            (top..(top + visible).min(blocks.display_row(count)))
+                                .filter(|&i| !blocks.line_at(i).1)
+                                .filter(|&i| (px(0.0)..=bottom).contains(&(y(i) - bounds.origin.y)))
+                                .min_by_key(|&i| i.abs_diff(row))
+                                .map(|i| y(i) - bounds.origin.y)
+                        } else {
+                            Some(position)
+                        };
+                        let Some(position) = position else {
+                            return elements;
+                        };
+                        let mut strip = div()
+                            .id(id)
+                            .debug_selector(move || id.into())
+                            .w(width)
+                            .h(px(ROW))
+                            .px(px(space::S2))
+                            .flex()
+                            .items_center()
+                            .bg(hsla(p.warning_soft))
+                            .text_color(hsla(p.warning))
+                            .text_size(px(text::SM))
+                            .child(div().truncate().child(message.clone()))
+                            .into_any_element();
+                        strip.prepaint_as_root(
+                            point(bounds.origin.x + left, bounds.origin.y + position),
+                            size(
+                                AvailableSpace::Definite(width),
+                                AvailableSpace::Definite(px(ROW)),
+                            ),
+                            window,
+                            cx,
+                        );
+                        elements.push(strip);
+                    }
+                    elements
+                };
+                // The list's bounds: the header row above the list is not part of them.
+                let list = match &diff_view {
                     DiffView::Unified(view, ..) => {
-                        let view = view.read(cx);
-                        (&view.scroll, view.number_width(), None)
+                        view.read(cx).scroll.0.borrow().base_handle.bounds()
                     }
                     DiffView::Split(view, ..) => {
-                        let view = view.read(cx);
-                        (&view.scroll, view.number_width(), Some(view.rows()))
+                        view.read(cx).scroll.0.borrow().base_handle.bounds()
                     }
                 };
-                let (bounds, offset) = {
-                    let scroll = scroll.0.borrow();
-                    (scroll.base_handle.bounds(), scroll.base_handle.offset().y)
-                };
-                let top = (f32::from(-offset) / ROW).floor().max(0.0) as usize;
-                let visible = (f32::from(bounds.size.height) / ROW).ceil() as usize + 1;
-                let diff = diff_view.diff(cx);
-                let count = pairs.map_or(diff.rows.len(), <[_]>::len);
-                let y = |row| bounds.origin.y + offset + px(ROW * row as f32);
-                let mut numbers = Vec::new();
-                if let Some(numbers_by_row) = &historical {
-                    let blocks = diff_view.blocks().borrow();
-                    for i in top..top + visible {
-                        let (line, block) = blocks.line_at(i);
-                        if block || line >= count {
-                            continue;
-                        }
-                        let row = match pairs {
-                            Some(pairs) => pairs[line].left,
-                            None => Some(line),
-                        };
-                        let Some(row) = row else {
-                            continue;
-                        };
-                        let Some(number) = row
-                            .checked_sub(numbers_by_row.start)
-                            .and_then(|index| numbers_by_row.old.get(index))
-                            .copied()
-                            .flatten()
-                        else {
-                            continue;
-                        };
-                        let row = &diff.rows[row];
-                        let bg = match row.kind {
-                            Kind::Del => p.danger_soft,
-                            _ => p.surface_raised,
-                        };
-                        numbers.push((i, number, bg));
-                    }
-                }
-                let notice = notice.as_ref().and_then(|(hunk, id, message)| {
-                    diff.hunks.get(*hunk)?;
-                    let start = diff_view.hunk_display_row(*hunk, cx);
-                    let blocks = diff_view.blocks().borrow();
-                    let (line, _) = blocks.line_at(start);
-                    Some((blocks.display_row(line + 1), *id, message))
-                });
-                let mut elements = Vec::new();
-                for (i, number, bg) in numbers {
-                    let mut cell = div()
-                        .id(("compare-old-number", i))
-                        .debug_selector(move || format!("compare-old-number-{number}"))
-                        .w(px(width))
-                        .h(px(ROW))
-                        .pr(px(NUMBER_GAP))
-                        .flex()
-                        .justify_end()
-                        .font(mono(weight::REGULAR))
-                        .text_size(px(text::MONO_MIN))
-                        .line_height(px(lievre_gpui::core::line::body(text::MONO_MIN)))
-                        .bg(hsla(bg))
-                        .text_color(hsla(p.info))
-                        .child(number.to_string())
-                        .into_any_element();
-                    cell.prepaint_as_root(
-                        point(bounds.origin.x + px(GUTTER + NUMBER_GAP), y(i)),
-                        size(
-                            AvailableSpace::Definite(px(width)),
-                            AvailableSpace::Definite(px(ROW)),
-                        ),
-                        window,
-                        cx,
-                    );
-                    elements.push(cell);
-                }
-                if let Some((row, id, message)) = notice {
-                    let left = px(GUTTER);
-                    let width = (bounds.size.width - left).max(px(0.0));
-                    let bottom = (bounds.size.height - px(ROW)).max(px(0.0));
-                    let position = (y(row) - bounds.origin.y).clamp(px(0.0), bottom);
-                    let blocks = diff_view.blocks().borrow();
-                    let origin = bounds.origin.y + position;
-                    let slot = blocks.slots.partition_point(|slot| y(slot.end) <= origin);
-                    let overlaps = blocks
-                        .slots
-                        .get(slot)
-                        .is_some_and(|slot| y(slot.start) < origin + px(ROW));
-                    let position = if overlaps {
-                        // Clamping at the viewport edge can move the notice back into a block.
-                        (top..(top + visible).min(blocks.display_row(count)))
-                            .filter(|&i| !blocks.line_at(i).1)
-                            .filter(|&i| (px(0.0)..=bottom).contains(&(y(i) - bounds.origin.y)))
-                            .min_by_key(|&i| i.abs_diff(row))
-                            .map(|i| y(i) - bounds.origin.y)
-                    } else {
-                        Some(position)
-                    };
-                    let Some(position) = position else {
-                        return elements;
-                    };
-                    let mut strip = div()
-                        .id(id)
-                        .debug_selector(move || id.into())
-                        .w(width)
-                        .h(px(ROW))
-                        .px(px(space::S2))
-                        .flex()
-                        .items_center()
-                        .bg(hsla(p.warning_soft))
-                        .text_color(hsla(p.warning))
-                        .text_size(px(text::SM))
-                        .child(div().truncate().child(message.clone()))
-                        .into_any_element();
-                    strip.prepaint_as_root(
-                        point(bounds.origin.x + left, bounds.origin.y + position),
-                        size(
-                            AvailableSpace::Definite(width),
-                            AvailableSpace::Definite(px(ROW)),
-                        ),
-                        window,
-                        cx,
-                    );
-                    elements.push(strip);
-                }
-                elements
+                (list, build(window, cx))
             },
-            |_, mut elements, window, cx| {
-                for element in &mut elements {
-                    element.paint(window, cx);
-                }
+            |_, (list, mut elements), window, cx| {
+                // A cell of a row scrolled half out of view must not paint over the header.
+                window.with_content_mask(Some(gpui::ContentMask { bounds: list }), |window| {
+                    for element in &mut elements {
+                        element.paint(window, cx);
+                    }
+                });
             },
         )
         .absolute()
