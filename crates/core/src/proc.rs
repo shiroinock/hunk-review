@@ -294,7 +294,9 @@ impl Runner {
                 .map_err(BeforeStart)
         };
         let stdin = if let Some(input) = &command.stdin {
-            let mut file = capture().map_err(BeforeStart)?;
+            let mut file = tempfile::tempfile()
+                .with_context(|| t("proc.input_temp"))
+                .map_err(BeforeStart)?;
             file.write_all(input)
                 .and_then(|()| file.rewind())
                 .with_context(|| t("proc.input_temp"))
