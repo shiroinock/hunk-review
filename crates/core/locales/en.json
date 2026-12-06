@@ -44,6 +44,7 @@
   "comments.back": "Back to timeline",
   "comments.buried": "buried",
   "comments.buried_open": "{count} buried · open",
+  "comments.busy": "Busy · try again in a moment",
   "comments.cache_busy": "Cache busy. Comment version could not be kept",
   "comments.changed_in": "{sha} {message} — changed these lines →",
   "comments.check_by_comparing": "Check by comparing",

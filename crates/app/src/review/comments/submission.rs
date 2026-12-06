@@ -332,6 +332,13 @@ impl Review {
             .clone()
             .filter(|head| head.info.head_ref_oid == scope.head)
         else {
+            // No head yet means it is still loading; a different head means a push.
+            let key = if self.head.is_some() {
+                "comments.head_moved"
+            } else {
+                "comments.busy"
+            };
+            self.transient_notice(key, cx);
             return;
         };
         let scope = SendScope {

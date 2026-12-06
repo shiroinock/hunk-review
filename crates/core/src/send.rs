@@ -291,7 +291,11 @@ fn execute(
                 }
             }
         }
-        drafts.save().map_err(Stopped::Save)?;
+        // The request is acknowledged: a transient write failure must not leave the
+        // sent draft in the file, where a reopened window would send it again.
+        if drafts.save().is_err() {
+            drafts.save().map_err(Stopped::Save)?;
+        }
     }
     Ok(())
 }

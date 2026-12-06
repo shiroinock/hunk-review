@@ -43,6 +43,7 @@
   "comments.back": "年表へ戻る",
   "comments.buried": "埋もれ",
   "comments.buried_open": "埋もれ {count} · 開く",
+  "comments.busy": "処理中です · しばらくしてからもう一度",
   "comments.cache_busy": "キャッシュ使用中。書いた版を残せなかった",
   "comments.changed_in": "{sha} {message} — この行が変わった →",
   "comments.check_by_comparing": "比べて確かめる",

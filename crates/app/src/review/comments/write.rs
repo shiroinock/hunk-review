@@ -106,6 +106,25 @@ impl Review {
         }
     }
 
+    /// Say why a key press or click did nothing, instead of ignoring it. It
+    /// never covers a result that must stay until the user acts on it (such as
+    /// "check GitHub before sending again"); only an earlier reason is replaced.
+    pub(in crate::review) fn transient_notice(
+        &mut self,
+        key: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        let writing = &mut self.comments.writing;
+        if writing
+            .notice
+            .as_ref()
+            .is_none_or(|notice| matches!(notice.0, "comments.busy" | "comments.head_moved"))
+        {
+            writing.notice = Some((key, None));
+            self.write_changed(cx);
+        }
+    }
+
     fn write_changed(&mut self, cx: &mut Context<Self>) {
         self.comments.block_revision += 1;
         cx.notify();
@@ -118,6 +137,7 @@ impl Review {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.comments.writing.send_task.is_some() && self.comments.writing.send.is_some() {
+            self.transient_notice("comments.busy", cx);
             return false;
         }
         let key = key.into();
@@ -299,11 +319,14 @@ impl Review {
         edit: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        if self.comments.writing.drafts.is_none()
-            || self.comments.writing.send_task.is_some()
+        if self.comments.writing.drafts.is_none() {
+            return;
+        }
+        if self.comments.writing.send_task.is_some()
             || self.reloading
             || self.pending_version.is_some()
         {
+            self.transient_notice("comments.busy", cx);
             return;
         }
         let key = match (&destination, &edit) {
@@ -376,14 +399,18 @@ impl Review {
 
     pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
         let writing = &self.comments.writing;
-        if writing.send_task.is_some()
-            || writing
-                .compose
-                .as_ref()
-                .is_some_and(|compose| compose.edit.as_deref() == Some(id))
+        if writing.send_task.is_some() {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        if writing
+            .compose
+            .as_ref()
+            .is_some_and(|compose| compose.edit.as_deref() == Some(id))
         {
             return;
         }
+        let writing = &self.comments.writing;
         if let Some(mut drafts) = writing.drafts.clone()
             && drafts.remove(id)
         {
