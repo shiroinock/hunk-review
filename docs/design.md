@@ -1083,6 +1083,8 @@ pub trait ReviewSink {
     // 段 5 の口に足す
     fn edit(&self, pr: &PrRef, comment: u64, body: &str) -> Result<(), SendError>;
     fn delete(&self, pr: &PrRef, comment: u64) -> Result<(), SendError>;
+    // 自分の PENDING のコメントに印を付けて返す(9b の 1 の 4)。`threads` は段 5 の形のまま
+    fn threads_with_pending(&self, pr: &PrRef) -> Result<Threads>;
     // 時刻での確かめ(9b の 5)。head(pulls/<番号>)とコメントのページは別々に成否を返す
     // (コメントのページの失敗で head の知らせを落とさないため)
     fn changed(&self, pr: &PrRef, etags: &Etags) -> Changed;
@@ -1101,12 +1103,18 @@ pub trait ReviewSink {
 まとまりごとに分ける。②a・②b・③ は同じファイル(`comments/section.rs`・`comments/write.rs`・`en.json`・`ja.json` など)を触るので、並べずに順に切る。順番は docs → ① → ②a → ②b → ③ → ④。
 
 - **docs**:この節と、段 5 の「段 5 で決めないこと」の書き換え、段の表の段 6 の行(この PR)。
-- **① core**:`comments.rs`(問い合わせに `id`・`viewerCanUpdate`・`viewerCanDelete`・`lastEditedAt`・`isMinimized`・`minimizedReason`・`isOutdated` を足す。`PENDING` のコメントに印を付けて返す形(既定は段 5 と同じく外す。9b の 8)。`ReviewSink` に `edit`・`delete`・`changed`・`head` を足す。304 の見分けとページごとの ETag。`threads()` と `resolve()` の時間切れ。`compare_threads`、根の無いスレッドの根の代わり(9b の 4)、`Threads::complete`・`Thread::truncated`・`Thread::rootless`。`complete` はページをまたいで AND で合わせる)、`config.rs`(`[comments] refresh_minutes`)。`Comment`・`Thread` に `#[derive(Default)]` を付け(いまの項目はどれも `Default` を持つ)、app の試験で構造体を直に組む所(`comments/blocks.rs`・`comments/section/tests.rs`)は `..Default::default()` を足すだけにする(① で触る app のファイルはこれだけ)。偽の gh で試す。`en.json`・`ja.json` には core の知らせ(`refresh_minutes` の範囲の外、ETag・304 の読みの失敗など)のキーだけを足し、画面の文言は ②a 以降で足す。画面と関わらないので、docs のマージのあとに始めてよい。
+- **① core**:`comments.rs`(問い合わせに `id`・`viewerCanUpdate`・`viewerCanDelete`・`lastEditedAt`・`isMinimized`・`minimizedReason`・`isOutdated` を足す。`PENDING` のコメントに印を付けて返す形(既定は段 5 と同じく外す。9b の 8)。`ReviewSink` に `edit`・`delete`・`changed`・`head`・`threads_with_pending` を足す。304 の見分けとページごとの ETag。`threads()` と `resolve()` の時間切れ。`compare_threads`、根の無いスレッドの根の代わり(9b の 4)、`Threads::complete`・`Thread::truncated`・`Thread::rootless`。`complete` はページをまたいで AND で合わせる)、`config.rs`(`[comments] refresh_minutes`)。`Comment`・`Thread` に `#[derive(Default)]` を付け(いまの項目はどれも `Default` を持つ)、app の試験で構造体を直に組む所(`comments/blocks.rs`・`comments/section/tests.rs`)は `..Default::default()` を足すだけにする(① で触る app のファイルはこれだけ)。偽の gh で試す。`en.json`・`ja.json` には core の知らせ(`refresh_minutes` の範囲の外、ETag・304 の読みの失敗など)のキーだけを足し、画面の文言は ②a 以降で足す。画面と関わらないので、docs のマージのあとに始めてよい。
 - **②a app:見せ方をそろえる**(① のマージのあとの main から切る):9b の 1(解決済みを一覧で開ける、`Outdated`、`Hidden`、`Pending`。core の `place` の数(`Placement` の解決済み・未解決)と、app の進みの数・解決の数(`comment_progress_label`・`update_placement_resolution_counts`)から、根が `PENDING` のスレッドを外す)と、返信の宛先の直し(9b の 4。`PENDING` でなく、`fullDatabaseId` があり、`replyTo` の無い最初のコメント。根の無いスレッドと、そういうコメントが無いスレッドは宛先無しで `Reply` を出さない)。app の `comments/section.rs` と一覧、`comments/write.rs` の `thread_root`、`comments/submission.rs` の送れる返信の宛先、`Rootless::Unknown` のときに前の判定と根の id を引き継ぐ app の控え、返信が断られたあとに `Reply` を出さない控え、`review/comments.rs`(印つきの形を受け取る。置き場所(`place_with_anchors`・`retain_commits`)も、描く所が引くのと同じ印つきの並びで作る(並びの位置で引き合うため)。`versions.rs` の年表の列は、年表のタスクが印を扱うまで、根が `PENDING` のスレッドと `PENDING` のコメントを数えず出さない)、`en.json`・`ja.json`。`--capture` で before/after を撮る。
 - **②b app:編集・削除**:9b の 2〜4。app の `comments/section.rs`(`Edit`・`Delete` のボタンと `Tab` の順、削除の 2 段、`edited`)、`comments/write.rs`(書く欄の行き先に、送ったコメントの編集を足す)、新しいファイル `comments/edit.rs`(PATCH・DELETE を背景で送り、失敗の帯を出し、読み直す)、`en.json`・`ja.json`。②a と同じファイルを触るので、②a のマージのあとの main から切る。
 - **③ app:自動の読み直し**:9b の 5〜7。app の `review/comments.rs`(読んだ結果を持っておく形と、帯から当てる流れ)、`review.rs`(窓の前後の切り替えの observe と時刻の task、帯の置き場、`r`)、`comments/resolve.rs`(読み直しとの重なり)、`comments/submission.rs`(段 5 の知らせの行との分け)、`comments/edit.rs`・`comments/write.rs`・`comments/section.rs`(`Edit` で開く前に持っている結果を当てる、送っているあいだ `Edit` を押せない、消えたコメントの欄を固定の面に移す)、`keys.rs`、`en.json`・`ja.json`。②b のマージのあとの main から切る。
 - **④ 確かめ**:段 5 の ④ と同じく、自分のリポジトリに確かめ用の draft の PR を立てて流す(外向きの操作なので、流す前に束ね役の OK を取る)。確かめること:自分のコメントと返信の日本語の本文での編集(GitHub の画面に出ること)、返信と、返信の無い根と、返信のある根の削除(根の消えたスレッドの見え方と、`Reply` が通るか)、ETag(変わっていなければ 304、コメントを足すと 200、GitHub の画面での `Resolve` と隠すで comments の ETag が変わらないこと)、自動の読み直し(GitHub の画面で足したコメントが 3 分以内か窓に戻ったときに帯で出て、`Reload` で書きかけとスクロールが保たれること)、隠したコメントと自分の `PENDING` のコメントの出方、`minimizedReason` の実際の値、REST のコメントの一覧に自分の `PENDING` が入るかと、GitHub の画面でレビューを送ったときに comments の ETag が変わるか(変わらなければ、`pulls/<番号>/reviews` も ETag の確かめに足す)。直しが要れば PR にする。
 - **終わりの条件**:自分のリポジトリの PR で、送った日本語のコメントの編集と削除がアプリから行え、GitHub の画面で足したコメントが帯で知らされ、`Reload` で書きかけを失わずに出ること。
+### 10. 実装で詰めること
+
+設計のレビューで出た細かい場合分けのうち、ここでは決めず、実装の PR でコードと試験に照らして決めるもの。
+
+- 自分の操作のあとの読み直しが失敗したとき、自分が送ったコメントを新しいコメントに数えない決め方(`createdAt` と手元の時計の比べはずれうる。POST の答えからコメントの id を取る案)(③)。
+- `reviewThreads` のページの cursor が位置で数えるなら、ページを読むあいだにスレッドが消えると次のページの先頭を取り逃がし、`complete` のまま欠ける。cursor の性質を確かめ、必要なら `totalCount` の変化で欠けとする(①。確かめは ④)。
 
 ## 10. nix(flake の案)
 
