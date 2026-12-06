@@ -753,12 +753,12 @@ closed = true      # false で、閉じた・マージした PR を理由には�
 ### 1. コメントの元と、付ける版
 
 - コメントは GitHub のレビューコメントのスレッド。読むのは `gh api graphql` の 1 本の問い合わせ(下の「読む」)で、スレッドごとに `path`・`diffSide`・`startDiffSide`・`originalLine`・`originalStartLine`・`isResolved`・`subjectType`・`viewerCanResolve`・`viewerCanUnresolve`、コメントごとに `fullDatabaseId`・`author.login`・`body`・`createdAt`・`originalCommit.oid`・`diffHunk`・`replyTo.fullDatabaseId`・`state` を取る(スレッドとコメントの `pageInfo` も)。id は `databaseId`(Int、32 ビット)でなく `fullDatabaseId`(BigInt。文字列で返る)を u64 に直して持つ(2^31 を超える id で壊れないように)。① ② の問い合わせは `databaseId` を読み、`state` を読んでいないので、③ で直す。
-- **書いた版**(コメントを描ける版)は、スレッドの最初のコメントの `originalCommit`(以下 C)と `originalLine`(・`originalStartLine`)で決める。消えず、push で動かないので、迷わない。`line`(GitHub がいまの head に写した行)と `isOutdated` は使わない。
+- **書いた版**(コメントを描ける版)は、スレッドの最初のコメントの `originalCommit`(以下 C)と `originalLine`(・`originalStartLine`)で決める。消えず、push で動かないので、迷わない。`line`(GitHub がいまの head に写した行)と `isOutdated` は使わない(段 6 で `isOutdated` を `Outdated` の札と、読み直しの比べに使う。9b の 1・7)。
   - `RIGHT` のスレッドは、C のファイルの行。
   - `LEFT` のスレッドは、C の merge-base(PR の base との)のファイルの行(GitHub の `LEFT` は、その版の差分の旧側を指すため)。merge-base(C) は読むたびにいまの base から求めるので、base を付け替えると版がずれうる。ずれて blob が合わなければ `buried`(断面は blob の比べか fallback)になる。GitHub の画面で 1 コミットを選んで付けた `LEFT` のコメントが merge-base(C) でなく parent(C) を指すかは ④ で確かめる。base の付け替え(base の枝が squash・rebase でマージされて自動で付け替わったとき)では、欄の merge-base(T) も同じく動くので blob が合っても付け替える前の版とは限らない。根の `diffHunk` の旧側と行の中身を比べて合わなければ `buried` にする直しを、`LEFT` のスレッドすべてに ③ か後の段で入れる。
   - 以下、この「書いた版のファイル」を**アンカーの版**と呼ぶ(`RIGHT` は C、`LEFT` は merge-base(C))。
 - **名前を変えたファイル**:スレッドの `path` は C の側の名前。merge-base(C)..C で名前を変えたファイルの `LEFT` のスレッドは、merge-base(C) に `path` が無いので、段 5 では追わず `buried`(断面は fallback)にする(旧側の名前に引き直すのは後の段)。断面(9 の 4)で C..T のコミットをたどるときは、`-M` の組の名前の変更を追う(中身も変えたコミットは、その差分でアンカーの範囲を写し、範囲に重なれば挟む)。断面の右は、追った先の path の T の全文(`Since` がその path を返す。追えないとき・T が C の子孫でないときは元の path)。`FILE` のスレッドも `-M` の名前の変更を追い、追った path を触ったコミットを挟む。描けるか(9 の 2)の blob の比べは同じ `path` でだけ行うので、C のあとで名前を変えたファイルのスレッドは `buried` になる。
-- 返信(`replyTo` のあるコメント)はスレッドの最初のコメントに付く。返信も同じスレッドの中に時刻の順に描く。
+- 返信(`replyTo` のあるコメント)はスレッドの最初のコメントに付く。返信も同じスレッドの中に時刻の順に描く。(段 6 で、根の無いスレッドの根の代わりと返信の宛先の決まりを足す。9b の 4)
 - ファイルに付けたコメント(`subjectType` が `FILE`)は行を持たない。年表と一覧には出し、差分の行の段には描かない。一覧か年表から押すと、描けるときはそのファイルを開いて差分の下の面にスレッドを出し、`buried` なら断面を開く(9 の 4「描く」)。
 
 ### 2. 描けるか(`buried`)
@@ -817,7 +817,7 @@ closed = true      # false で、閉じた・マージした PR を理由には�
   - 送る直前に、PR の `headRefOid` と `reviews(states: PENDING)` を読み直す。`PENDING` のレビューができていれば何も送らず帯 `Pending review on GitHub` を出す(返信を先に送るので、読んだあとに GitHub の画面で始めたレビューに吸い込まれないように)。head が読み込んだときから動いていたら、`Approve`・`Request changes` では何も送らず帯 `New commits were pushed · reload` を出す(読み込み直してから選び直す)。`Comment` では、読み直した head が読み込んだときの head の子孫なら送り(各レビューは書いた T に付くので、付け先は変わらない)、子孫でない(force-push で T が外れうる)なら何も送らず同じ帯を出す。本文だけのレビューの `commit_id` は、送る直前に読み直した head。
   - 送る順は、返信(2)を先に、レビュー(1)を古い T から、まとめの本文を載せるレビューを最後にする。
   1. 新しいコメントを、`commit_id`(T)ごとに 1 つのレビューにまとめて送る:`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/reviews --input -`。本文(`commit_id`・`event`・`body`・`comments`)は標準入力で渡し、引数に載せない。`event` を必ず入れる(省くとレビューは `PENDING` のまま残り、届かない)。`COMMENT` のレビューを古い T から送り、選んだのが `Approve`(`APPROVE`)・`Request changes`(`REQUEST_CHANGES`)なら、最後に head の T のレビューをその `event` とまとめの本文で送る(head の下書きが無ければ `comments` は空)。`Comment` を選んだときは、まとめの本文を最後の(head に近い)レビューの `body` に入れる。送れるコメントの下書きが無い(返信だけか 0 件か `Gone` だけの)ときにまとめが空でなければ、head に `comments` が空の `COMMENT` のレビューを作って本文を載せる。途中のレビューか返信が失敗したら、そこで止め、残り(`Approve`・`Request changes` のレビューを含む)は送らない(送れていないコメントを残したまま承認しない。二重送りの説明とも揃う)。まとめの本文は下書きのファイル(`review`)に持ち、まとめを載せたレビューが通った直後に消す(失敗しても書き直さずに済み、通ったまとめを二重に送らない)。種類は残さず、次の `Send` でもいつも `Comment` から選び直す(承認を知らずに出さないため)。何も送らずに止めたとき(送る直前の確かめ)は `review` を書かない。古い T の `COMMENT` のレビューは `body` が空で `comments` だけを持つ。`Comment` でまとめが空なら、最後のものを含めてどのレビューも `body` が空になる。GitHub が空の `body` の `COMMENT` を受けることは ④ で確かめた(受けなかったときの逃げ道は定数と切り替えだけ残す。逃げ道では、まとめは最後のレビューにだけ載せ、`body` が空になるレビュー(まとめが空なら最後のものも)には決まった短い本文 `Comments on {sha}` を入れる。GitHub に送る文なので訳さず英語で固定する)。
-  2. 返信は 1 件ずつ(レビューより先に送る):`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/comments/<最初のコメントの fullDatabaseId>/replies --input -`(本文は `{"body": …}` を標準入力で)。
+  2. 返信は 1 件ずつ(レビューより先に送る):`gh api --hostname <host> -X POST repos/<owner>/<repo>/pulls/<番号>/comments/<最初のコメントの fullDatabaseId>/replies --input -`(本文は `{"body": …}` を標準入力で)。(宛先は段 6 で「`PENDING` でなく `fullDatabaseId` のある、返信でない最初のコメント」に替える。9b の 4)
   3. 送れたものから下書きのファイルから消す(レビュー 1 つ・返信 1 件ごとに、送れた直後に消して書き戻す)。失敗したものは残し、帯 `Send failed` を出し、伏せ字を通したエラーの文を標準エラーに出す。送れたかどうかが分からない失敗(時間切れなど)も残すので、もう一度送ると二重になりうる。失敗のあとも、送れていたかを画面で確かめられるようコメントを読み直す。その旨は README に書く。
   4. 1 が 422 で断られたら、`reviews(states: PENDING)` を読み直し、あれば帯 `Pending review on GitHub`(GitHub の画面で送るか消してもらう)、無ければ `Send failed` と断られたレビューの T(`Reviews {sha}`)を出す(下書きの行が差分の外になった、など)。送る前に下書きを merge-base(T)..T の hunk に当て直し、外れたものを `{count} can't be sent` に回すかは ③ で詰める。ほかに ③ で詰めるもの:最初の読みが終わるまで `Send` を押せなくするか、`Comment` で head が動いたときの子孫の確かめ方(clone に無い head を fetch するか compare の API か、確かめの失敗の扱い)、`Discard?` の対象(書きかけのまま `Send`、確かめの段のまとめ)とまとめの欄の `⌘Enter`、`Tab` で別の hunk の溝に渡ったらその hunk をいまの hunk にするか、`LEFT` の下書きに merge-base を控えて base の付け替えで当て直すか、`Discard?` の対象に窓を閉じる・断面を開く・`Compare from` を替えるを足すか、`Send` と確かめの段にキーで届く道、`APPROVE`・`REQUEST_CHANGES` を送る直前にも `headRefOid` を読み直すか、`Comments on {sha}` をコードの定数に置き(en.json・ja.json に入れない)短い sha にするか、`submit`・`reply` の失敗の種類(断られた・送れたか分からない・ほか)、行の無い `Gone` の T の下書きは一覧と確かめの段だけに出すこと、年表に無い C が読み込んだときの head の子孫(開いたあとに push されたコミット)なら外れたと扱わず `New commits were pushed · reload` を出すこと、`viewerCanReply` を読んで `Reply` を出し分けるか、側の違う範囲(`LEFT` a → `RIGHT` b)で a > b を GitHub が受けるか(④ で確かめた。差分の並びで前向きなら受け、逆向きは断られる)、削除だけの hunk で `+` も `a` と同じく消した行に開くか、下書きを年表の行の数と `Threads (N)` に数えるか、下書きの JSON に `kind` の札を足すか、`fullDatabaseId` の無い GitHub Enterprise Server で `databaseId` に戻す道、名前を変えたファイルの `LEFT` は `Can't comment here` にするか(読む側が merge-base(C)..C の名前の変更を追えるようになるまで。送った直後に `buried` になるため)。
   5. 送ったあとは、コメントを読み直す(下の「読む」)。
@@ -833,8 +833,8 @@ closed = true      # false で、閉じた・マージした PR を理由には�
 ### 7. 読む
 
 - `gh api --hostname <host> graphql -f query=… -f owner=… -f name=… -F number=… -f cursor=…` で、`repository.pullRequest.reviewThreads(first: 50, after: $cursor)` をページごとに読む(最初のページは `cursor` を渡さない。`$cursor: String` は null を許す。owner・name・cursor は `-f` で文字列のまま渡す。`-F` は値を数や真偽に変えるので、`2048` や `true` という名前のリポジトリで断られる)。PR の `author.login` も同じ問い合わせで取る(自分の PR の見分け)。スレッドの中のコメントは `comments(first: 100)` まで(100 を超えるスレッドは先頭の 100 件だけ出し、標準エラーに出す)。`viewer.login` も同じ問い合わせで取る(自分のコメントの見分け)。
-- `reviewThreads` には、閲覧者自身の送っていない(`PENDING` のレビューの)コメントも入る。コメントの `state` が `PENDING` のものは送り済みと分け、年表・一覧・数・`Resolve` に出さない。根が `PENDING` のスレッドはまるごと外す(返信だけが `PENDING` なら、その返信だけを外す)。コメントの無い `PENDING` のレビュー(GitHub の画面で始めてコメントを消したもの)は `reviewThreads` に出ないので、同じ問い合わせで `pullRequest.reviews(states: PENDING, first: 1)`(閲覧者自身のものだけが返る)も読む。どちらかがあれば帯 `Pending review on GitHub` を出す(送る前から知らせ、`Send` を止める)。① ② の問い合わせにはまだ `state`・`reviews(states: PENDING)`・PR の `author.login` が無いので、③ で足す。
-- 読む時:PR を開いたとき・読み込み直したとき・送ったあと・`Resolve` のあと。背景のスレッドで読み、画面を止めない。失敗したら、帯 `Comments unavailable` を出してコメントなしで進む(読み直しの失敗では、前に読んだスレッドを保つ)(印や差分は使える)。
+- `reviewThreads` には、閲覧者自身の送っていない(`PENDING` のレビューの)コメントも入る。コメントの `state` が `PENDING` のものは送り済みと分け、年表・一覧・数・`Resolve` に出さない。根が `PENDING` のスレッドはまるごと外す(返信だけが `PENDING` なら、その返信だけを外す)。コメントの無い `PENDING` のレビュー(GitHub の画面で始めてコメントを消したもの)は `reviewThreads` に出ないので、同じ問い合わせで `pullRequest.reviews(states: PENDING, first: 1)`(閲覧者自身のものだけが返る)も読む。どちらかがあれば帯 `Pending review on GitHub` を出す(送る前から知らせ、`Send` を止める)。① ② の問い合わせにはまだ `state`・`reviews(states: PENDING)`・PR の `author.login` が無いので、③ で足す。(段 6 で、自分の `PENDING` のコメントも `Pending` の札で出す形に替える。9b の 1)
+- 読む時:PR を開いたとき・読み込み直したとき・送ったあと・`Resolve` のあと(段 6 で編集・削除のあと(9b の 3・4)と自動の読み直し(9b の 5〜7)を足す)。背景のスレッドで読み、画面を止めない。失敗したら、帯 `Comments unavailable` を出してコメントなしで進む(読み直しの失敗では、前に読んだスレッドを保つ)(印や差分は使える)。
 - アプリは読んだコメントを保存しない(毎回読む)。下書きだけを保存する。
 
 ### 8. 下書きの保存
@@ -881,7 +881,7 @@ pub struct Thread {
     pub resolved: bool,
     pub can_resolve: bool,        // viewerCanResolve
     pub can_unresolve: bool,      // viewerCanUnresolve
-    pub comments: Vec<Comment>,   // 最初が根、あとは返信(時刻の順)
+    pub comments: Vec<Comment>,   // 最初が根、あとは返信(時刻の順)。段 6 で根の代わりと PENDING を足す(9b の 1・4)
 }
 pub trait ReviewSink {
     fn threads(&self, pr: &PrRef) -> anyhow::Result<Threads>; // viewer と Vec<Thread>(PR の author と自分の PENDING の有無は ③ で足す)
@@ -919,9 +919,9 @@ lievre の GPUI 版に足して、hunk-review の固定(`rev`)を上げる。
 
 ### 12. 段 5 で決めないこと
 
-- 送ったコメントの編集・削除(GitHub の画面で行う)。
+- 送ったコメントの編集・削除(段 6。「9b」)。
 - 絵文字の反応、提案(` ```suggestion `)の当て方。本文は字のまま送り、描くときは MarkdownText の範囲で出す。
-- コメントの通知や、他の人の新しいコメントを自動で読み直すこと(読み直すのは開く・再読込・送ったあと・`Resolve` のあと)。
+- コメントの通知(段 6 でも入れない)。他の人の新しいコメントを自動で読み直すことは段 6(「9b」)。
 
 ### 段 5 の PR の分け方
 
@@ -933,6 +933,178 @@ lievre の GPUI 版に足して、hunk-review の固定(`rev`)を上げる。
 - **② app:見せる**:年表のコメント列・`Threads` の群・差分の中のスレッド(L13)・`buried` のピル・書いた版 → T の断面と fallback・`Resolve`(core の `ReviewSink::resolve` を含む)・`o`。lievre の固定の上げもここ。`--capture` で before/after。
 - **③ core+app:書いて送る**:`drafts.rs`(下書きの保存)と閉じた PR の掃除の候補に下書きのファイルを足す(`cleanup.rs`)、`ReviewSink` の送る・返信の gh の呼び出しと、問い合わせの `databaseId` → `fullDatabaseId`(`replyTo` も)・`state`・`reviews(states: PENDING)`・PR の `author.login` と、送る前の `headRefOid` の読み直し(core)、`+`・`a`・選択の範囲・Textarea・`Draft N`・`Send`(`Comment`・`Approve`・`Request changes` の切り替えとまとめの本文)・`Reply`・`Tab` の渡り(app)。② と同じ app のファイルを触るので、② のマージのあとの main から切る。
 - **④ 確かめ**:自分のリポジトリの PR に、日本語のコメントを送り、`Resolve` まで流す(外向きの操作なので、流す前に束ね役の OK を取る)。`Approve`・`Request changes` は自分の PR では GitHub が受けないので、自分の PR では押せないことを確かめ、本物に流すのは別のアカウントの PR を使えるときだけ(これも流す前に OK を取る)。直しが要れば PR にする。
+
+## 9b. コメントの編集・削除と読み直し(段 6)
+
+段 5 で決めないこととした、送ったコメントの編集・削除と、他の人の新しいコメントの読み直しを入れる。あわせて、コメントの見える・見えないを GitHub の扱いにそろえる。ユーザーの決め(2026-12-06)に沿う。suggestion(` ```suggestion `)の取り込みは段 6 に入れない。
+
+**ユーザーの答え(2026-12-06)**
+
+- コメントの見える・見えないは、基本的に GitHub と同じにする:解決済みのスレッドは畳む(開けば読める)、行が変わったコメントは印を付けて残す、隠された(minimize)コメントは理由を出して畳む、送っていない(`PENDING` の)レビューは書いた本人にだけ見せる、削除したものは出さない。
+- 編集・削除を出すかは GitHub と同じく `viewerCanUpdate`・`viewerCanDelete` で決める(管理者は他の人のコメントも編集・削除できる)。
+- 返信のある根のコメントも消せる(GitHub と同じ)。
+- 読み直しの既定は 3 分おき。窓が後ろにあるあいだは止める。head の動きの知らせも入れる。帯が出ているときだけ `r` で `Reload` を押せる。
+
+**画面の決め(ユーザー確定 2026-12-07)**
+
+モックの「Stage 6」の段 4 枚(Stage6States・Stage6Edit・Stage6Delete・Stage6Refresh。段 4b と同じモックの artifact)をそのまま採る。
+
+- 編集・削除の口:見出し `<login> · 時刻` の右に、リンクの見た目の小さい `Edit`・`Delete`(`Delete` は危険色)(Stage6States。9b の 2)。
+- 見せ方:`edited`、GitHub と同じ `Outdated` の札、`Hidden · <理由> · <書いた人>` の 1 行に畳んで `Show` で開く、自分の送っていないコメントは薄く `Pending` の札(Stage6States。9b の 1)。
+- 編集:本文の位置で Textarea に替わる(Stage6Edit。9b の 3)。
+- 削除:そのコメントの直下に確かめの段が開く(Stage6Delete。9b の 4)。
+- 読み直しの帯:ヘッダーの下。新しいコメントと push の 2 本を縦に並べ、`Reload` 1 回で両方当てる(Stage6Refresh。9b の 7)。
+- `Outdated` の語は GitHub と同じく head 基準(`isOutdated`)に使う。段 4b の年表の決めとも揃っている。
+
+### 1. 見せ方を GitHub にそろえる
+
+一覧(`Hunks at <T>` の `Threads (N)` の群)とスレッドの段だけを対象にする。年表のコメント列は、段 4b の年表のタスクが同じ方針で扱う。
+
+1. **解決済み**:スレッドの段は段 5 のとおり 1 行に畳み、押すと開く。一覧の `N resolved · hidden` を押すと、解決済みのスレッドを、解決していないものの下に薄く並べる(もう一度押すと畳む。開いた並びの行も押せば、その行へ送るか断面を開く)。
+2. **`Outdated`**:`isOutdated`(GitHub がいまの head に写したとき、行が変わったか)を読み、一覧の行とスレッドの段の見出しに `Outdated` の札を付ける(GitHub と同じ語と意味)。印は head が基準で、表示中の T にかかわらず同じ。段 5 の `buried`(表示中の欄に描けるか)と断面の `Lines changed`・`Untouched` はそのまま残す(T ごとの描ける・描けないは、GitHub に無い年表のために要る)。
+3. **隠されたコメント**:`isMinimized`・`minimizedReason` を読む。スレッドの段では、そのコメントを 1 行に畳み(`Hidden · {reason} · {login}` と `Show`。`Show` で開く。`minimizedReason` が null なら `Hidden · {login}`)、一覧の行は根が隠されていれば同じ印を付ける。理由は GitHub の値(`spam`・`abuse`・`off-topic`・`outdated`・`duplicate`・`resolved`)ごとにキーを持ち、大文字・小文字と `_`・`-` の違いを見ずに当てる(`OFF_TOPIC` も `off-topic` に当てる)。知らない値はそのまま出す。実際に返る値は ④ で確かめる。
+4. **送っていない(`PENDING`)のコメント**:段 5 は自分の `PENDING` のコメントをまるごと外していたが、これを外さず、`Pending` の札を付けて薄く出す。`Reply`・`Resolve`・`Edit`・`Delete` は出さない(GitHub の画面で送るか消す)。進みの数(`{resolved}/{n} thread(s) resolved`)・`Threads (N)`・`buried` の数・スレッドの返信の数(`+N`)には数えない(根が `PENDING` で描けないスレッドは、ピル `N buried · open` には数えないが、`o` では巡る)。スレッドごとの項目(最初の行の頭、書いた人、時刻、`diffHunk`、断面の比べ)は、根(根の無いスレッドでは根の代わり)から取る。そのために ① で `parse_page` が根か根の代わりを並びの先頭に置く(`PENDING` の返信が根より古くても先頭にしない)。根が `PENDING` のスレッドも、同じ印で出す(描ける場所の決め方は送り済みのスレッドと同じ)。帯 `Pending review on GitHub` と `Send` を止める決まりは段 5 のまま。`reviewThreads` は閲覧者自身の `PENDING` しか返さないので、他の人の `PENDING` は出ない(GitHub と同じ)。
+5. **削除したもの**:GitHub の API が返さないので出さない(段 5 と同じ)。消されたコメントに宛てた返信の下書きは、段 5 の「行き場の無い返信」として送れない一覧に回る。
+6. 段 6 で直さない差(記録だけ):1 つのスレッドの 101 件目より後のコメントは出さない(段 5 のまま。標準エラーに出す)。リアクションは出さない。レビューのまとめの本文は出さない(下の 2)。
+
+### 2. 編集・削除の範囲と口
+
+- 対象は行のコメントと返信(`PullRequestReviewComment`)だけ。レビューのまとめの本文(reviews の `body`)は、アプリが画面に出していないので、段 6 では編集しない(GitHub の画面で行う)。
+- 口を出すかは、コメントごとの `viewerCanUpdate`(`Edit`)・`viewerCanDelete`(`Delete`)で決める(GitHub と同じ。管理者なら他の人のコメントにも出る)。`PENDING` のコメントと、数の id(`fullDatabaseId`)が取れなかったコメントには出さない(REST の PATCH・DELETE に id が要るため)。
+- 置き場(Stage6States):スレッドの段の、コメントの見出し(`<login> · 時刻`)の右に、リンクの見た目の小さい `Edit`・`Delete`(`Delete` は危険色)をいつも出す。マウスを重ねたときだけ出す形にはしない(キーボードと読み上げのため)。メニュー(`…`)にもまとめない(lievre にメニューの部品が無い)。
+- キー:専用のキーは置かない(コメントにはキャレットが無い)。段 5 の `Tab` の渡りに `Edit`・`Delete` を入れ、`Enter` で押す。
+- 編集したコメントは、時刻の横に `edited` を出す(`lastEditedAt` が入っているとき)。
+
+### 3. 編集:その場で送る
+
+- 下書きを通さず、その場で送る(編集はレビューを作らないので、まとめて送る理由が無い。GitHub の画面もその場で送る)。`Send` の確かめは挟まない。
+- 書く欄(Stage6Edit):そのコメントの本文の位置が、本文を入れた Textarea(下書きの `Edit` と同じ部品)に替わる。見出しに `· Editing` を足す。欄の下に `Saved straight to GitHub. Not a draft.` と、`Cancel`(`Esc`)・`Save`(`⌘Enter`。linux は `Ctrl+Enter`)。変えたまま `Esc` を押すか、別の欄を開く・T を替える・再読込するときは、段 5 の `Discard?` の代わりに `Discard changes?`(`Keep editing`・`Discard`)を出す。もう一度の `Esc` は `Keep editing`(段 5 の下書きの欄の `Discard?` ではもう一度の `Esc` で捨てるが、編集の欄は GitHub の本文を書き換える欄なので、`Esc` の重ね押しで書きかけを捨てない側にわざと寄せる)。変えたかは、行の終わり(`\r\n`・`\n`)の違いを見ずに比べる(`Save` で送る本文は欄の字のまま)。
+- 段 5 の書く欄の決まりをそのまま当てる:書く欄は 1 つの窓に 1 つだけ。書きかけがあるあいだに別の欄を開く・T を替える・再読込するなどのときは確かめを挟む(編集の欄では `Discard changes?`)。変えていなければ `Cancel` で確かめずに閉じる。
+- 送る:`gh api --hostname <host> -X PATCH repos/<owner>/<repo>/pulls/comments/<fullDatabaseId> --input -`(本文 `{"body": …}` は標準入力で)。送っているあいだは `Save` も `Cancel` も押せず、別の欄も開けない(失敗の帯と書きかけを、その欄に残すため)。
+- 通ったら欄を閉じ、コメントを読み直す(読み直しが通るまでは、送った本文をその場に出す。読み直しが失敗しても前の本文に戻さず、次に通った読みで置き換える)。
+- 失敗したら欄の下に帯 `Edit failed`(理由と `Retry`)を出し、欄と書きかけを残す(`Retry` か `Save` でもう一度送れる)。ただし、時間切れなどで通ったか分からないとき(4xx で断られたときは除く)、読み直しでそのコメントの本文が送った本文と同じ(行の終わりの違いは見ない)なら、通ったものと扱って欄を閉じる。断られた(4xx)ときも、時間切れなどで通ったか分からないときも、コメントを読み直す(`Resolve` と同じ)。同じ本文を 2 回送っても、新しいコメントが増えることは無い(ただし、そのあいだに他で編集されていれば上書きする。下の決まりのとおり)。
+- 編集しているコメントが、他の窓や GitHub の画面で消されていたら、欄は残し、`Save` が断られた(404)ときに `Edit failed` を出す。GitHub の PATCH には先に読んだ版との突き合わせが無いので、他で編集されていても上書きする。
+
+### 4. 削除:その場で 2 段に確かめる
+
+- 確かめ(Stage6Delete):`Delete` を押すと、そのコメントの直下に確かめの段が開く。確かめの文と `This can't be undone.`、`Cancel`(`Esc`)・`Delete`(危険色)。フォーカスは `Cancel` に移る(`Enter` を 2 度押しただけで消さないため。確かめの `Delete` に最初からフォーカスを置かない)。確かめの文は、自分のコメントなら `Delete comment?`、他の人のコメント(管理者のとき)なら `Delete {login}'s comment?`(取り消せず、他の人の記録を消すことになるので、誰のものかを出す)。自分のものかは `author.login` と `viewer.login` を大文字・小文字を見ずに比べる。`author` が無いか `ghost`(消されたアカウント。大文字・小文字を見ない)のときは、名前の代わりに `Delete another user's comment?`(自分のものでないことは出す)。`Esc` で確かめをやめる(確かめの段が開いているあいだの `Esc` は、画面の `Escape` には渡さない)。
+- 送る:`gh api --hostname <host> -X DELETE repos/<owner>/<repo>/pulls/comments/<fullDatabaseId>`。通ったらコメントを読み直す。
+- 失敗したら読み直し、読み直しでそのコメントが無ければ通ったものと扱って帯を出さない(読み直しが欠けなく通った(`Threads::complete`。9b の 8)ときだけ。欠けのある読みでは「無い」と決めない)(通ったか分からない失敗や、もう消えていた 404 のとき)。読み直しにまだあるか、読み直しが失敗したら、同じ確かめの段に `Delete failed` を出す(GitHub は書き込み権の無いトークンにも 404 を返すので、404 だけで通ったと決めない)。
+- 返信のある根のコメントも消せる(GitHub と同じ)。根の無いスレッド(返信だけが返る。このスレッドに null のコメントの節が無いときだけ判定し、あれば `Thread::rootless` を None にして、app が前の判定を引き継ぐ。id の取れたコメントのうち、`replyTo` が入っていて(null でない。① で `replyTo` の有無を、id が数に直せたかと別に持つ)、それが読んだどのコメントの id にも無いものがあるか、`replyTo` の無いコメントが 2 つ以上あるスレッド。根を消したあとに返信の `replyTo` が残るか null になるかは ④ で確かめる)は、残ったうちの `PENDING` でない一番古いコメントを根の代わりにし(残りが全部 `PENDING` のときだけ、根が `PENDING` のスレッドとして扱う)、書いた版(C)・アンカー・年表の点はそのコメントから取る(返信も同じ位置と `originalCommit` を持つ)。消えた根に宛てた返信の下書きは、段 5 の「行き場の無い返信」として送れない一覧に回す(付け替えない)。消したあとのスレッドの見え方と、残った返信に宛てた返信が通るかは ④ で確かめる。返信の宛先は、スレッドのうち `PENDING` でなく `fullDatabaseId` のある最初のコメントで、返信でないもの(`replyTo` が無い)にする(REST の replies は返信への返信を受けない)(段 5 は最初のコメントだった。`PENDING` を出すようになると、それが自分の送っていない返信になりうる)。そういうコメントが無いか、スレッドが根の無いスレッドなら `Reply` を出さない。返信が 1 つだけ残り、その `replyTo` が null になったスレッドは、ふつうの根と見分けられない。そのスレッドへの返信が断られた(404・422)ら、読み直しで宛先のコメントが無くなったか返信になったと確かめられたときだけ、その窓のあいだはそのスレッドの `Reply` を出さず、下書きは送れない一覧に回す。確かめられなければ、段 5 のとおり下書きを残して `Send failed` を出す(根の無いスレッドでは、`replyTo` が null になった返信があっても宛先にしない。残った返信への返信が通ると ④ で分かれば、後の段で宛先を足す)。
+- 書く欄の決まりとの関係:削除の確かめは書く欄ではないので、`Discard?` の対象にしない。編集の欄を開いているコメントには `Delete` を出さず、削除の確かめを開いているコメントには `Edit` を出さない。
+
+### 5. 読み直し:見分け方
+
+段 5 の読みは GraphQL で、ETag(`If-None-Match`)は REST の GET にしか効かない。そこで 2 つの層に分ける。
+
+- **時刻での確かめ**:REST の `GET repos/<owner>/<repo>/pulls/<番号>`(head の動き)と `GET repos/<owner>/<repo>/pulls/<番号>/comments?per_page=100&page=<k>`(知っているページと、その次の 1 ページ)を、ページごとに前に受けた ETag を付けて読む(`gh api --hostname <host> -i -H 'If-None-Match: <etag>' …`)。GraphQL の読み(段 5 の読みを背景で 1 回)を流すのは、知っているページのどれかが 200 か、のぞくページが中身のある 200 のときと、5 回に 1 回の決まった読み(下)のときだけ。読んだ結果は、いま画面に出ている結果と比べる(下の 7)。それ以外(コメントのページが全部 304)は何もしない。
+  - gh は 304 を、終わりのコード 1 と標準エラー `gh: HTTP 304` で返す(読むだけの gh で確かめた)。`-i` の出力の最初の行の状態の数(例:`HTTP/2.0 304 Not Modified`。`HTTP/1.1` などの版の違いは見ない)で 304 と見分け、ほかの失敗と混ぜない。ETag は `-i` の出力の `Etag:` の行から取る。
+  - ETag は窓の中のメモリにだけ持ち、保存しない(開き直したら最初は 200 で読む)。304 は GitHub のレート制限に数えられない。
+  - REST の 200 のうち GraphQL の読みを呼ぶのはコメントのページの 200 だけで、`pulls/<番号>` の 200(PR のほかの項目やリポジトリの数でも変わる)は head を控え直すだけにする(5 回に 1 回の決まった読みは別。下)。
+  - 持っている結果を捨てたとき(下の 7)と、`Comments unavailable` を出しているあいだは、コメントのページの ETag を捨てる(知っているページの数は捨てない)(次の回は 200 を受けて GraphQL で読む。304 のまま変化を取り逃がさないため)。
+  - 200 で受けた新しい ETag は、すぐ控えを替えず、それが呼んだ GraphQL の読みが欠けなく(`complete`)通ってから替える。欠けのある読みでは控えを替えない(次の回も 200 を受けて読み直す)。読みが失敗・時間切れなら新しい ETag は捨て、次の回も前の ETag で 200 を受けて読み直す(新しい ETag だけ控えると、次から 304 になり、変化を知らせないままになるため)。
+  - 隠す(minimize)と `Resolve` は REST のコメントの一覧に出ないので、ETag は変わらない。そこで、窓に戻ったときの GraphQL の読みのほか、時刻での確かめの 5 回に 1 回(既定で 15 分おき)は、ETag が全部 304 でも GraphQL で読む(窓を前に出したままでも、他の人の `Resolve` と隠すを 15 分のうちに拾う)。
+  - ETag はページごとに持つ。304 には本文も `Link` も無いことがあるので、ページの数は `Link` で知らない。読むのは「前に中身があったページ」(知っているページ)と、その次の 1 ページ(のぞくページ)だけ。のぞくページが空の `[]` の 200 なら変わっていない(ETag を捨てたあとと、まだ当てた読みが無いときは除く。GraphQL は呼ばず、その ETag はすぐ控えるが、知っているページには入れない)。のぞくページに中身があれば変わったと扱い、知っているページを 1 つ増やす。のぞくページの 304 は、前の答えのまま(中身があったなら知っているページに入っているはず)として扱う。知っているページが空になったら(削除で減った)変わったと扱い、GraphQL の読みが通ってから知っているページから外す(ETag と同じく、読みが失敗したら数も前のまま)。`--paginate` は使わない(1 つの `If-None-Match` を全ページに付けることになり、2 ページ目から毎回 200 になる)。
+  - `pulls/<番号>` の 200 からは head の oid を取り、ETag と並べて控える(304 のときは控えた head を使う)。`pulls/<番号>` の ETag と head は、コメントの GraphQL の読みを待たずに 200 を受けたときに控え、head が動いていればすぐ head の帯を出す(コメントの読みの失敗で head の知らせを遅らせない)。上の「読みが通ってから替える」はコメントのページの ETag にだけ当てる。
+- **窓に戻ったとき**:ETag を使わず、GraphQL で読む。REST のコメントの一覧には resolve の状態が無く、他の人の `Resolve` は ETag では見つけられないので、回数の少ない「窓に戻ったとき」でそれを拾う。あわせて `pulls/<番号>` だけを読んで head の動きを見る(ETag は付けてよい)。コメントのページは読まず、その ETag にも触らない(GraphQL の読みと並べて読むと、どちらが新しいかが決まらないため)。
+- core の口:`ReviewSink` に、ETag 付きの確かめを足す。結果は、コメントが変わったか、受けた ETag(ページごと)、`pulls/<番号>` の head の oid(200 のとき)。時刻での確かめに使う。窓に戻ったときの head の読みは、`pulls/<番号>` だけを読む別の口(`head`)にする。
+
+### 6. 読み直し:間隔・止める時・時間切れ
+
+```toml
+[comments]
+refresh_minutes = 3   # 自動の読み直しの間隔(分。0〜1440 の整数)。0 で止める。範囲の外は設定の読み込みで断る
+```
+
+- 時刻での確かめは、窓が前に出ている(active)あいだだけ動かす。後ろにあるあいだは止める。GPUI の `observe_window_activation` で受ける。
+- 窓に戻ったときは、前の GraphQL の読み(窓に戻ったとき・時刻での確かめで変わっていたとき・5 回に 1 回の決まった読み・自分の操作のあと・開いたとき)から 30 秒たっていれば読む(すぐ戻ったときに読み直さない)。ETag の確かめだけの回は数えない(`Resolve` と隠すを見られないため)。`refresh_minutes = 0` なら、窓に戻ったときも読まない。
+- 1 回の確かめは、REST の `pulls/<番号>` と、9b の 5 の知っているページとのぞくページ(コメントが 100 件までなら 1 ページ目と 2 ページ目の 2 本。知っているページの数は、9b の 5 のとおり REST のページの中身から控える(GraphQL の数からは決めない。数がずれてのぞくページが毎回埋まるのを避けるため)。控えが無いときは、空のページが出るまでページを順に読んで控えを作る。PR を開いたとき・PR ごと読み込み直したときは、段 5 の GraphQL の読みを待たせない(段 5 より表示を遅らせない)。控えは最初の確かめで作り、その回は変わったと扱って GraphQL も読む(開いたときの読みとのあいだの変化を取り逃がさないため)。控えの ETag は、その GraphQL の読みが通ってから控える(9b の 5 と同じ。PR ごと読み込み直すときは、前の控えと知っているページの数を捨ててから作り直す)。持っている結果を捨てたときや `Comments unavailable` のあいだに ETag を捨てたあとも、控えを作ったその回に GraphQL を読む)と、GraphQL の読み(上の 5 の決まりのときだけ)。時間切れは REST 1 本 15 秒。GraphQL の読み(段 5 の `threads()`。ページごとの 1 回の呼び出しに)と `Resolve`(段 5 の `resolve()`)にも 30 秒の時間切れを足す。編集・削除(`edit`・`delete`)も段 5 の送る口と同じ 30 秒で、時間切れは通ったか分からない失敗として扱い、読み直す(段 5 では時間切れが無く、`Resolve` が止まると読み直しがずっと飛ばされるため。`Resolve` の時間切れは、通ったか分からない失敗として段 5 の `Resolve failed` と読み直しに乗る)。
+- 重ねて流さない。ほかの自動の読みが走っているあいだ・送っているあいだ・`Resolve` の途中・編集や削除を送っているあいだ・自分の操作のあとの読みが走っているあいだ・再読込のあいだは飛ばし、次の回に回す。自動の読みは段 5 の読み(`read_comments`)と別の task で動かし、段 5 の読みを取り消さない。自分の操作のあとの読みを始めるときは、走っている自動の読みを取り消す。窓に戻ったときの読みを飛ばしたら、「借り」として控え、止めていた操作が終わったときに、窓がまだ前にあれば流す(窓に戻ったときにしか流れない読みなので、飛ばしたままにしない)。後ろに回っていれば、次に窓に戻ったときに流す。借りを作ったあとに始めた GraphQL の読み(自分の操作のあとの読みなど)が通ったら、借りは消す。
+- 自動の読み直しの失敗では帯を出さない(段 5 の `Comments unavailable` は出さず、前に読んだスレッドを保つ)。伏せ字を通したエラーの文を、同じ文なら 1 回だけ標準エラーに出す。続けて失敗したら間隔を倍にしていき(桁あふれしない計算で)、`refresh_minutes` と 15 分の大きいほうで頭打ちにする(設定の間隔より短くしない)。成功したら元の間隔に戻す。
+- head の読み(時刻での確かめの `pulls/<番号>` と、窓に戻ったときの `head`)にも始めた順の番号を付け、控えた head より前に始めた読みの答えは捨てる。PR ごと読み込み直したときは、控えた head と `pulls/<番号>` の ETag を捨て、読み込み直す前に始めた head の読みの答えも捨てる。
+- 読み(自動の読みも、段 5 の読みも)には、始めた順の番号を付ける。画面に当てた読みより前に始めた読みが後から返ったら、捨てる(自分の操作のあとの読みを、古い自動の読みで巻き戻さないため)。
+
+### 7. 読み直し:当て方と帯
+
+- 自動の読み直し(時刻・窓に戻ったとき)で読んだ結果は、すぐ画面に当てずに持っておき、帯を出す。ただし、まだどの読みも当てていない(開いたときの読みが失敗した)か、前の読みが失敗して段 5 の `Comments unavailable` を出しているときは、すぐ当てて `Comments unavailable` を消す(比べる相手が無く、`Send` も押せないままになるため)。帯の `Reload` を押したら、持っている結果を当てる(読み直さない)。押す前にもう一度読み直しが返ったら、持っている結果より後に始めた読みのときだけ、持つ結果をそれに替える。
+- 自分の操作(送る・`Resolve`・編集・削除)のあとの読み直しは、段 5 と同じくすぐ当てる。その読みが通って当てたとき、持っている結果がその読みより前に始めた読みのものなら捨て、コメントの帯も消す(新しい読みで置き換わるため)。持っている結果のほうが後に始めた読みのものなら、捨てずに当てた結果と比べ直し、差が残れば帯を残す。その読みが失敗したら、持っている結果のうち、自分の操作が通るより後に始めた読みのものだけを残す(前に始めたものは、通った操作の前の中身なので捨て、帯も消す。`Reload` で通った編集や削除を画面の上で巻き戻さないため)。
+- 当てた読み(自動の読みも、段 5 の開いたとき・再読込・自分の操作のあとの読みも)より前に始めた読みの、持っている結果は捨てる(PR ごと読み込み直したあとに、古い結果を `Reload` で当てないため)。
+- 比べて差が、帯を出さない項目(`viewerCan…`・`edited`・アンカーなど)だけの結果も、帯を出さずにそのまま当てる。
+- 比べて差が `PENDING` のコメントだけで、下の比べ方で帯を出す変化(`pending_review` の変化、`PENDING` のコメントが消えた、`PENDING` から送り済みになった)を含まない結果は、帯を出さずにそのまま当てる(書く欄と位置は上の決まりで保つ)。
+- 持っている結果を新しい結果で替えたり、帯を出さずに当てたりしたときは、帯を画面と新しい結果の比べで出し直し、帯を出す変化が残らなければ帯を消す。
+- 自分の操作(送る・返信・`Resolve`・編集・削除)が通ったあと、その読み直しが失敗していたら、次に通った自動の読みはすぐ当てる(画面は通る前の中身のままで、比べると自分の操作が「変化」に見えるため)。そのとき、自分の操作の分(送ったコメント・返信、解決、編集した本文、消したコメント)を除いた差が残れば、当てたうえで帯を出す(`Reload` は当て済みなので、帯は知らせだけで、押すと消える)。削除が通って読み直しが失敗したあいだは、そのコメントを画面から外しておく(編集の本文と同じく、次に通った読みで置き換える)。外してスレッドにコメントが残らなければスレッドごと外し、根を外したなら根の無いスレッド(9b の 4)として扱う。
+- 持っている結果で、編集の欄を開こうとするコメントの本文が画面と違う(他で編集された)ときは、`Edit` で開く前に持っている結果を当てる(古い本文のまま上書きしないため)。送る・`Resolve`・編集・削除を送っているあいだは、この当ても `Reload` と同じく行わず、`Edit` も押せない。
+- head の動きは、コメントの読みと別に持つ。コメントの読みを当てても消さず、PR ごと読み込み直したときと、`pulls/<番号>` の head が読み込んだときの head に戻ったときにだけ消す(`pulls/<番号>` の ETag はすでに控えてあり、次から 304 になるため)。
+- 欠けのある読み(`complete` が偽)では、いま画面にあって読んだ結果に無いスレッド・コメントを消えたと扱わない。比べでは無くなったものを変化に数えず、当てるときは前の結果のそれを残す(`Comment was deleted`・`Thread was deleted` も出さない)。ただし、自分が通した削除のコメントは残さず、自分が通した編集の本文は前の結果の本文に戻さない(上の「自分の操作が通ったあと」と同じ)。100 件で切れたスレッド(`Thread::truncated`)は、そのスレッドのコメントの出入りを比べない(無くなったものを消えたと扱わず、初めて出たものも新しいコメントに数えない。先頭の 100 件がずれるため)。
+- 比べ方:いま画面に出ている結果と、読んだ結果を比べる。コメントは GraphQL の node id(`Comment::id`)で突き合わせる。
+  - いま出ていない id のコメントがあれば(返信も数える。`PENDING` は数えない。自分が GitHub の画面で書いたものも数える)、帯 `{n} new comment(s)` と `Reload` のボタン(en は `one`・`other` に分ける)。いま `PENDING` の印で出ていて、読んだ結果で送り済みになったもの(GitHub の画面でレビューを送った)も新しいコメントとして数える。
+  - 新しいコメントは無いが、本文・解決・隠す・`Outdated`・コメントの数が変わったら、帯 `Comments updated` と `Reload` のボタン。
+  - `PENDING` のコメントは、どの比べ(数・本文・ほかの項目)からも外す。数えるのは `PENDING` から送り済みに変わったものだけ(すでに `PENDING` のレビューがあるところへ、自分が GitHub の画面で `PENDING` を足しただけでは帯を出さない)。ただし、`pending_review`(自分の `PENDING` のレビューがあるか)が変わったときと、`PENDING` のコメントが消えた(GitHub の画面でレビューを捨てた)ときは `Comments updated` を出す(`Send` を止めている帯が外れるため)。
+  - 変わっていなければ帯を出さない。
+- 帯(Stage6Refresh):上のヘッダーの下に出す。
+  - コメントの帯:情報の色。`{n} new comment(s)`(en は `one`・`other` に分ける)か `Comments updated` と、確かめた時刻、`Reload`(`r`)。
+  - head の帯:`pulls/<番号>` の head が、読み込んだときの head と違えば出す。注意の色。`New commits were pushed` と `<旧の短い sha> → <新の短い sha>`、`Reload`(`r`)。
+  - 両方あるときは縦に並べ、`Reload` 1 回で両方当てる。head が動いていれば PR ごと読み込み直す(いまの `Reload` と同じ。読み込み直せばコメントも読み直される)。コメントだけなら、持っている結果を当てる。
+  - 閉じる `×` は置かない(当てるまで出したまま)。
+- 帯の置き場は段 5 の知らせの行(`Pending review on GitHub`・`Send failed`・`Resolve failed` など)と分ける。`Edit failed` は編集の欄の下、`Delete failed` は確かめの段、`Comment was deleted`・`Thread was deleted` は固定の面に移した欄の上に出す。`r` が押すのは読み直しの帯だけ。送る直前の確かめで止まったときの段 5 の知らせ `New commits were pushed · reload` は、読み直しの head の帯が出ているあいだは出さない(同じことを 2 度出さない)。
+- 当てるとき(`Reload` まで画面は変えない)、段 5 の「コメントの読み直しで段を組み直すときは、欄と書きかけを保つ」をそのまま使う。head が動いて PR ごと読み込み直すときは、段 5 の再読込の決まり(書きかけがあれば、下書きの欄は `Discard?`、編集の欄は `Discard changes?`)に従う。開いている書く欄・下書き・選んでいる行・開いている断面を保つ。当てた結果で、開いている編集・返信の欄や削除の確かめのあるスレッドが解決済みに、コメントが隠された形になっても、そのスレッドとコメントは開いたままにする(畳むのは欄を閉じたあと)。当てた結果に無くなったものは次のようにする。編集の欄を開いていたコメントが消えていたら、欄を差分の下の固定の面(段 5 の `FILE` のスレッドと同じ面)に移し、帯 `Comment was deleted` を出す。`Save` は押せず、`Cancel` で閉じる(書きかけがあれば `Discard changes?`。書きかけを写して別の所に書き直せる)。削除の確かめを出していたコメントが消えていたら、確かめを閉じる。開いている断面のスレッドが消えていたら、断面を閉じて開く前のタブと位置へ戻す。返信の欄を開いていたスレッドが消えていたか、根が消えて返信の宛先が無くなっていたら、編集の欄と同じく固定の面に移し、帯(スレッドが消えたら `Thread was deleted`、根だけが消えたら `Comment was deleted`)を出して `Add to draft` を押せなくする(書きかけは写せる)。行の `+` の欄は行に付くので、スレッドが消えても変わらない。スクロールは、いま見えているいちばん上の差分の行が同じ高さに残るように合わせる(上にスレッドが足されても見ている行が動かない。`scroll_anchor.rs` の仕組みを使う)。
+- キー:帯が出ているあいだだけ、`r` で `Reload` を押す(両方の帯を 1 回で当てる。帯が無いときの `r` は何もしない)。書く欄にフォーカスがあるあいだは効かない(段 4 の決めのとおり)。
+- `Send` の確かめの段を開いているあいだも帯は出し、`Reload` で当てたら、確かめの段の送れる下書きの数(行き場の無い返信など)を当て直す。送る・`Resolve`・編集・削除を送っているあいだは、帯の `Reload` も `r` も押せない(送る前の中身を、送ったあとの画面に当てないため)。
+
+### 8. core の口と文言
+
+```rust
+pub struct Comment {
+    // 段 5 の項目に足す
+    pub id: String,              // GraphQL の node id
+    pub can_edit: bool,          // viewerCanUpdate
+    pub can_delete: bool,        // viewerCanDelete
+    pub edited: bool,            // lastEditedAt が入っている
+    pub is_reply: bool,          // replyTo があったか(id が数に直せたかと別に持つ。9b の 4)
+    pub minimized: bool,         // isMinimized
+    pub minimized_reason: Option<String>, // minimizedReason(null もありうる。そのときは `Hidden` だけ出す)
+    pub pending: bool,           // state が PENDING
+}
+pub struct Threads {
+    // 段 5 の項目に足す
+    pub complete: bool,          // GraphQL の errors も、null のスレッド・コメントの節も無く読めた
+}
+pub struct Thread {
+    // 段 5 の項目に足す
+    pub outdated: bool,          // isOutdated(head 基準。GitHub の Outdated と同じ)
+    pub truncated: bool,         // comments.pageInfo.hasNextPage(100 件で切れた。9b の 7 の欠けのある読み)
+    pub rootless: Option<bool>,  // 根の無いスレッドか(9b の 4)。null のコメントの節があって決められなければ None
+                                 // (app が前の読みの値を引き継ぐ。前の値が無ければ根の無いスレッドとして扱い、
+                                 //  Reply を出さない。Reply の出し分けはこれで決める)
+}
+pub trait ReviewSink {
+    // 段 5 の口に足す
+    fn edit(&self, pr: &PrRef, comment: u64, body: &str) -> Result<(), SendError>;
+    fn delete(&self, pr: &PrRef, comment: u64) -> Result<(), SendError>;
+    // 時刻での確かめ(9b の 5)。head(pulls/<番号>)とコメントのページは別々に成否を返す
+    // (コメントのページの失敗で head の知らせを落とさないため)
+    fn changed(&self, pr: &PrRef, etags: &Etags) -> Changed;
+    // 窓に戻ったときの head の読み(pulls/<番号> だけ。コメントのページは読まない)
+    fn head(&self, pr: &PrRef, etag: Option<&str>) -> Result<HeadCheck>;
+}
+```
+
+- `comments::compare_threads(before, after)`:新しいコメントの数と、ほかの変化の有無を返す(9b の 7 の比べ方)。
+- 段 5 で `PENDING` のコメントを外していた所(`parse_page`)は、外さず `pending` を付けて返す形に替える。`pending_review` の判定は段 5 のまま。① の時点では、`ReviewSink::threads`(app の `fetch_review_comments` が呼ぶ口)が `PENDING` を外した形で返す(`parse_page` は印を付けて返し、`threads` の既定で外す。印つきの形は別の口か引数で選ぶ)。②a で一覧とスレッドの段がその印を扱えるようになってから、app が印つきの形を受け取る。年表(段 4b の年表のタスク)は、印を扱うまで `PENDING` を外した形を使う。
+- `Etags`・`Changed` の形は ① で決める(`Changed` は head の結果とコメントのページの結果を別々の `Result` で持つ)。
+- 文言(英語の元。`en.json` に足し、`ja.json` に訳す。実装のキーが正):`Save`・`Edit failed`・`Delete failed`・`Delete comment?`・`Delete {login}'s comment?`・`edited`・`Comment was deleted`・`Thread was deleted`・`Delete another user's comment?`・`· Editing`・`Saved straight to GitHub. Not a draft.`・`Discard changes?`・`Keep editing`・`Retry`・`This can't be undone.`・`Hidden · {reason} · {login}`・`Hidden · {login}`・`Show`・`New commits were pushed`・理由の語(`spam`・`abuse`・`off-topic`・`outdated`・`duplicate`・`resolved`)・`Pending`(1 件ごとの印。段 5 の `comments.pending`(`Pending review on GitHub`)とは別のキーにする)・`{n} new comment(s)`・`Comments updated`(帯の文。`Reload` のボタンは別に並べる)・`Outdated`。`Edit`・`Delete`・`Discard` は段 5 のキー、`Reload` は段 2 のキー(`review.reload`)を使う。日本語の例:`保存`・`編集に失敗`・`削除に失敗`・`削除する?`・`{login} のコメントを削除する?`・`編集済み`・`非表示 · {reason} · {login}`・`非表示 · {login}`・`送っていない`・`新しいコメント {n}`・`コメントが変わった`。訳は ja.json の決まり(短く、カタカナ語は訳さない)で、PR で決める。
+
+### 9. 段 6 の PR の分け方
+
+同じファイルを触らない単位に分ける。順番は docs → ① → ②a → ②b → ③ → ④。
+
+- **docs**:この節と、段 5 の「段 5 で決めないこと」の書き換え、段の表の段 6 の行(この PR)。
+- **① core**:`comments.rs`(問い合わせに `id`・`viewerCanUpdate`・`viewerCanDelete`・`lastEditedAt`・`isMinimized`・`minimizedReason`・`isOutdated` を足す。`PENDING` のコメントに印を付けて返す形(既定は段 5 と同じく外す。9b の 8)。`ReviewSink` に `edit`・`delete`・`changed`・`head` を足す。304 の見分けとページごとの ETag。`threads()` と `resolve()` の時間切れ。`compare_threads`、根の無いスレッドの根の代わり(9b の 4)、`Threads::complete`・`Thread::truncated`・`Thread::rootless`)、`config.rs`(`[comments] refresh_minutes`)。`Comment`・`Thread` に `#[derive(Default)]` を付け(いまの項目はどれも `Default` を持つ)、app の試験で構造体を直に組む所(`comments/blocks.rs`・`comments/section/tests.rs`)は `..Default::default()` を足すだけにする(① で触る app のファイルはこれだけ)。偽の gh で試す。`en.json`・`ja.json` はまだ触らない。画面と関わらないので、docs のマージのあとに始めてよい。
+- **②a app:見せ方をそろえる**:9b の 1(解決済みを一覧で開ける、`Outdated`、`Hidden`、`Pending`)と、返信の宛先の直し(9b の 4。`PENDING` でなく、`fullDatabaseId` があり、`replyTo` の無い最初のコメント。根の無いスレッドと、そういうコメントが無いスレッドは宛先無しで `Reply` を出さない)。app の `comments/section.rs` と一覧、`comments/write.rs` の `thread_root`、`review/comments.rs`(印つきの形を受け取る。置き場所(`place_with_anchors`・`retain_commits`)も、描く所が引くのと同じ印つきの並びで作る(並びの位置で引き合うため)。`versions.rs` の年表の列は、年表のタスクが印を扱うまで、根が `PENDING` のスレッドと `PENDING` のコメントを数えず出さない)、`en.json`・`ja.json`。`--capture` で before/after を撮る。
+- **②b app:編集・削除**:9b の 2〜4。app の `comments/section.rs`(`Edit`・`Delete` のボタンと `Tab` の順、削除の 2 段、`edited`)、`comments/write.rs`(書く欄の行き先に、送ったコメントの編集を足す)、新しいファイル `comments/edit.rs`(PATCH・DELETE を背景で送り、失敗の帯を出し、読み直す)、`en.json`・`ja.json`。②a と同じファイルを触るので、②a のマージのあとの main から切る。
+- **③ app:自動の読み直し**:9b の 5〜7。app の `review/comments.rs`(読んだ結果を持っておく形と、帯から当てる流れ)、`review.rs`(窓の前後の切り替えの observe と時刻の task、帯の置き場、`r`)、`comments/resolve.rs`(読み直しとの重なり)、`comments/submission.rs`(段 5 の知らせの行との分け)、`comments/edit.rs`・`comments/write.rs`・`comments/section.rs`(`Edit` で開く前に持っている結果を当てる、送っているあいだ `Edit` を押せない、消えたコメントの欄を固定の面に移す)、`keys.rs`、`en.json`・`ja.json`。②b のマージのあとの main から切る。
+- **④ 確かめ**:段 5 の ④ と同じく、自分のリポジトリに確かめ用の draft の PR を立てて流す(外向きの操作なので、流す前に束ね役の OK を取る)。確かめること:自分のコメントと返信の日本語の本文での編集(GitHub の画面に出ること)、返信と、返信の無い根と、返信のある根の削除(根の消えたスレッドの見え方と、`Reply` が通るか)、ETag(変わっていなければ 304、コメントを足すと 200、GitHub の画面での `Resolve` と隠すで comments の ETag が変わらないこと)、自動の読み直し(GitHub の画面で足したコメントが 3 分以内か窓に戻ったときに帯で出て、`Reload` で書きかけとスクロールが保たれること)、隠したコメントと自分の `PENDING` のコメントの出方、`minimizedReason` の実際の値、REST のコメントの一覧に自分の `PENDING` が入るかと、GitHub の画面でレビューを送ったときに comments の ETag が変わるか(変わらなければ、`pulls/<番号>/reviews` も ETag の確かめに足す)。直しが要れば PR にする。
+- **終わりの条件**:自分のリポジトリの PR で、送った日本語のコメントの編集と削除がアプリから行え、GitHub の画面で足したコメントが帯で知らされ、`Reload` で書きかけを失わずに出ること。
 
 ## 10. nix(flake の案)
 
@@ -1008,6 +1180,7 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.14", default-fe
 | 4 | hover、下の帯(L6)、キー操作、手元の clone を使う設定、古い worktree の掃除 | 1 日の自分のレビューに使える |
 | 4b | 付けたときの版との差分と年表:文言の機構(英語が元・日本語は JSON)、印を任意の T に付けられること、PR の年表と `Hunks at <T>`、`Compare from`(`Last viewed`・`Pinned`・`main`)の左右比較、`Space` と `Not marked`、`変更` の判定(行の写し)、印の非公開の ref とその掃除、取れないときの出し方(「段 4b の画面と印のかたち」) | 印を付けた hunk が push で変わったとき、`Last viewed` から見た版との差分だけが見える。どの版にも印を付けられ、`push -f` で消えた版は印があれば年表に点線で出て比べられ、取れなければ `前回の版なし`。`Space` で PR の差分に無い変化には `Not marked` が出る。画面の文言は `en.json` が元で `ja.json` で日本語になる |
 | 5 | コメント:スレッドを読んで年表・一覧・差分に置く、`buried` と書いた版 → T の断面、`Resolve`、Textarea(IME)で行の範囲に書いて下書きに置き、`Comment`・`Approve`・`Request changes` でまとめて送る(9) | 自分のリポジトリの PR に、日本語のコメントが付き、`Resolve` まで流れる(9 の ④) |
+| 6 | コメントの編集・削除と読み直し:送ったコメントの編集・削除(`viewerCanUpdate`・`viewerCanDelete`)、見せ方を GitHub にそろえる(解決済み・`Outdated`・隠したコメント・`PENDING`)、ETag での時刻の確かめと窓に戻ったときの読み直し、帯と `r`(9b) | 自分のリポジトリの PR で、日本語のコメントの編集と削除がアプリから行え、GitHub の画面で足したコメントが帯で知らされ、`Reload` で書きかけを失わずに出る(9b の ④) |
 
 段 0 のいまの進み(lievre の正式化の段 ① crate と flake、② tokens から Rust、③ Linux の CI、④ 配置の検査、⑤ 字間と `chws`、⑥ hunk-review の段 0 の部品 との対応):
 
