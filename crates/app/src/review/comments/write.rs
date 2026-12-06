@@ -402,7 +402,7 @@ impl Review {
 
     pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
         let writing = &self.comments.writing;
-        if self.writes_wait() {
+        if writing.send_task.is_some() {
             self.transient_notice("comments.busy", cx);
             return;
         }
@@ -413,7 +413,6 @@ impl Review {
         {
             return;
         }
-        let writing = &self.comments.writing;
         if let Some(mut drafts) = writing.drafts.clone()
             && drafts.remove(id)
         {
