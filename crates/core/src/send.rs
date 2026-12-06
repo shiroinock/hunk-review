@@ -6,7 +6,7 @@ use crate::comments::{
     CommentAnchor, CompareStatus, NewComment, Preflight, ReviewEvent, ReviewSink, SendError,
     retain_versions,
 };
-use crate::drafts::{Draft, Drafts};
+use crate::drafts::{CommentBaseline, Draft, Drafts};
 use crate::interdiff::Review;
 use crate::proc::redact;
 
@@ -21,8 +21,7 @@ pub struct SendSelection<'a> {
     pub versions: &'a [String],
     pub reply_roots: &'a HashSet<u64>,
     pub in_hunk: &'a dyn Fn(&str, &CommentAnchor) -> bool,
-    /// Latest GitHub creation time in the threads used to prepare this send.
-    pub comment_baseline: Option<chrono::DateTime<chrono::FixedOffset>>,
+    pub comment_baseline: Option<&'a CommentBaseline>,
     /// Compatibility fallback for hosts that reject comment reviews with an empty body.
     pub empty_comment_fallback: bool,
 }
@@ -222,7 +221,7 @@ fn record_send_error(
     drafts: &mut Drafts,
     ids: &[String],
     started: SystemTime,
-    comment_baseline: Option<chrono::DateTime<chrono::FixedOffset>>,
+    comment_baseline: Option<&CommentBaseline>,
     kind: PostKind,
     result: &mut SendResult,
 ) -> Stopped {

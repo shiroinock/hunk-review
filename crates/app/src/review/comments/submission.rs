@@ -6,7 +6,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Task, div, px,
 };
 use hunk_review_core::comments::{CommentAnchor, GhSink, Preflight, ReviewEvent, SendError};
-use hunk_review_core::drafts::{Draft, Drafts};
+use hunk_review_core::drafts::{CommentBaseline, Draft, Drafts, DraftsLocked};
 use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::send::{Blocked, SendResult, SendSelection, Stopped, plan_send, send};
 use hunk_review_core::session::{FileView, Opened};
@@ -451,22 +451,19 @@ impl Review {
             let mut drafts = self.comments.writing.drafts.clone().unwrap();
             drafts.set_review(&summary, event);
             if !self.persist_drafts(drafts, Ok(()), cx) {
+                let summary_save_failed =
+                    self.comments.writing.notice == Some(("comments.draft_error", None));
                 self.comments
                     .writing
                     .send
                     .as_mut()
                     .unwrap()
-                    .summary_save_failed = true;
+                    .summary_save_failed = summary_save_failed;
                 return;
             }
         }
         let mut drafts = self.comments.writing.drafts.clone().unwrap();
-        let comment_baseline = self
-            .threads()
-            .iter()
-            .flat_map(|thread| &thread.comments)
-            .filter_map(|comment| comment.timestamp())
-            .max();
+        let comment_baseline = CommentBaseline::from_threads(self.threads());
         let roots = self.reply_roots();
         let session = self.session.clone();
         let task = cx.background_executor().spawn(async move {
@@ -476,7 +473,7 @@ impl Review {
             };
             let in_hunk = |commit: &str, anchor: &CommentAnchor| scope.contains(commit, anchor);
             let selection = SendSelection {
-                comment_baseline,
+                comment_baseline: comment_baseline.as_ref(),
                 ..scope.selection(event, &summary, &roots, &in_hunk)
             };
             let url = head.pr.https_url();
@@ -495,12 +492,14 @@ impl Review {
     }
 
     fn finish_send(&mut self, drafts: Drafts, result: SendResult, cx: &mut Context<Self>) {
-        if let Some(error) = &result.unconfirmed_save_error {
+        if let Some(error) = &result.unconfirmed_save_error
+            && !error.is::<DraftsLocked>()
+        {
             super::warn_comments(&self.session, "comments.draft_error_detail", error);
         }
         let writing = &mut self.comments.writing;
-        if result.unconfirmed_save_error.is_some() {
-            writing.unconfirmed_save_failed = true;
+        if let Some(error) = &result.unconfirmed_save_error {
+            writing.unconfirmed_save_failed = !error.is::<DraftsLocked>();
         } else if result.drafts_saved {
             writing.unconfirmed_save_failed = false;
         }
@@ -523,7 +522,9 @@ impl Review {
         }
         writing.send_task = None;
         writing.hint = None;
-        writing.notice = Some(outcome(&result));
+        writing.notice =
+            (!matches!(&result.stopped, Some(Stopped::Save(error)) if error.is::<DraftsLocked>()))
+                .then(|| outcome(&result));
         self.comments.block_revision += 1;
         self.read_comments_for_drafts(cx);
         cx.notify();
@@ -557,15 +558,21 @@ impl Review {
                 }
             });
         let unconfirmed_save_failed = self.comments.writing.unconfirmed_save_failed;
-        let lock_error = lock_notice.is_some_and(|(_, key)| key == "comments.draft_error");
-        let notice = notice.filter(|notice| !lock_error || notice.0 != "comments.draft_error");
+        let notice =
+            notice.filter(|notice| lock_notice.is_none() || notice.0 != "comments.draft_error");
         let unconfirmed_save_failed = unconfirmed_save_failed
-            && !lock_error
+            && lock_notice.is_none()
             && !notice.is_some_and(|notice| notice.0 == "comments.draft_error");
         // A hint holds only while its reason does; it is not cleared when it stops
         // holding, so work that starts later clears it (see `clear_hint`).
         let hint = self.comments.writing.hint.filter(|hint| match *hint {
             "comments.busy" => self.writes_wait(),
+            "comments.checking_sent" => self
+                .comments
+                .writing
+                .drafts
+                .as_ref()
+                .is_some_and(Drafts::has_unconfirmed),
             _ => self.comments.writing.send.is_some(),
         });
         let pending =

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::comments::{CommentAnchor, ReviewEvent, Side, Threads};
+use crate::comments::{CommentAnchor, ReviewEvent, Side, Thread, Threads};
 use crate::config::Dirs;
 use crate::i18n::{t, t_args};
 use crate::pr::PrRef;
@@ -18,6 +18,42 @@ use crate::repo::{lock_file, lock_matches};
 
 const VERSION: u32 = 1;
 type Extra = BTreeMap<String, Value>;
+
+pub struct CommentBaseline {
+    latest: chrono::DateTime<chrono::FixedOffset>,
+    existing_ids: Option<Vec<String>>,
+}
+
+impl CommentBaseline {
+    pub fn from_threads(threads: &[Thread]) -> Option<Self> {
+        let comments = || {
+            threads
+                .iter()
+                .flat_map(|thread| &thread.comments)
+                .filter_map(|comment| Some((comment.timestamp()?, comment.id.as_str())))
+        };
+        let latest = comments().map(|(time, _)| time).max()?;
+        let existing_ids = comments()
+            .filter(|(time, _)| time.timestamp() == latest.timestamp())
+            .map(|(_, id)| (!id.is_empty()).then(|| id.to_owned()))
+            .collect();
+        Some(Self {
+            latest,
+            existing_ids,
+        })
+    }
+}
+
+#[derive(Debug)]
+pub struct DraftsLocked;
+
+impl std::fmt::Display for DraftsLocked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(t("comments.drafts_locked"))
+    }
+}
+
+impl std::error::Error for DraftsLocked {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
@@ -158,6 +194,13 @@ struct Entry {
     unconfirmed_after: Option<String>,
     #[serde(
         default,
+        rename = "unconfirmedAfterIds",
+        deserialize_with = "read_optional_ids",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unconfirmed_after_ids: Option<Vec<String>>,
+    #[serde(
+        default,
         rename = "unconfirmedGroup",
         deserialize_with = "read_optional_string",
         skip_serializing_if = "Option::is_none"
@@ -180,6 +223,7 @@ impl Entry {
             "createdAt",
             "unconfirmed",
             "unconfirmedAfter",
+            "unconfirmedAfterIds",
             "unconfirmedGroup",
         ] {
             self.extra.remove(key);
@@ -255,6 +299,12 @@ fn read_linked_drafts<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Vec<String>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
+fn read_optional_ids<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<Vec<String>>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).ok())
 }
 
 fn read_confirmation_time<'de, D: serde::Deserializer<'de>>(
@@ -516,7 +566,7 @@ impl Drafts {
 
     pub(crate) fn ensure_writable(&mut self) -> Result<()> {
         self.acquire_writer(false, Duration::ZERO)?;
-        ensure!(self.owns_lock(), t("comments.drafts_locked"));
+        ensure!(self.owns_lock(), DraftsLocked);
         Ok(())
     }
 
@@ -547,6 +597,7 @@ impl Drafts {
         self.document.drafts.push(Entry {
             unconfirmed: None,
             unconfirmed_after: None,
+            unconfirmed_after_ids: None,
             unconfirmed_group: None,
             draft,
             extra: Extra::new(),
@@ -679,7 +730,7 @@ impl Drafts {
         &mut self,
         ids: &[String],
         started: SystemTime,
-        comment_baseline: Option<chrono::DateTime<chrono::FixedOffset>>,
+        comment_baseline: Option<&CommentBaseline>,
         grouped: bool,
     ) -> Result<()> {
         let timestamp = crate::marks::timestamp(started)?;
@@ -691,7 +742,10 @@ impl Drafts {
         for entry in &mut self.document.drafts {
             if ids.iter().any(|id| id == entry.draft.id()) {
                 entry.unconfirmed = Some(timestamp.clone());
-                entry.unconfirmed_after = comment_baseline.map(|time| time.to_rfc3339());
+                entry.unconfirmed_after =
+                    comment_baseline.map(|baseline| baseline.latest.to_rfc3339());
+                entry.unconfirmed_after_ids =
+                    comment_baseline.and_then(|baseline| baseline.existing_ids.clone());
                 entry.unconfirmed_group = group.clone();
             }
         }
@@ -804,8 +858,14 @@ impl Drafts {
             let matching = comments
                 .iter()
                 .position(|(anchor, comment, created, body)| {
-                    since.is_none_or(|since| *created >= since)
-                        && *body == draft_body
+                    since.is_none_or(|since| match &entry.unconfirmed_after_ids {
+                        Some(ids) => {
+                            *created >= since
+                                && (*created > since || !comment.id.is_empty())
+                                && !ids.contains(&comment.id)
+                        }
+                        None => *created > since,
+                    }) && *body == draft_body
                         && match &entry.draft {
                             Draft::Comment {
                                 anchor: draft_anchor,
@@ -871,6 +931,7 @@ impl Drafts {
             if entry.unconfirmed.is_none() {
                 changed |= entry.unconfirmed_group.take().is_some();
                 changed |= entry.unconfirmed_after.take().is_some();
+                changed |= entry.unconfirmed_after_ids.take().is_some();
             }
             true
         });

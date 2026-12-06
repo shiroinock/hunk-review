@@ -471,12 +471,62 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
         drafts.iter().map(Draft::id).collect::<Vec<_>>(),
         ids.iter()
             .enumerate()
-            .filter(|(index, _)| ![0, 2, 3].contains(index))
+            .filter(|(index, _)| ![0, 2].contains(index))
             .map(|(_, id)| id.as_str())
             .collect::<Vec<_>>()
     );
     assert!(!drafts.has_unconfirmed());
     assert!(!drafts.reconcile(&threads));
+}
+
+#[test]
+fn reconciliation_ignores_known_replies_but_can_match_a_new_reply_in_the_same_second() {
+    let (_temp, dirs, pr) = fixture();
+    let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    let draft = Draft::reply(42, "same body".into()).unwrap();
+    let id = draft.id().to_owned();
+    drafts.add(draft).unwrap();
+    drafts
+        .mark_unconfirmed(std::slice::from_ref(&id), started)
+        .unwrap();
+    drafts.save().unwrap();
+    drop(drafts);
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["drafts"][0]["unconfirmedAfter"] = json!("2026-12-04T08:00:00Z");
+    fs::write(&path, document.to_string()).unwrap();
+    let mut legacy = Drafts::load(&dirs, &pr).unwrap();
+    document["drafts"][0]["unconfirmedAfterIds"] = json!(["old-reply"]);
+    fs::write(&path, document.to_string()).unwrap();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+
+    let reply = |node: &str| Comment {
+        id: node.into(),
+        author: Some("viewer".into()),
+        created_at: "2026-12-04T08:00:00Z".into(),
+        body: "same body".into(),
+        reply_to: Some(42),
+        is_reply: true,
+        ..Comment::default()
+    };
+    let mut threads = Threads {
+        viewer: "viewer".into(),
+        author: None,
+        pending_review: false,
+        complete: true,
+        threads: vec![Thread {
+            comments: vec![reply("old-reply")],
+            ..Thread::default()
+        }],
+    };
+    assert!(!drafts.reconcile_at(&threads, started));
+    assert!(drafts.unconfirmed(&id).is_some());
+    threads.threads[0].comments.push(reply("new-reply"));
+    assert!(!legacy.reconcile_at(&threads, started));
+    assert!(legacy.unconfirmed(&id).is_some());
+    assert!(drafts.reconcile_at(&threads, started));
+    assert_eq!(drafts.count(), 0);
 }
 
 #[test]

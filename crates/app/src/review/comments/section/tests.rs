@@ -544,12 +544,12 @@ fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext)
 
     let fixture = Fixture::new();
     let root = &fixture.temp.0;
-    let thread = r#"{"id":"visible","path":"file.txt","diffSide":"RIGHT","originalLine":2,"isResolved":false,"subjectType":"LINE","comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"fullDatabaseId":"42","body":"Root","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","originalCommit":{"oid":"HEAD"},"replyTo":null}REPLY]}}"#;
+    let thread = r#"{"id":"visible","path":"file.txt","diffSide":"RIGHT","originalLine":2,"isResolved":false,"subjectType":"LINE","comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"root","fullDatabaseId":"42","body":"Root","createdAt":"2019-12-31T23:59:59Z","diffHunk":"","originalCommit":{"oid":"HEAD"},"replyTo":null},{"id":"old-reply","fullDatabaseId":"41","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}REPLY]}}"#;
     for (filename, reply) in [
         ("comments.json", ""),
         (
             "sent-comments.json",
-            r#",{"fullDatabaseId":"43","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:01Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}"#,
+            r#",{"id":"new-reply","fullDatabaseId":"43","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}"#,
         ),
     ] {
         let node = thread
@@ -596,6 +596,8 @@ fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext)
     ));
     let saved = fs::read_to_string(path).unwrap();
     assert!(saved.contains(r#""unconfirmedAfter": "2020-01-01T00:00:00+00:00""#));
+    assert!(saved.contains(r#""old-reply""#));
+    assert!(!saved.contains(r#""new-reply""#));
     cx.update(|_, cx| {
         review.update(cx, |review, cx| assert!(review.begin_drafts_write(cx)));
     });
@@ -869,6 +871,92 @@ fn reply_drafts_tab_activation_space_and_close_guard(cx: &mut TestAppContext) {
     }) if body == "reply-body"),
         "{drafts:?}"
     );
+}
+
+#[gpui::test]
+fn drafts_in_confirmation_cannot_be_opened_or_saved_for_editing(cx: &mut TestAppContext) {
+    use hunk_review_core::comments::{CommentAnchor, Side};
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    let draft = Draft::comment(
+        fixture.head.clone(),
+        CommentAnchor {
+            path: "file.txt".into(),
+            side: Side::Right,
+            end: 2,
+            start: None,
+        },
+        "Original draft".into(),
+    )
+    .unwrap();
+    let ids = [draft.id().to_owned()];
+    drafts.add(draft).unwrap();
+    drafts.save().unwrap();
+    drop(drafts);
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| review.update(cx, |review, cx| review.edit_draft(&ids[0], cx)));
+    draw(cx);
+    cx.simulate_input(" edited");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let composer = review.comments.writing.compose.as_ref().unwrap();
+            assert!(composer.input.read(cx).text().ends_with(" edited"));
+            let drafts = review.comments.writing.drafts.as_mut().unwrap();
+            drafts
+                .mark_unconfirmed(&ids, std::time::SystemTime::now())
+                .unwrap();
+            drafts.save().unwrap();
+        });
+    });
+    submit_textarea(cx);
+    let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    assert!(persisted.unconfirmed(&ids[0]).is_some());
+    assert!(
+        matches!(persisted.iter().next(), Some(Draft::Comment { body, .. }) if body == "Original draft")
+    );
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert!(review.comments.writing.compose.is_some());
+            review.comments.writing.compose = None;
+            review.edit_draft(&ids[0], cx);
+            assert!(review.comments.writing.compose.is_none());
+            assert_eq!(review.comments.writing.hint, Some("comments.checking_sent"));
+        });
+    });
+}
+
+#[gpui::test]
+fn a_save_blocked_by_another_draft_writer_only_shows_the_lock_banner(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::Drafts;
+
+    let fixture = Fixture::new();
+    let mut first = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    first.begin_write().unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let drafts = review.comments.writing.drafts.clone().unwrap();
+            assert!(!review.persist_drafts(drafts, Ok(()), cx));
+            assert!(review.comments.writing.notice.is_none());
+            assert!(!review.drafts_writable());
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("drafts-locked").is_some());
+    assert!(cx.debug_bounds("drafts-lock-error").is_none());
+    drop(first);
+    click(cx, &review, "retry-draft-lock-control");
+    assert!(cx.debug_bounds("drafts-locked").is_none());
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.drafts_writable());
+        assert!(review.comments.writing.notice.is_none());
+    });
 }
 
 #[gpui::test]

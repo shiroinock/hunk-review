@@ -8,7 +8,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, size,
 };
 use hunk_review_core::comments::{CommentAnchor, Rootless, Side, Thread};
-use hunk_review_core::drafts::{Draft, Drafts};
+use hunk_review_core::drafts::{Draft, Drafts, DraftsLocked};
 use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::timeline::{CommitState, TimelineEntry};
 use lievre_gpui::tokens::{space, text};
@@ -171,7 +171,7 @@ impl Review {
         let Some(drafts) = writing.drafts.as_mut() else {
             return false;
         };
-        let had_lock_error = drafts.lock_error().is_some();
+        let was_read_only = !drafts.writable();
         let was_waiting = drafts.review_is_unconfirmed();
         let result = drafts.begin_write_now();
         if result.is_ok() && !drafts.owns_lock() {
@@ -199,6 +199,9 @@ impl Review {
                                 writing.reconciled_dirty = false;
                                 writing.drafts = Some(drafts);
                             }
+                            if writing.notice == Some(("comments.draft_error", None)) {
+                                writing.notice = None;
+                            }
                         }
                         this.write_changed(cx);
                         return;
@@ -208,7 +211,7 @@ impl Review {
                     } else if let Some(current) = &mut writing.drafts {
                         current.update_writer_from(&drafts);
                     }
-                    if this.finish_drafts_write(result, had_lock_error, was_waiting, cx) {
+                    if this.finish_drafts_write(result, was_read_only, was_waiting, cx) {
                         retry(this, cx);
                     }
                 });
@@ -216,13 +219,13 @@ impl Review {
             self.write_changed(cx);
             return false;
         }
-        self.finish_drafts_write(result, had_lock_error, was_waiting, cx)
+        self.finish_drafts_write(result, was_read_only, was_waiting, cx)
     }
 
     fn finish_drafts_write(
         &mut self,
         result: anyhow::Result<bool>,
-        had_lock_error: bool,
+        was_read_only: bool,
         was_waiting: bool,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -237,7 +240,7 @@ impl Review {
                 return false;
             }
         };
-        if had_lock_error && writing.notice == Some(("comments.draft_error", None)) {
+        if was_read_only && writing.notice == Some(("comments.draft_error", None)) {
             writing.notice = None;
         }
         if !drafts.owns_lock() {
@@ -689,6 +692,10 @@ impl Review {
             return;
         }
         let result = if let Some(id) = &compose.edit {
+            if drafts.unconfirmed(id).is_some() {
+                self.transient_notice("comments.checking_sent", cx);
+                return;
+            }
             drafts.edit(id, body);
             Ok(())
         } else {
@@ -754,8 +761,14 @@ impl Review {
                 if let Some(current) = &mut self.comments.writing.drafts {
                     current.update_writer_from(&drafts);
                 }
-                super::warn_comments(&self.session, "comments.draft_error_detail", &error);
-                self.comments.writing.notice = Some(("comments.draft_error", None));
+                if error.is::<DraftsLocked>() {
+                    if self.comments.writing.notice == Some(("comments.draft_error", None)) {
+                        self.comments.writing.notice = None;
+                    }
+                } else {
+                    super::warn_comments(&self.session, "comments.draft_error_detail", &error);
+                    self.comments.writing.notice = Some(("comments.draft_error", None));
+                }
                 false
             }
         };
@@ -1041,7 +1054,7 @@ impl Review {
         }
     }
 
-    fn edit_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn edit_draft(&mut self, id: &str, cx: &mut Context<Self>) {
         if !self.drafts_writable() {
             return;
         }
@@ -1051,6 +1064,18 @@ impl Review {
         }
         let retry_id = id.to_owned();
         if !self.begin_drafts_write_or_retry(cx, move |this, cx| this.edit_draft(&retry_id, cx)) {
+            return;
+        }
+        if self
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .unwrap()
+            .unconfirmed(id)
+            .is_some()
+        {
+            self.transient_notice("comments.checking_sent", cx);
             return;
         }
         let Some(draft) = self.drafts().find(|draft| draft.id() == id) else {
