@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Focusable, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
+use hunk_review_core::comments::Rootless;
 use hunk_review_core::config::{Config, Dirs};
 use hunk_review_core::i18n::set_test_locale;
 use hunk_review_core::interdiff::{CompareFrom, PreviousDiff};
@@ -795,6 +796,111 @@ fn reply_drafts_tab_activation_space_and_close_guard(cx: &mut TestAppContext) {
     }) if body == "reply-body"),
         "{drafts:?}"
     );
+}
+
+#[gpui::test]
+fn a_saved_reply_to_a_rootless_thread_is_unplaced_and_unsendable(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let draft = Draft::reply(42, "Saved reply".into()).unwrap();
+    let draft_id = draft.id().to_owned();
+    let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    drafts.add(draft).unwrap();
+    drafts.save().unwrap();
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+            let thread = threads
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == "visible")
+                .unwrap();
+            thread.can_reply = true;
+            thread.rootless = Rootless::Rootless;
+            thread.comments[0].database_id = Some(42);
+            thread.comments[0].is_reply = true;
+            review.update_comment_threads(threads, cx);
+            review.start_reply("visible", cx);
+            assert!(review.comments.writing.compose.is_none());
+        });
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+    assert!(cx.debug_bounds("comment-reply-control").is_none());
+    assert!(cx.debug_bounds("draft-panel").is_none());
+
+    click(cx, &review, "send-review-control");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cx.update(|_, cx| review.read(cx).sendable(cx).is_some()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+        draw(cx);
+    }
+    assert_eq!(
+        cx.update(|_, cx| review.read(cx).sendable(cx)),
+        Some((0, vec![draft_id]))
+    );
+    assert!(cx.debug_bounds("draft-panel").is_some());
+
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+            let thread = threads
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == "visible")
+                .unwrap();
+            thread.rootless = Rootless::Rooted;
+            thread.comments[0].is_reply = false;
+            review.update_comment_threads(threads, cx);
+            assert_eq!(review.sendable(cx), Some((1, Vec::new())));
+        });
+    });
+}
+
+#[test]
+fn reply_target_is_the_first_non_pending_root_with_a_database_id() {
+    use super::super::write::thread_root;
+
+    let mut thread = Thread {
+        comments: vec![
+            Comment {
+                database_id: Some(1),
+                pending: true,
+                ..Comment::default()
+            },
+            Comment {
+                database_id: Some(2),
+                is_reply: true,
+                ..Comment::default()
+            },
+            Comment::default(),
+            Comment {
+                database_id: Some(3),
+                ..Comment::default()
+            },
+            Comment {
+                database_id: Some(4),
+                ..Comment::default()
+            },
+        ],
+        ..Thread::default()
+    };
+    assert_eq!(thread_root(&thread), Some(3));
+    for state in [Rootless::Rootless, Rootless::Unknown] {
+        thread.rootless = state;
+        assert_eq!(thread_root(&thread), None);
+    }
+    thread.rootless = Rootless::Rooted;
+    thread.comments.truncate(3);
+    assert_eq!(thread_root(&thread), None);
+    thread.comments.clear();
+    assert_eq!(thread_root(&thread), None);
 }
 
 #[gpui::test]

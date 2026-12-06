@@ -12,8 +12,7 @@ use gpui::{
     UniformListScrollHandle, Window, canvas, div, point, px, size, uniform_list,
 };
 use hunk_review_core::comments::{
-    self, Comment, CommentAnchor, Fallback, FallbackRow, Rootless, Side, SinceStatus, Thread,
-    Threads,
+    self, Comment, CommentAnchor, Fallback, FallbackRow, Side, SinceStatus, Thread, Threads,
 };
 use hunk_review_core::hunk::{Layout, Mode, Text};
 use hunk_review_core::i18n::{t, t_args};
@@ -1257,10 +1256,7 @@ fn thread_panel_element(
                 }
             })
     });
-    let reply = (thread.rootless == Rootless::Rooted
-        && thread.can_reply
-        && super::write::thread_root(thread).is_some())
-    .then(|| {
+    let reply = (thread.can_reply && super::write::thread_root(thread).is_some()).then(|| {
         let id = id.clone();
         let review = review.clone();
         Button::new("reply", t("comments.reply"))
