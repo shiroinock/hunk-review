@@ -73,9 +73,19 @@ fn args() -> Result<Args, String> {
             #[cfg(feature = "capture")]
             "--capture-mark" => marks.push(capture::parse_mark(&value()?)?),
             #[cfg(feature = "capture")]
-            "--capture-thread" => thread = Some(capture::parse_thread(&value()?)?),
+            "--capture-thread" => {
+                if thread.is_some() {
+                    return Err(t_args("main.duplicate_arg", &[("arg", &arg)]));
+                }
+                thread = Some(capture::parse_thread(&value()?)?);
+            }
             #[cfg(feature = "capture")]
-            "--capture-compose" => compose = Some(capture::parse_compose(&value()?)?),
+            "--capture-compose" => {
+                if compose.is_some() {
+                    return Err(t_args("main.duplicate_arg", &[("arg", &arg)]));
+                }
+                compose = Some(capture::parse_compose(&value()?)?);
+            }
             _ if arg.starts_with('-') && arg.len() > 1 && !arg.starts_with("-#") => {
                 return Err(t_args("main.unknown_arg", &[("arg", &arg)]));
             }
