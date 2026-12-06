@@ -388,6 +388,7 @@ impl Review {
         threads: &Threads,
         cx: &mut Context<Self>,
     ) {
+        self.prune_expanded_hidden_comments(&threads.threads, cx);
         let find = |id: &str| threads.threads.iter().find(|thread| thread.id == id);
         if let Some(mut section) = self.comments.section.take() {
             if let Some(thread) = find(&section.thread.id) {
@@ -1039,6 +1040,31 @@ enum HiddenCommentId {
     Position(usize),
 }
 
+impl HiddenCommentId {
+    fn new(comment: &Comment, index: usize) -> Self {
+        if !comment.id.is_empty() {
+            Self::Node(comment.id.clone())
+        } else if let Some(id) = comment.database_id {
+            Self::Database(id)
+        } else {
+            Self::Position(index)
+        }
+    }
+
+    fn in_hidden_comments(&self, thread: &Thread) -> bool {
+        thread.comments.iter().enumerate().any(|(index, comment)| {
+            comment.minimized
+                && match self {
+                    Self::Node(id) => comment.id == *id,
+                    Self::Database(id) => comment.id.is_empty() && comment.database_id == Some(*id),
+                    Self::Position(position) => {
+                        comment.id.is_empty() && comment.database_id.is_none() && index == *position
+                    }
+                }
+        })
+    }
+}
+
 type HiddenComment = (String, HiddenCommentId);
 
 /// The inline blocks and the fixed thread panel share expansion state within a review.
@@ -1048,7 +1074,42 @@ struct ExpandedHiddenComments(HashMap<EntityId, HashSet<HiddenComment>>);
 impl Global for ExpandedHiddenComments {}
 
 impl Review {
+    fn prune_expanded_hidden_comments(&self, threads: &[Thread], cx: &mut Context<Self>) {
+        let review = cx.entity_id();
+        if cx
+            .try_global::<ExpandedHiddenComments>()
+            .and_then(|state| state.0.get(&review))
+            .is_none_or(HashSet::is_empty)
+        {
+            return;
+        }
+        let expanded = &mut cx.global_mut::<ExpandedHiddenComments>().0;
+        expanded.get_mut(&review).unwrap().retain(|(id, key)| {
+            let Some(thread) = threads.iter().find(|thread| thread.id == *id) else {
+                return false;
+            };
+            if matches!(key, HiddenCommentId::Position(_))
+                && !self
+                    .threads()
+                    .iter()
+                    .any(|old| old.id == *id && old.comments == thread.comments)
+            {
+                // A position only identifies a comment within the unchanged list.
+                return false;
+            }
+            key.in_hidden_comments(thread)
+        });
+    }
+
     fn toggle_hidden_comment(&mut self, comment: HiddenComment, cx: &mut Context<Self>) {
+        if !self
+            .threads()
+            .iter()
+            .any(|thread| thread.id == comment.0 && comment.1.in_hidden_comments(thread))
+        {
+            return;
+        }
+        let retained_panels = other_thread_panel_keys(self.threads(), &comment.0);
         let id = cx.entity_id();
         let reviews = &mut cx.default_global::<ExpandedHiddenComments>().0;
         let first_toggle = !reviews.contains_key(&id);
@@ -1063,10 +1124,25 @@ impl Review {
             .detach();
         }
         // The hidden row and the expanded Markdown have different measured heights.
-        *self.comments.panel_heights.borrow_mut() = Default::default();
+        self.comments
+            .panel_heights
+            .get_mut()
+            .retain_threads(&retained_panels);
         self.comments.block_revision += 1;
         cx.notify();
     }
+}
+
+fn other_thread_panel_keys(threads: &[Thread], toggled: &str) -> Vec<Thread> {
+    // The cache's retention API reads only the thread ids.
+    threads
+        .iter()
+        .filter(|thread| thread.id != toggled)
+        .map(|thread| Thread {
+            id: thread.id.clone(),
+            ..Thread::default()
+        })
+        .collect()
 }
 
 fn comment_author(comment: &Comment) -> &str {
@@ -1213,6 +1289,7 @@ fn thread_panel_element(
         .enumerate()
         .peekable();
     let mut entries = Vec::new();
+    let mut anonymous_comments = None;
     for (index, comment) in thread.comments.iter().enumerate() {
         while index > 0
             && changes.peek().is_some_and(|(_, item)| {
@@ -1236,14 +1313,12 @@ fn thread_panel_element(
             .gap(px(space::S1));
         let mut show_body = true;
         if comment.minimized {
-            let comment_id = if !comment.id.is_empty() {
-                HiddenCommentId::Node(comment.id.clone())
-            } else if let Some(id) = comment.database_id {
-                HiddenCommentId::Database(id)
-            } else {
-                HiddenCommentId::Position(index)
-            };
-            let key = (id.clone(), comment_id);
+            let key = (id.clone(), HiddenCommentId::new(comment, index));
+            let anonymous_list = matches!(key.1, HiddenCommentId::Position(_)).then(|| {
+                Rc::clone(
+                    anonymous_comments.get_or_insert_with(|| Rc::new(thread.comments.clone())),
+                )
+            });
             show_body = expanded_hidden.is_some_and(|expanded| expanded.contains(&key));
             let review = review.clone();
             let button = Button::new(
@@ -1258,7 +1333,14 @@ fn thread_panel_element(
             .size(Size::Sm)
             .on_click(move |_, _, cx| {
                 let _ = review.update(cx, |review, cx| {
-                    review.toggle_hidden_comment(key.clone(), cx)
+                    if anonymous_list.as_ref().is_none_or(|list| {
+                        review
+                            .threads()
+                            .iter()
+                            .any(|thread| thread.id == key.0 && thread.comments == **list)
+                    }) {
+                        review.toggle_hidden_comment(key.clone(), cx);
+                    }
                 });
             });
             entry = entry.child(

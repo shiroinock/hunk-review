@@ -2123,6 +2123,78 @@ fn comment_badges_and_hidden_toggle_follow_the_thread_on_both_surfaces(cx: &mut 
 }
 
 #[test]
+fn only_other_threads_are_kept_in_the_panel_height_cache_after_a_toggle() {
+    let threads = ["one", "toggled", "two"].map(|id| Thread {
+        id: id.into(),
+        ..Thread::default()
+    });
+    let retained = other_thread_panel_keys(&threads, "toggled");
+    assert_eq!(
+        retained
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+}
+
+#[gpui::test]
+fn refreshing_threads_prunes_missing_visible_and_reordered_expansions(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut before = (**review.comments.threads.as_ref().unwrap()).clone();
+            let thread = &mut before.threads[0];
+            let thread_id = thread.id.clone();
+            let hidden = |id: &str| Comment {
+                id: id.into(),
+                minimized: true,
+                ..Comment::default()
+            };
+            thread.comments = vec![
+                hidden("stays-hidden"),
+                hidden("shown-by-github"),
+                hidden("deleted"),
+                hidden(""),
+            ];
+            let removed_thread = &mut before.threads[1];
+            let removed_thread_id = removed_thread.id.clone();
+            removed_thread.comments = vec![hidden("removed-thread-comment")];
+            review.update_comment_threads(before.clone(), cx);
+            for (id, key) in [
+                (&thread_id, HiddenCommentId::Node("stays-hidden".into())),
+                (&thread_id, HiddenCommentId::Node("shown-by-github".into())),
+                (&thread_id, HiddenCommentId::Node("deleted".into())),
+                (&thread_id, HiddenCommentId::Position(3)),
+                (
+                    &removed_thread_id,
+                    HiddenCommentId::Node("removed-thread-comment".into()),
+                ),
+            ] {
+                review.toggle_hidden_comment((id.clone(), key), cx);
+            }
+            let review_id = cx.entity_id();
+            assert_eq!(cx.global::<ExpandedHiddenComments>().0[&review_id].len(), 5);
+
+            let mut after = before;
+            after.threads.remove(1);
+            let comments = &mut after.threads[0].comments;
+            comments[1].minimized = false;
+            comments.remove(2);
+            comments.push(hidden(""));
+            comments.swap(0, 2);
+            review.update_comment_threads(after, cx);
+
+            let expanded = &cx.global::<ExpandedHiddenComments>().0[&review_id];
+            assert_eq!(expanded.len(), 1);
+            assert!(expanded.contains(&(thread_id, HiddenCommentId::Node("stays-hidden".into()))));
+        });
+    });
+}
+
+#[test]
 fn hidden_comment_labels_localize_known_reasons_and_preserve_unknown_ones() {
     for (wire, key) in [
         ("SPAM", "comments.hidden_reason.spam"),
