@@ -308,6 +308,7 @@ fn wait_for_review_work(
                     "files",
                 ),
                 (comments.read_task.is_some(), "comment read"),
+                (comments.writing.draft_lock_retry.is_some(), "draft lock retry"),
                 (comments.placement_task.is_some(), "comment placement"),
                 (comments.historical_task.is_some(), "historical placement"),
                 (wait_for_resolves && !comments.resolving.is_empty(), "resolve"),
@@ -543,12 +544,12 @@ fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext)
 
     let fixture = Fixture::new();
     let root = &fixture.temp.0;
-    let thread = r#"{"id":"visible","path":"file.txt","diffSide":"RIGHT","originalLine":2,"isResolved":false,"subjectType":"LINE","comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"fullDatabaseId":"42","body":"Root","createdAt":"2026-12-04T00:00:00Z","diffHunk":"","originalCommit":{"oid":"HEAD"},"replyTo":null}REPLY]}}"#;
+    let thread = r#"{"id":"visible","path":"file.txt","diffSide":"RIGHT","originalLine":2,"isResolved":false,"subjectType":"LINE","comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"fullDatabaseId":"42","body":"Root","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","originalCommit":{"oid":"HEAD"},"replyTo":null}REPLY]}}"#;
     for (filename, reply) in [
         ("comments.json", ""),
         (
             "sent-comments.json",
-            r#",{"fullDatabaseId":"43","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2099-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}"#,
+            r#",{"fullDatabaseId":"43","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:01Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}"#,
         ),
     ] {
         let node = thread
@@ -588,6 +589,13 @@ fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext)
     let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
     assert_eq!(persisted.count(), 1);
     assert!(persisted.has_unconfirmed());
+    let pr = &fixture.opened.pr;
+    let path = fixture.session.dirs.state.join(format!(
+        "drafts/{}/{}/{}/pr-{}.json",
+        pr.host, pr.owner, pr.repo, pr.number,
+    ));
+    let saved = fs::read_to_string(path).unwrap();
+    assert!(saved.contains(r#""unconfirmedAfter": "2020-01-01T00:00:00+00:00""#));
     cx.update(|_, cx| {
         review.update(cx, |review, cx| assert!(review.begin_drafts_write(cx)));
     });
@@ -1070,7 +1078,19 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
             let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
             assert!(persisted.review_is_unconfirmed());
             assert_eq!(persisted.review_body(), Some("Maybe sent"));
-            submit_textarea(cx);
+            click(cx, &review, "review-request-changes");
+            assert_eq!(
+                cx.update(|_, cx| review
+                    .read(cx)
+                    .comments
+                    .writing
+                    .send
+                    .as_ref()
+                    .unwrap()
+                    .event),
+                ReviewEvent::RequestChanges
+            );
+            click(cx, &review, "submit-review-control");
         } else {
             click(cx, &review, "delete-unconfirmed-review-control");
         }
@@ -1080,7 +1100,7 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
         let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
         assert_eq!(
             persisted.review_event(),
-            rewrite.then_some(ReviewEvent::Comment)
+            rewrite.then_some(ReviewEvent::RequestChanges)
         );
         assert!(!persisted.review_is_unconfirmed());
     }
@@ -1178,10 +1198,18 @@ fn opening_send_refreshes_an_unconfirmed_draft_after_an_untracked_read(cx: &mut 
         assert!(drafts.unconfirmed(&id).is_some());
         review.comments.read_generation
     });
-    click(cx, &review, "send-review-control");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.read_comments(cx);
+            assert!(review.comments.read_task.is_some());
+            review.open_send(cx);
+            assert_eq!(review.comments.read_generation, previous + 1);
+        });
+    });
+    wait_for_review(cx, &review);
     cx.update(|_, cx| {
         let review = review.read(cx);
-        assert!(review.comments.read_generation > previous);
+        assert!(review.comments.read_generation > previous + 1);
         let drafts = review.comments.writing.drafts.as_ref().unwrap();
         assert!(drafts.unconfirmed(&id).is_none());
         assert_eq!(drafts.count(), 1);

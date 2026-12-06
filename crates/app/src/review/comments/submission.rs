@@ -51,6 +51,7 @@ impl SendScope {
             versions: &self.versions,
             reply_roots,
             in_hunk,
+            comment_baseline: None,
             empty_comment_fallback: false,
         }
     }
@@ -192,6 +193,7 @@ impl Review {
             && !self.pending_review()
             && self.drafts_writable()
             && self.comments.writing.send_task.is_none()
+            && self.comments.writing.draft_lock_retry.is_none()
             && !self.reloading
             && self.pending_version.is_none()
     }
@@ -218,7 +220,7 @@ impl Review {
         versions
     }
 
-    fn open_send(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_send(&mut self, cx: &mut Context<Self>) {
         if !self.send_available()
             || self.comments.writing.send.is_some()
             || !self.guard_write("open-send", Self::open_send, cx)
@@ -228,7 +230,7 @@ impl Review {
         let Some(head) = self.head.clone() else {
             return;
         };
-        if !self.begin_drafts_write(cx) {
+        if !self.begin_drafts_write_or_retry(cx, Self::open_send) {
             return;
         }
         self.clear_hint();
@@ -254,8 +256,15 @@ impl Review {
         let events = cx.subscribe(&input, |this, _, event, cx| match event {
             TextareaEvent::Changed => {
                 this.comments.writing.discard = None;
+                let keep_event =
+                    this.comments.writing.send.as_ref().is_some_and(|send| {
+                        this.can_choose_review_event(send.input.read(cx).text())
+                    });
                 if let Some(send) = &mut this.comments.writing.send {
                     send.summary_save_failed = false;
+                    if !keep_event {
+                        send.event = ReviewEvent::Comment;
+                    }
                 }
                 cx.notify();
             }
@@ -318,7 +327,7 @@ impl Review {
     fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
         if self.drafts_writable()
             && self.comments.writing.send_task.is_none()
-            && self.begin_drafts_write(cx)
+            && self.begin_drafts_write_or_retry(cx, Self::clear_unconfirmed_review)
             && let Some(drafts) = &self.comments.writing.drafts
             && drafts.review_is_unconfirmed()
         {
@@ -335,14 +344,22 @@ impl Review {
         self.guard_write("cancel-send", |_, _| {}, cx);
     }
 
+    fn can_choose_review_event(&self, summary: &str) -> bool {
+        self.comments.writing.drafts.as_ref().is_none_or(|drafts| {
+            !drafts.review_is_unconfirmed()
+                || (!summary.trim().is_empty()
+                    && summary.trim() != drafts.review_body().unwrap_or_default().trim())
+        })
+    }
+
     fn select_event(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
         if self.send_available()
-            && !self
+            && self
                 .comments
                 .writing
-                .drafts
+                .send
                 .as_ref()
-                .is_some_and(Drafts::review_is_unconfirmed)
+                .is_some_and(|send| self.can_choose_review_event(send.input.read(cx).text()))
             && (event == ReviewEvent::Comment || !self.own_pull_request())
             && let Some(send) = &mut self.comments.writing.send
         {
@@ -380,7 +397,9 @@ impl Review {
         if self.comments.writing.discard.is_some() {
             return;
         }
-        if self.comments.writing.send.is_none() || !self.begin_drafts_write(cx) {
+        if self.comments.writing.send.is_none()
+            || !self.begin_drafts_write_or_retry(cx, Self::submit_review)
+        {
             return;
         }
         let Some((count, _)) = self.sendable(cx) else {
@@ -397,12 +416,17 @@ impl Review {
         if confirmation.restoring_summary || (waiting && self.comments.read_task.is_some()) {
             return;
         }
-        let summary = if summary.trim().is_empty() {
+        let choose_event = self.can_choose_review_event(summary);
+        let summary = if !choose_event || summary.trim().is_empty() {
             String::new()
         } else {
             summary.to_owned()
         };
-        let event = confirmation.event;
+        let event = if choose_event {
+            confirmation.event
+        } else {
+            ReviewEvent::Comment
+        };
         if !can_submit(event, count, &summary)
             || (event != ReviewEvent::Comment && self.own_pull_request())
         {
@@ -437,6 +461,12 @@ impl Review {
             }
         }
         let mut drafts = self.comments.writing.drafts.clone().unwrap();
+        let comment_baseline = self
+            .threads()
+            .iter()
+            .flat_map(|thread| &thread.comments)
+            .filter_map(|comment| comment.timestamp())
+            .max();
         let roots = self.reply_roots();
         let session = self.session.clone();
         let task = cx.background_executor().spawn(async move {
@@ -445,7 +475,10 @@ impl Review {
                 gh: &session.gh,
             };
             let in_hunk = |commit: &str, anchor: &CommentAnchor| scope.contains(commit, anchor);
-            let selection = scope.selection(event, &summary, &roots, &in_hunk);
+            let selection = SendSelection {
+                comment_baseline,
+                ..scope.selection(event, &summary, &roots, &in_hunk)
+            };
             let url = head.pr.https_url();
             let review = head.interdiff(&session, &url);
             let result = head.with_attempted(|attempted| {
@@ -515,7 +548,7 @@ impl Review {
             .writing
             .drafts
             .as_ref()
-            .filter(|drafts| !drafts.writable())
+            .filter(|drafts| !drafts.writable() && self.comments.writing.draft_lock_retry.is_none())
             .map(|drafts| {
                 if drafts.lock_error().is_some() {
                     ("drafts-lock-error", "comments.draft_error")
@@ -602,6 +635,8 @@ impl Review {
         let (count, mut unsendable) = self.sendable(cx).unwrap_or_default();
         let drafts = self.comments.writing.drafts.as_ref()?;
         let waiting = drafts.review_is_unconfirmed();
+        let choose_event = self.can_choose_review_event(summary);
+        let send_summary = if choose_event { summary } else { "" };
         let waiting_with_input = waiting && !summary.trim().is_empty() && send.summary_save_failed;
         unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
@@ -611,7 +646,7 @@ impl Review {
             || (send.event != ReviewEvent::Comment && own)
             || send.restoring_summary
             || (waiting && self.comments.read_task.is_some())
-            || !can_submit(send.event, count, summary);
+            || !can_submit(send.event, count, send_summary);
         let latest = match (&self.state, &self.head) {
             (State::Ready(ready), Some(head))
                 if send.event != ReviewEvent::Comment
@@ -662,7 +697,7 @@ impl Review {
                                         } else {
                                             Variant::Secondary
                                         })
-                                        .disabled(unavailable || busy || waiting)
+                                        .disabled(unavailable || busy || !choose_event)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.select_event(event, cx)
                                         })),

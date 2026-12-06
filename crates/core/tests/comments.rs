@@ -1388,6 +1388,7 @@ fn plans_replies_then_oldest_reviews_and_places_summary_last() {
         versions: &versions,
         reply_roots: &HashSet::from([42]),
         in_hunk: &|_, anchor| anchor.end <= 2,
+        comment_baseline: None,
         empty_comment_fallback: false,
     };
     let preflight = Preflight {
@@ -1453,6 +1454,7 @@ fn send_blocks_pending_moved_approvals_and_unconfirmed_comment_ancestry() {
         versions: &versions,
         reply_roots: &HashSet::from([42]),
         in_hunk: &|_, _| true,
+        comment_baseline: None,
         empty_comment_fallback: false,
     };
     for (event, live, pending, compare, expected) in [
@@ -1550,6 +1552,7 @@ fn send_reports_a_failed_ancestry_lookup_as_a_failure_not_a_push() {
         versions: &versions,
         reply_roots: &HashSet::from([42]),
         in_hunk: &|_, _| true,
+        comment_baseline: None,
         empty_comment_fallback: false,
     };
     let fake = FakeGh::new();
@@ -1590,6 +1593,7 @@ fn send_saves_each_acknowledged_step_and_stops_before_the_next_review() {
         versions: &versions,
         reply_roots: &HashSet::from([42]),
         in_hunk: &|_, _| true,
+        comment_baseline: None,
         empty_comment_fallback: false,
     };
     for scenario in [
@@ -1777,6 +1781,7 @@ fn uncertain_reply_is_saved_and_excluded_from_the_next_send_plan() {
         versions: &[],
         reply_roots: &HashSet::from([42]),
         in_hunk: &|_, _| true,
+        comment_baseline: None,
         empty_comment_fallback: false,
     };
     let result = send(
@@ -1833,6 +1838,7 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
             versions: std::slice::from_ref(&fixture.head),
             reply_roots: &HashSet::new(),
             in_hunk: &|_, _| true,
+            comment_baseline: None,
             empty_comment_fallback: false,
         };
         let result = send(
@@ -1949,6 +1955,7 @@ fn an_unknown_comment_only_review_confirms_its_entire_group() {
             versions: std::slice::from_ref(commit),
             reply_roots: &HashSet::new(),
             in_hunk: &|_, _| true,
+            comment_baseline: None,
             empty_comment_fallback: false,
         };
         let result = send(
@@ -2008,6 +2015,7 @@ fn sending_an_empty_comment_summary_clears_a_previous_review_draft() {
         versions: &[],
         reply_roots: &HashSet::from([42]),
         in_hunk: &|_, _| true,
+        comment_baseline: None,
         empty_comment_fallback: false,
     };
     let result = send(

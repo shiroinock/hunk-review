@@ -21,6 +21,8 @@ pub struct SendSelection<'a> {
     pub versions: &'a [String],
     pub reply_roots: &'a HashSet<u64>,
     pub in_hunk: &'a dyn Fn(&str, &CommentAnchor) -> bool,
+    /// Latest GitHub creation time in the threads used to prepare this send.
+    pub comment_baseline: Option<chrono::DateTime<chrono::FixedOffset>>,
     /// Compatibility fallback for hosts that reject comment reviews with an empty body.
     pub empty_comment_fallback: bool,
 }
@@ -220,6 +222,7 @@ fn record_send_error(
     drafts: &mut Drafts,
     ids: &[String],
     started: SystemTime,
+    comment_baseline: Option<chrono::DateTime<chrono::FixedOffset>>,
     kind: PostKind,
     result: &mut SendResult,
 ) -> Stopped {
@@ -231,7 +234,12 @@ fn record_send_error(
     );
     if matches!(error, SendError::Unknown { .. }) && (!ids.is_empty() || carries_summary) {
         match drafts
-            .mark_send_unconfirmed(ids, started, matches!(kind, PostKind::Review { .. }))
+            .mark_send_unconfirmed(
+                ids,
+                started,
+                comment_baseline,
+                matches!(kind, PostKind::Review { .. }),
+            )
             .and_then(|()| {
                 if carries_summary {
                     drafts.mark_review_unconfirmed(ids, started)
@@ -338,6 +346,7 @@ fn execute(
                         drafts,
                         std::slice::from_ref(&id),
                         started,
+                        selection.comment_baseline,
                         PostKind::Reply,
                         result,
                     )
@@ -365,6 +374,7 @@ fn execute(
                         drafts,
                         &ids,
                         started,
+                        selection.comment_baseline,
                         PostKind::Review {
                             carries_summary: carries_summary && !keep_unconfirmed_review,
                         },
@@ -427,6 +437,7 @@ mod tests {
             &mut drafts,
             &[],
             SystemTime::now(),
+            None,
             PostKind::Review {
                 carries_summary: true,
             },

@@ -28,6 +28,8 @@ type DiscardAction = Box<dyn FnOnce(&mut Review, &mut Context<Review>)>;
 pub(super) struct Writing {
     pub drafts: Option<Drafts>,
     pub(super) check_loaded_drafts: bool,
+    confirmation_read_queued: bool,
+    pub(super) draft_lock_retry: Option<Task<()>>,
     reconciled_dirty: bool,
     draft_reconcile_observer_registered: bool,
     comment_read_started: Option<(u64, SystemTime)>,
@@ -152,13 +154,66 @@ impl Review {
     }
 
     pub(super) fn begin_drafts_write(&mut self, cx: &mut Context<Self>) -> bool {
+        self.begin_drafts_write_or_retry(cx, |_, _| {})
+    }
+
+    pub(super) fn begin_drafts_write_or_retry(
+        &mut self,
+        cx: &mut Context<Self>,
+        retry: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) -> bool {
         let writing = &mut self.comments.writing;
+        if writing.draft_lock_retry.is_some() {
+            return false;
+        }
         let Some(drafts) = writing.drafts.as_mut() else {
             return false;
         };
         let had_lock_error = drafts.lock_error().is_some();
         let was_waiting = drafts.review_is_unconfirmed();
-        let reloaded = match drafts.begin_write() {
+        let result = drafts.begin_write_now();
+        if result.is_ok() && !drafts.owns_lock() {
+            let mut drafts = drafts.clone();
+            let generation = self.generation;
+            let task = cx.background_executor().spawn(async move {
+                let result = drafts.begin_write();
+                (drafts, result)
+            });
+            writing.draft_lock_retry = Some(cx.spawn(async move |this, cx| {
+                let (drafts, result) = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    let writing = &mut this.comments.writing;
+                    writing.draft_lock_retry = None;
+                    if this.generation != generation {
+                        cx.notify();
+                        return;
+                    }
+                    if matches!(result, Ok(true)) {
+                        writing.drafts = Some(drafts);
+                    } else if let Some(current) = &mut writing.drafts {
+                        current.update_writer_from(&drafts);
+                    }
+                    if this.finish_drafts_write(result, had_lock_error, was_waiting, cx) {
+                        retry(this, cx);
+                    }
+                });
+            }));
+            self.write_changed(cx);
+            return false;
+        }
+        self.finish_drafts_write(result, had_lock_error, was_waiting, cx)
+    }
+
+    fn finish_drafts_write(
+        &mut self,
+        result: anyhow::Result<bool>,
+        had_lock_error: bool,
+        was_waiting: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let writing = &mut self.comments.writing;
+        let drafts = writing.drafts.as_ref().unwrap();
+        let reloaded = match result {
             Ok(reloaded) => reloaded,
             Err(error) => {
                 super::warn_comments(&self.session, "comments.draft_error_detail", &error);
@@ -235,6 +290,13 @@ impl Review {
             self.comments.writing.check_loaded_drafts = true;
             if self.comments.read_task.is_none() {
                 self.read_comments_for_drafts(cx);
+            } else if !self
+                .comments
+                .writing
+                .comment_read_started
+                .is_some_and(|(generation, _)| generation == self.comments.read_generation)
+            {
+                self.comments.writing.confirmation_read_queued = true;
             }
         }
     }
@@ -242,6 +304,22 @@ impl Review {
     fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
         if self.comments.writing.send_task.is_some() {
             return;
+        }
+        if self.comments.writing.confirmation_read_queued
+            && self.comments.read_task.is_none()
+            && !self.comments.resolve_read_pending
+            && self.comments.resolving.is_empty()
+        {
+            self.comments.writing.confirmation_read_queued = false;
+            if self
+                .comments
+                .writing
+                .drafts
+                .as_ref()
+                .is_some_and(Drafts::has_unconfirmed)
+            {
+                self.read_comments_for_drafts(cx);
+            }
         }
         let Some(read_at) = self.comment_read_started() else {
             return;
@@ -269,6 +347,7 @@ impl Review {
     /// A send, a reload or a version switch is running, so writing waits.
     pub(in crate::review) fn writes_wait(&self) -> bool {
         self.comments.writing.send_task.is_some()
+            || self.comments.writing.draft_lock_retry.is_some()
             || self.reloading
             || self.pending_version.is_some()
     }
@@ -510,7 +589,11 @@ impl Review {
         ) {
             return;
         }
-        if !self.begin_drafts_write(cx) {
+        let retry_destination = destination.clone();
+        let retry_edit = edit.clone();
+        if !self.begin_drafts_write_or_retry(cx, move |this, cx| {
+            this.open_composer(retry_destination, retry_edit, cx);
+        }) {
             return;
         }
         let (edit, original) = edit.map_or((None, String::new()), |(id, body)| (Some(id), body));
@@ -584,7 +667,8 @@ impl Review {
         {
             return;
         }
-        if self.begin_drafts_write(cx)
+        let retry_id = id.to_owned();
+        if self.begin_drafts_write_or_retry(cx, move |this, cx| this.delete_draft(&retry_id, cx))
             && let Some(mut drafts) = self.comments.writing.drafts.clone()
             && drafts.remove(id)
         {
@@ -908,7 +992,8 @@ impl Review {
             self.transient_notice("comments.busy", cx);
             return;
         }
-        if !self.begin_drafts_write(cx) {
+        let retry_id = id.to_owned();
+        if !self.begin_drafts_write_or_retry(cx, move |this, cx| this.edit_draft(&retry_id, cx)) {
             return;
         }
         let Some(draft) = self.drafts().find(|draft| draft.id() == id) else {

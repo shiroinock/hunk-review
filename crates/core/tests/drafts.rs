@@ -271,6 +271,35 @@ fn a_replaced_writer_lock_does_not_let_a_stale_window_save() {
 }
 
 #[test]
+fn an_error_reading_lock_metadata_preserves_the_held_lock() {
+    let (_temp, dirs, pr) = fixture();
+    let parent = dirs.state.join("drafts/github.com/o/r");
+    let backup = parent.with_extension("backup");
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    drafts.begin_write().unwrap();
+    fs::rename(&parent, &backup).unwrap();
+    fs::write(&parent, "not a directory").unwrap();
+    drafts.check_writer_lock();
+    assert!(drafts.owns_lock());
+    assert!(!drafts.writable());
+    assert!(drafts.begin_write_now().is_err());
+    let error = drafts.lock_error().unwrap();
+    assert!(error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotADirectory)
+    }));
+    assert!(drafts.owns_lock());
+    fs::remove_file(&parent).unwrap();
+    fs::rename(backup, parent).unwrap();
+    let mut other = Drafts::load(&dirs, &pr).unwrap();
+    other.begin_write_now().unwrap();
+    assert!(!other.owns_lock());
+    assert!(!drafts.begin_write_now().unwrap());
+    assert!(drafts.writable());
+}
+
+#[test]
 fn writer_reload_validates_the_stored_pr_against_the_canonical_pr() {
     let (_temp, dirs, pr) = fixture();
     let mut writer = Drafts::load(&dirs, &pr).unwrap();
@@ -370,13 +399,22 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
     }
     drafts.mark_unconfirmed(&ids, started).unwrap();
     drafts.save().unwrap();
+    drop(drafts);
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut legacy = Drafts::load(&dirs, &pr).unwrap();
+    for draft in document["drafts"].as_array_mut().unwrap() {
+        draft["unconfirmedAfter"] = json!("2026-12-04T08:00:00Z");
+    }
+    fs::write(path, document.to_string()).unwrap();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
     assert_eq!(
         Drafts::load(&dirs, &pr).unwrap().unconfirmed(&ids[0]),
         Some("2026-12-04T10:00:00Z")
     );
     let posted = Comment {
         author: Some("Viewer".into()),
-        created_at: "2026-12-04T09:55:01Z".into(),
+        created_at: "2026-12-04T08:00:01Z".into(),
         original_commit: Some("abc".into()),
         body: "Line 1\nLine 2\n".into(),
         ..Comment::default()
@@ -398,7 +436,7 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
                 posted.clone(),
                 reply("reply"),
                 Comment {
-                    created_at: "2026-12-04T09:55:00Z".into(),
+                    created_at: "2026-12-04T08:00:00Z".into(),
                     ..reply("cutoff")
                 },
                 Comment {
@@ -420,6 +458,8 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
     assert!(!drafts.reconcile(&threads));
     assert!(drafts.has_unconfirmed());
     threads.pending_review = false;
+    assert!(legacy.reconcile_at(&threads, started + Duration::from_secs(120)));
+    assert!(!legacy.iter().any(|draft| draft.id() == ids[3]));
     assert!(drafts.reconcile_at(&threads, started + Duration::from_secs(120)));
     assert_eq!(
         drafts.iter().map(Draft::id).collect::<Vec<_>>(),

@@ -4,7 +4,7 @@ use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -151,6 +151,13 @@ struct Entry {
     unconfirmed: Option<String>,
     #[serde(
         default,
+        rename = "unconfirmedAfter",
+        deserialize_with = "read_optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unconfirmed_after: Option<String>,
+    #[serde(
+        default,
         rename = "unconfirmedGroup",
         deserialize_with = "read_optional_string",
         skip_serializing_if = "Option::is_none"
@@ -172,6 +179,7 @@ impl Entry {
             "body",
             "createdAt",
             "unconfirmed",
+            "unconfirmedAfter",
             "unconfirmedGroup",
         ] {
             self.extra.remove(key);
@@ -297,8 +305,9 @@ enum LockAttempt {
     Held(Arc<DraftLock>),
 }
 
-fn try_draft_lock(path: &Path) -> Result<LockAttempt> {
+fn try_draft_lock(path: &Path, wait: Duration) -> Result<LockAttempt> {
     fs::create_dir_all(path.parent().unwrap())?;
+    let deadline = Instant::now() + wait;
     // Cleanup can replace the inode between opening and locking it.
     for _ in 0..3 {
         let open = match lock_file(path, true) {
@@ -307,7 +316,7 @@ fn try_draft_lock(path: &Path) -> Result<LockAttempt> {
         };
         match open {
             Ok(file) => {
-                if let Some(attempt) = try_opened_draft_lock(file, path)? {
+                if let Some(attempt) = try_opened_draft_lock(file, path, deadline)? {
                     return Ok(attempt);
                 }
             }
@@ -318,16 +327,29 @@ fn try_draft_lock(path: &Path) -> Result<LockAttempt> {
     Err(std::io::Error::other(t("drafts.lock_changed")).into())
 }
 
-fn try_opened_draft_lock(file: File, path: &Path) -> Result<Option<LockAttempt>> {
-    match file.try_lock() {
-        Ok(()) => {
-            let lock = DraftLock(file);
-            Ok(lock_matches(&lock.0, path)?.then(|| LockAttempt::Held(Arc::new(lock))))
+fn try_opened_draft_lock(
+    file: File,
+    path: &Path,
+    deadline: Instant,
+) -> Result<Option<LockAttempt>> {
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                let lock = DraftLock(file);
+                return Ok(lock_matches(&lock.0, path)?.then(|| LockAttempt::Held(Arc::new(lock))));
+            }
+            Err(TryLockError::WouldBlock) => {
+                if !lock_matches(&file, path)? {
+                    return Ok(None);
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Ok(Some(LockAttempt::Busy));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(20)));
+            }
+            Err(TryLockError::Error(error)) => return Err(error.into()),
         }
-        Err(TryLockError::WouldBlock) => {
-            Ok(lock_matches(&file, path)?.then_some(LockAttempt::Busy))
-        }
-        Err(TryLockError::Error(error)) => Err(error.into()),
     }
 }
 
@@ -401,46 +423,73 @@ impl Drafts {
     }
 
     pub fn writable(&self) -> bool {
-        self.may_claim || self.owns_lock()
+        self.lock_error.is_none() && (self.may_claim || self.owns_lock())
     }
 
     pub fn owns_lock(&self) -> bool {
         self.lock.is_some()
     }
 
-    fn writer_lock_matches(&self) -> bool {
-        self.lock.as_ref().is_some_and(|lock| {
-            lock_matches(&lock.0, &self.path.with_extension("json.lock")).unwrap_or(false)
-        })
-    }
-
-    pub fn check_writer_lock(&mut self) {
-        if self.owns_lock() && !self.writer_lock_matches() {
-            self.lock = None;
-            self.lock_error = Some(Arc::new(anyhow::anyhow!(t("drafts.lock_changed"))));
+    fn writer_lock_matches(&self) -> std::io::Result<bool> {
+        match &self.lock {
+            Some(lock) => lock_matches(&lock.0, &self.path.with_extension("json.lock")),
+            None => Ok(false),
         }
     }
 
-    /// Try to acquire the writer lock. Returns whether the document was reloaded.
-    /// Use `owns_lock` to distinguish an unchanged document from a busy lock.
+    pub fn check_writer_lock(&mut self) {
+        if self.owns_lock() {
+            match self.writer_lock_matches() {
+                Ok(true) => self.lock_error = None,
+                Ok(false) => {
+                    self.lock = None;
+                    self.lock_error = Some(Arc::new(anyhow::anyhow!(t("drafts.lock_changed"))));
+                }
+                Err(error) => {
+                    self.record_lock_error(error.into());
+                }
+            }
+        }
+    }
+
+    /// Try to acquire the writer lock, waiting briefly for temporary contention.
+    /// Returns whether the document was reloaded.
     pub fn begin_write(&mut self) -> Result<bool> {
-        self.acquire_writer(true)
+        self.acquire_writer(true, Duration::from_millis(100))
+    }
+
+    /// Try once without sleeping, for the UI thread.
+    pub fn begin_write_now(&mut self) -> Result<bool> {
+        self.acquire_writer(true, Duration::ZERO)
     }
 
     pub fn lock_error(&self) -> Option<&anyhow::Error> {
         self.lock_error.as_deref()
     }
 
-    fn acquire_writer(&mut self, refresh: bool) -> Result<bool> {
-        if self.writer_lock_matches() {
-            return Ok(false);
+    fn record_lock_error(&mut self, error: anyhow::Error) -> anyhow::Error {
+        let path = self.path.with_extension("json.lock");
+        let error = error.context(t_args("drafts.lock", &[("path", &path.display())]));
+        let message = format!("{error:#}");
+        self.lock_error = Some(Arc::new(error));
+        anyhow::anyhow!(message)
+    }
+
+    fn acquire_writer(&mut self, refresh: bool, wait: Duration) -> Result<bool> {
+        match self.writer_lock_matches() {
+            Ok(true) => {
+                self.lock_error = None;
+                return Ok(false);
+            }
+            Ok(false) => {}
+            Err(error) => return Err(self.record_lock_error(error.into())),
         }
         let replaced = self.lock.take().is_some();
         self.may_claim = false;
         self.lock_error = None;
         let path = self.path.with_extension("json.lock");
         let result = (|| -> Result<bool> {
-            let LockAttempt::Held(lock) = try_draft_lock(&path)? else {
+            let LockAttempt::Held(lock) = try_draft_lock(&path, wait)? else {
                 ensure!(!replaced, t("drafts.lock_changed"));
                 return Ok(false);
             };
@@ -454,18 +503,11 @@ impl Drafts {
             self.snapshot = bytes;
             Ok(changed)
         })();
-        match result.with_context(|| t_args("drafts.lock", &[("path", &path.display())])) {
-            Ok(changed) => Ok(changed),
-            Err(error) => {
-                let message = format!("{error:#}");
-                self.lock_error = Some(Arc::new(error));
-                Err(anyhow::anyhow!(message))
-            }
-        }
+        result.map_err(|error| self.record_lock_error(error))
     }
 
     pub(crate) fn ensure_writable(&mut self) -> Result<()> {
-        self.acquire_writer(false)?;
+        self.acquire_writer(false, Duration::ZERO)?;
         ensure!(self.owns_lock(), t("comments.drafts_locked"));
         Ok(())
     }
@@ -492,6 +534,7 @@ impl Drafts {
         );
         self.document.drafts.push(Entry {
             unconfirmed: None,
+            unconfirmed_after: None,
             unconfirmed_group: None,
             draft,
             extra: Extra::new(),
@@ -613,13 +656,14 @@ impl Drafts {
     }
 
     pub fn mark_unconfirmed(&mut self, ids: &[String], started: SystemTime) -> Result<()> {
-        self.mark_send_unconfirmed(ids, started, false)
+        self.mark_send_unconfirmed(ids, started, None, false)
     }
 
     pub(crate) fn mark_send_unconfirmed(
         &mut self,
         ids: &[String],
         started: SystemTime,
+        comment_baseline: Option<chrono::DateTime<chrono::FixedOffset>>,
         grouped: bool,
     ) -> Result<()> {
         let timestamp = crate::marks::timestamp(started)?;
@@ -631,6 +675,7 @@ impl Drafts {
         for entry in &mut self.document.drafts {
             if ids.iter().any(|id| id == entry.draft.id()) {
                 entry.unconfirmed = Some(timestamp.clone());
+                entry.unconfirmed_after = comment_baseline.map(|time| time.to_rfc3339());
                 entry.unconfirmed_group = group.clone();
             }
         }
@@ -725,26 +770,22 @@ impl Drafts {
             let Some(time) = entry.unconfirmed.as_deref() else {
                 return true;
             };
-            let timing = chrono::DateTime::parse_from_rfc3339(time)
-                .ok()
-                .and_then(|started| {
-                    Some((
-                        started,
-                        started.checked_sub_signed(chrono::TimeDelta::minutes(5))?,
-                    ))
-                });
-            let Some((started, since)) = timing else {
+            let Ok(started) = chrono::DateTime::parse_from_rfc3339(time) else {
                 entry.unconfirmed = None;
                 changed = true;
                 return true;
             };
+            let since = entry
+                .unconfirmed_after
+                .as_deref()
+                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok());
             let draft_body = normalized_body(match &entry.draft {
                 Draft::Comment { body, .. } | Draft::Reply { body, .. } => body,
             });
             let matching = comments
                 .iter()
                 .position(|(anchor, comment, created, body)| {
-                    *created > since
+                    since.is_none_or(|since| *created > since)
                         && *body == draft_body
                         && match &entry.draft {
                             Draft::Comment {
@@ -801,6 +842,7 @@ impl Drafts {
             }
             if entry.unconfirmed.is_none() {
                 changed |= entry.unconfirmed_group.take().is_some();
+                changed |= entry.unconfirmed_after.take().is_some();
             }
             true
         });
@@ -909,7 +951,9 @@ mod tests {
         let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let retry = started + Duration::from_secs(120);
         drafts.set_review("summary", ReviewEvent::Approve);
-        drafts.mark_send_unconfirmed(&ids, started, true).unwrap();
+        drafts
+            .mark_send_unconfirmed(&ids, started, None, true)
+            .unwrap();
         drafts.mark_review_unconfirmed(&ids, started).unwrap();
         let mut threads = Threads {
             viewer: "viewer".into(),
@@ -937,7 +981,7 @@ mod tests {
         // A saved link from an older version can still point at a retried draft.
         let mut stale_link = drafts.clone();
         stale_link
-            .mark_send_unconfirmed(&ids[..1], retry, true)
+            .mark_send_unconfirmed(&ids[..1], retry, None, true)
             .unwrap();
         threads.threads[0].comments.push(posted(1, retry));
         assert!(stale_link.reconcile_at(&threads, retry));
@@ -962,7 +1006,7 @@ mod tests {
         assert_eq!(original_only.count(), 1);
         threads.threads[0].comments.pop();
         drafts
-            .mark_send_unconfirmed(&ids[..1], retry, true)
+            .mark_send_unconfirmed(&ids[..1], retry, None, true)
             .unwrap();
         threads.threads[0].comments.push(posted(1, retry));
         assert!(drafts.reconcile_at(&threads, retry));
@@ -981,17 +1025,40 @@ mod tests {
         let _writer = DraftLock(file);
         let open = lock_file(&path, false).unwrap();
         assert!(matches!(
-            try_opened_draft_lock(open, &path).unwrap(),
+            try_opened_draft_lock(open, &path, Instant::now()).unwrap(),
             Some(LockAttempt::Busy)
         ));
         let stale = lock_file(&path, false).unwrap();
         fs::remove_file(&path).unwrap();
         drop(lock_file(&path, true).unwrap());
-        assert!(try_opened_draft_lock(stale, &path).unwrap().is_none());
+        assert!(
+            try_opened_draft_lock(stale, &path, Instant::now())
+                .unwrap()
+                .is_none()
+        );
         assert!(matches!(
-            try_draft_lock(&path).unwrap(),
+            try_draft_lock(&path, Duration::ZERO).unwrap(),
             LockAttempt::Held(_)
         ));
+    }
+
+    #[test]
+    fn a_lock_released_during_the_retry_window_can_be_claimed() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("draft.lock");
+        let holder = lock_file(&path, true).unwrap();
+        holder.try_lock().unwrap();
+        assert!(matches!(
+            try_draft_lock(&path, Duration::ZERO).unwrap(),
+            LockAttempt::Busy
+        ));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            drop(DraftLock(holder));
+        });
+        let claim = try_draft_lock(&path, Duration::from_millis(100));
+        release.join().unwrap();
+        assert!(matches!(claim.unwrap(), LockAttempt::Held(_)));
     }
 
     #[test]
