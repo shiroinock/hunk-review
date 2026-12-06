@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, App, AvailableSpace, Context, InteractiveElement, IntoElement, ParentElement,
-    ScrollStrategy, Styled, Task, canvas, div, point, px, size,
+    ScrollStrategy, SharedString, Styled, Task, canvas, div, point, px, size,
 };
 use hunk_review_core::hunk::{Block, Layout};
 use hunk_review_core::i18n::{t, t_args};
@@ -23,6 +23,50 @@ use super::{DiffView, FileState, Ready, Review, State, SyntaxSpans, TabId};
 
 /// Height of the Compare from bar, kept when the bar is empty.
 const COMPARE_BAR_HEIGHT: f32 = 40.0;
+
+struct CompareOptions {
+    items: [(&'static str, Option<CompareFrom>); 3],
+    selected: usize,
+}
+
+impl CompareOptions {
+    fn new(pinned: Option<&str>, current: &CompareFrom) -> Self {
+        Self {
+            items: [
+                ("review.compare_last", Some(CompareFrom::Last)),
+                (
+                    "review.compare_pinned",
+                    pinned.map(|sha| CompareFrom::Pinned(sha.to_owned())),
+                ),
+                ("review.compare_main", Some(CompareFrom::Main)),
+            ],
+            selected: match current {
+                CompareFrom::Last => 0,
+                CompareFrom::Pinned(_) => 1,
+                CompareFrom::Main => 2,
+            },
+        }
+    }
+
+    fn disabled_items(&self) -> impl Iterator<Item = usize> + '_ {
+        self.items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, mode))| mode.is_none().then_some(index))
+    }
+}
+
+fn compare_headers(mode: &CompareFrom, from: &str, to: &str) -> (SharedString, SharedString) {
+    let left = match mode {
+        CompareFrom::Last => "review.compare_header_last",
+        CompareFrom::Pinned(_) => "review.compare_header_pinned",
+        CompareFrom::Main => "review.compare_header_main",
+    };
+    (
+        t_args(left, &[("sha", &short_sha(from))]).into(),
+        t_args("review.compare_header_viewing", &[("sha", &short_sha(to))]).into(),
+    )
+}
 
 pub struct NormalDiff {
     pub(super) diff: FileDiff,
@@ -170,16 +214,15 @@ impl Review {
     }
 
     pub(super) fn compare_control(&self, cx: &Context<Self>) -> impl IntoElement {
-        let mut options = vec![(CompareFrom::Last, t("review.compare_last"))];
-        if let Some(sha) = &self.pinned {
-            options.push((CompareFrom::Pinned(sha.clone()), t("review.compare_pinned")));
-        }
-        options.push((CompareFrom::Main, t("review.compare_main")));
-        let selected = options
-            .iter()
-            .position(|(mode, _)| mode == &self.compare_from)
-            .unwrap_or(0);
-        let labels: Vec<_> = options.iter().map(|(_, label)| *label).collect();
+        let options = CompareOptions::new(self.pinned.as_deref(), &self.compare_from);
+        let control = SegmentedControl::new(
+            "compare-from",
+            t("review.compare_from"),
+            options.items.iter().map(|(key, _)| t(key)),
+            options.selected,
+        )
+        .size(Size::Sm)
+        .disabled_items(options.disabled_items());
         let view = cx.entity();
         div()
             .flex()
@@ -187,51 +230,31 @@ impl Review {
             .gap(px(space::S2))
             .text_size(px(text::SM))
             .child(t("review.compare_from"))
-            .child(
-                SegmentedControl::new("compare-from", t("review.compare_from"), labels, selected)
-                    .size(Size::Sm)
-                    .on_select(move |i, _, cx| {
-                        if let Some((mode, _)) = options.get(i) {
-                            view.update(cx, |this, cx| this.set_compare_from(mode.clone(), cx));
-                        }
-                    }),
-            )
+            .child(control.on_select(move |i, _, cx| {
+                if let Some((_, Some(mode))) = options.items.get(i) {
+                    view.update(cx, |this, cx| this.set_compare_from(mode.clone(), cx));
+                }
+            }))
     }
 
-    /// The bar under the Viewing line: `Compare from`, the two versions being compared, and
-    /// how to pin. It keeps its height on other tabs and in the comment section, so the header
-    /// does not grow in the frame that scrolls to a hunk.
-    pub(super) fn compare_bar(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
-        let bar = div()
-            .id("compare-bar")
-            .flex_none()
-            .h(px(COMPARE_BAR_HEIGHT))
-            .flex()
-            .overflow_hidden()
-            .items_center()
-            .gap(px(space::S3))
-            .px(px(space::S3))
-            .rounded(px(lievre_gpui::tokens::radius::SM))
-            .text_size(px(text::SM));
-        if self.in_comment_section() || !matches!(ready.active_tab(), Some(TabId::Pr(_))) {
-            return bar.into_any_element();
+    fn compare_file(&self, ready: &Ready) -> Option<usize> {
+        match ready.active_tab() {
+            Some(TabId::Pr(file)) if !self.in_comment_section() => Some(file),
+            _ => None,
         }
-        let p = cx.palette();
-        let to = ready.opened.shown_head();
+    }
+
+    fn compare_versions<'a>(&'a self, ready: &'a Ready, file: usize) -> (&'a str, &'a str) {
         // The diff is built from the merge-base of the shown version, not the timeline's.
         // Last viewed and Pinned name their version only while it is drawn for this file or
         // being loaded for it; otherwise the diff is the PR diff from the merge-base.
-        let file = match ready.active_tab() {
-            Some(TabId::Pr(file)) => Some(file),
-            _ => None,
-        };
         let drawn = self
             .comment_comparison()
-            .filter(|(compared, _)| Some(*compared) == file)
+            .filter(|(compared, _)| *compared == file)
             .map(|(_, head)| head)
             .or_else(|| {
                 let request = self.comparison.request.as_ref()?;
-                if Some(request.at.file) != file
+                if request.at.file != file
                     || request.at.generation != self.generation
                     || request.at.view_generation != self.view_generation
                     || self.comparison.pending.is_none()
@@ -249,6 +272,54 @@ impl Review {
                 drawn.unwrap_or(ready.opened.merge_base.as_str())
             }
         };
+        (from, ready.opened.shown_head())
+    }
+
+    pub(super) fn sync_compare_headers(&self, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let Some(file) = self.compare_file(ready) else {
+            return;
+        };
+        let Some(FileState::Shown {
+            view: DiffView::Split(view, blocks),
+            ..
+        }) = ready.files.get(&file)
+        else {
+            return;
+        };
+        let (from, to) = self.compare_versions(ready, file);
+        let headers = compare_headers(&self.compare_from, from, to);
+        if blocks.borrow().split_headers.as_ref() == Some(&headers) {
+            return;
+        }
+        blocks.borrow_mut().split_headers = Some(headers.clone());
+        // PR splits always have the header from their first layout. Lievre puts it
+        // outside the scrolling list, so a queued hunk reveal still targets the same row.
+        view.update(cx, |view, cx| view.set_headers(Some(headers), cx));
+    }
+
+    /// The bar under the Viewing line: `Compare from`, the two versions being compared, and
+    /// how to pin. It keeps its height on other tabs and in the comment section, so the header
+    /// does not grow in the frame that scrolls to a hunk.
+    pub(super) fn compare_bar(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
+        let bar = div()
+            .id("compare-bar")
+            .flex_none()
+            .h(px(COMPARE_BAR_HEIGHT))
+            .flex()
+            .overflow_hidden()
+            .items_center()
+            .gap(px(space::S3))
+            .px(px(space::S3))
+            .rounded(px(lievre_gpui::tokens::radius::SM))
+            .text_size(px(text::SM));
+        let Some(file) = self.compare_file(ready) else {
+            return bar.into_any_element();
+        };
+        let p = cx.palette();
+        let (from, to) = self.compare_versions(ready, file);
         bar.debug_selector(|| "compare-bar".into())
             .bg(hsla(p.info_soft))
             .child(self.compare_control(cx))
@@ -603,7 +674,13 @@ impl Review {
                     .unwrap_or(normal_top)
             })
         };
-        *view.blocks().borrow_mut() = Default::default();
+        {
+            let mut blocks = view.blocks().borrow_mut();
+            *blocks = super::DiffBlocks {
+                split_headers: blocks.split_headers.take(),
+                ..Default::default()
+            };
+        }
         match &view {
             DiffView::Unified(view, ..) => view.update(cx, |view, cx| {
                 view.set_diff(diff, cx);
@@ -1110,4 +1187,62 @@ fn splice_comparison(
         following.rows = relocate(following.rows.start)..relocate(following.rows.end);
     }
     (diff, Some(numbers))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compare_options_keep_pinned_in_the_middle() {
+        let modes = [
+            CompareFrom::Last,
+            CompareFrom::Pinned("1234567".into()),
+            CompareFrom::Main,
+        ];
+        let keys = [
+            "review.compare_last",
+            "review.compare_pinned",
+            "review.compare_main",
+        ];
+
+        for (index, mode) in modes.iter().enumerate() {
+            let options = CompareOptions::new(Some("1234567"), mode);
+            assert_eq!(options.items.each_ref().map(|(key, _)| *key), keys);
+            assert_eq!(options.selected, index);
+            assert_eq!(options.items[index].1.as_ref(), Some(mode));
+            assert_eq!(options.disabled_items().next(), None);
+        }
+
+        for index in [0, 2] {
+            let options = CompareOptions::new(None, &modes[index]);
+            assert_eq!(options.items.each_ref().map(|(key, _)| *key), keys);
+            assert_eq!(options.selected, index);
+            assert_eq!(options.items[index].1.as_ref(), Some(&modes[index]));
+            assert_eq!(options.disabled_items().collect::<Vec<_>>(), [1]);
+        }
+    }
+
+    #[test]
+    fn compare_headers_show_short_shas_and_mode_labels() {
+        let from = "1234567890";
+        let to = "abcdef0123";
+        // The process-wide locale may be either language, so the texts come from the catalog.
+        for (mode, key) in [
+            (CompareFrom::Last, "review.compare_header_last"),
+            (
+                CompareFrom::Pinned(from.into()),
+                "review.compare_header_pinned",
+            ),
+            (CompareFrom::Main, "review.compare_header_main"),
+        ] {
+            let (left, right) = compare_headers(&mode, from, to);
+            assert_eq!(left.as_ref(), t_args(key, &[("sha", &"1234567")]));
+            assert!(left.contains("1234567") && !left.contains("{sha}"), "{left}");
+            assert_eq!(
+                right.as_ref(),
+                t_args("review.compare_header_viewing", &[("sha", &"abcdef0")])
+            );
+        }
+    }
 }

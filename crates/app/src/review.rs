@@ -71,6 +71,7 @@ pub enum DiffView {
 #[derive(Default)]
 pub struct DiffBlocks {
     thread_blocks: Vec<DiffBlock>,
+    split_headers: Option<(SharedString, SharedString)>,
     comment_gutter: Option<bool>,
     revision: Option<u64>,
     width: Option<Pixels>,
@@ -1985,6 +1986,7 @@ impl Render for Review {
         self.sync_comment_placement(cx);
         self.sync_comment_blocks(window, cx);
         self.finish_comment_reveal(cx);
+        self.sync_compare_headers(cx);
         self.update_comment_diff_visibility();
         self.focus_write_input(window, cx);
         let (focus, _) = self.focus.get_or_insert_with(|| {
