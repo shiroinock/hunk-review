@@ -19,10 +19,10 @@ use lievre_gpui::ui::segmented::SegmentedControl;
 use lievre_gpui::ui::{ActiveTheme, hsla, mono};
 
 use super::versions::short_sha;
+use super::{DiffView, FileState, Ready, Review, State, SyntaxSpans, TabId};
 
 /// Height of the Compare from bar, kept when the bar is empty.
 const COMPARE_BAR_HEIGHT: f32 = 40.0;
-use super::{DiffView, FileState, Ready, Review, State, SyntaxSpans, TabId};
 
 pub struct NormalDiff {
     pub(super) diff: FileDiff,
@@ -199,13 +199,31 @@ impl Review {
         let p = cx.palette();
         let to = ready.opened.shown_head();
         // The diff is built from the merge-base of the shown version, not the timeline's.
+        // Last viewed and Pinned name their version only while it is drawn for this file or
+        // being loaded for it; otherwise the diff is the PR diff from the merge-base.
+        let file = match ready.active_tab() {
+            Some(TabId::Pr(file)) => Some(file),
+            _ => None,
+        };
+        let drawn = self
+            .comment_comparison()
+            .filter(|(compared, _)| Some(*compared) == file)
+            .map(|(_, head)| head)
+            .or_else(|| {
+                let request = self.comparison.request.as_ref()?;
+                if Some(request.at.file) != file || self.comparison.pending.is_none() {
+                    return None;
+                }
+                match &request.source {
+                    Source::Last(sha) | Source::Pinned(sha) => Some(sha.as_str()),
+                    Source::Unavailable => None,
+                }
+            });
         let from = match &self.compare_from {
             CompareFrom::Main => ready.opened.merge_base.as_str(),
-            CompareFrom::Pinned(sha) => sha.as_str(),
-            CompareFrom::Last => self
-                .comment_comparison()
-                .filter(|(file, _)| Some(TabId::Pr(*file)) == ready.active_tab())
-                .map_or(ready.opened.merge_base.as_str(), |(_, head)| head),
+            CompareFrom::Pinned(_) | CompareFrom::Last => {
+                drawn.unwrap_or(ready.opened.merge_base.as_str())
+            }
         };
         bar.debug_selector(|| "compare-bar".into())
             .bg(hsla(p.info_soft))
@@ -214,7 +232,8 @@ impl Review {
                 div()
                     .id("compare-range")
                     .debug_selector(|| "compare-range".into())
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .font(mono(weight::REGULAR))
                     .text_size(px(text::MONO_MIN))
                     .child(t_args(
