@@ -116,6 +116,43 @@ fn fixture() -> (tempfile::TempDir, Dirs, PrRef) {
 }
 
 #[test]
+fn malformed_optional_review_fields_are_ignored_without_losing_drafts() {
+    let (_temp, dirs, pr) = fixture();
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut document = json!({
+        "version": 1,
+        "pr": pr,
+        "drafts": [
+            {"kind":"reply","id":"reply","replyTo":42,"body":"reply",
+             "createdAt":"2026-12-04T10:00:00Z","unconfirmedGroup": {}}
+        ],
+        "review": {
+            "body": "summary", "event": 42, "unconfirmedGroup": false,
+            "unconfirmedDrafts": ["reply", 42], "future": true
+        }
+    });
+    fs::write(&path, document.to_string()).unwrap();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    assert_eq!(drafts.count(), 1);
+    assert_eq!(drafts.review_body(), Some("summary"));
+    assert_eq!(drafts.review_event(), None);
+    drafts.save().unwrap();
+    document["drafts"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("unconfirmedGroup");
+    let review = document["review"].as_object_mut().unwrap();
+    for key in ["event", "unconfirmedGroup", "unconfirmedDrafts"] {
+        review.remove(key);
+    }
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
+        document
+    );
+}
+
+#[test]
 fn draft_lock_is_nonblocking_and_shared_by_writer_clones() {
     let (_temp, dirs, pr) = fixture();
     let mut writer = Drafts::load(&dirs, &pr).unwrap();

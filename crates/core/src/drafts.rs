@@ -152,6 +152,7 @@ struct Entry {
     #[serde(
         default,
         rename = "unconfirmedGroup",
+        deserialize_with = "read_optional_string",
         skip_serializing_if = "Option::is_none"
     )]
     unconfirmed_group: Option<String>,
@@ -188,7 +189,11 @@ impl Entry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReviewSummary {
     body: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
     event: Option<String>,
     #[serde(
         default,
@@ -198,7 +203,15 @@ struct ReviewSummary {
     unconfirmed: Option<String>,
     #[serde(
         default,
+        rename = "unconfirmedGroup",
+        deserialize_with = "read_optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unconfirmed_group: Option<String>,
+    #[serde(
+        default,
         rename = "unconfirmedDrafts",
+        deserialize_with = "read_linked_drafts",
         skip_serializing_if = "Vec::is_empty"
     )]
     unconfirmed_drafts: Vec<String>,
@@ -206,11 +219,37 @@ struct ReviewSummary {
     extra: Extra,
 }
 
+impl ReviewSummary {
+    fn clear_confirmation(&mut self) {
+        self.unconfirmed = None;
+        self.unconfirmed_group = None;
+        self.unconfirmed_drafts.clear();
+    }
+}
+
+fn read_optional_string<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(Value::deserialize(deserializer)?
+        .as_str()
+        .map(str::to_owned))
+}
+
+fn read_linked_drafts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
 fn read_confirmation_time<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Option<String>, D::Error> {
     Ok(Option::<Value>::deserialize(deserializer)?
         .map(|value| value.as_str().unwrap_or_default().to_owned()))
+}
+
+fn confirmation_group(timestamp: &str, ids: &[String]) -> Option<String> {
+    ids.first().map(|id| format!("{timestamp}/{id}"))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -500,12 +539,12 @@ impl Drafts {
             body: String::new(),
             event: None,
             unconfirmed: None,
+            unconfirmed_group: None,
             unconfirmed_drafts: Vec::new(),
             extra: Extra::new(),
         });
         review.body = body.into();
-        review.unconfirmed = None;
-        review.unconfirmed_drafts.clear();
+        review.clear_confirmation();
     }
 
     pub fn set_review(&mut self, body: impl Into<String>, event: ReviewEvent) {
@@ -584,10 +623,11 @@ impl Drafts {
         grouped: bool,
     ) -> Result<()> {
         let timestamp = crate::marks::timestamp(started)?;
-        let group = ids
-            .first()
-            .filter(|_| grouped)
-            .map(|id| format!("{timestamp}/{id}"));
+        let group = if grouped {
+            confirmation_group(&timestamp, ids)
+        } else {
+            None
+        };
         for entry in &mut self.document.drafts {
             if ids.iter().any(|id| id == entry.draft.id()) {
                 entry.unconfirmed = Some(timestamp.clone());
@@ -605,7 +645,9 @@ impl Drafts {
         if let Some(review) = &mut self.document.review
             && review.unconfirmed.is_none()
         {
-            review.unconfirmed = Some(crate::marks::timestamp(started)?);
+            let timestamp = crate::marks::timestamp(started)?;
+            review.unconfirmed_group = confirmation_group(&timestamp, ids);
+            review.unconfirmed = Some(timestamp);
             review.unconfirmed_drafts = ids.to_vec();
         }
         Ok(())
@@ -630,7 +672,7 @@ impl Drafts {
         let mut review_sent = false;
         let mut sent_groups = std::collections::HashSet::new();
         let mut review_grace_elapsed = false;
-        let mut linked = &[][..];
+        let mut review_group = None;
         if let Some(review) = &mut self.document.review
             && let Some(time) = &review.unconfirmed
         {
@@ -638,11 +680,14 @@ impl Drafts {
                 Ok(started) => {
                     review_grace_elapsed = now.signed_duration_since(started.to_utc())
                         >= chrono::TimeDelta::minutes(2);
-                    linked = &review.unconfirmed_drafts;
+                    // Older files stored the group on draft entries only.
+                    review_group = review
+                        .unconfirmed_group
+                        .clone()
+                        .or_else(|| confirmation_group(time, &review.unconfirmed_drafts));
                 }
                 Err(_) => {
-                    review.unconfirmed = None;
-                    review.unconfirmed_drafts.clear();
+                    review.clear_confirmation();
                     changed = true;
                 }
             }
@@ -670,12 +715,10 @@ impl Drafts {
             })
             .collect();
         self.document.drafts.retain_mut(|entry| {
-            let linked_draft = linked.iter().any(|id| id == entry.draft.id());
-            if review_sent && linked_draft
-                || entry
-                    .unconfirmed_group
-                    .as_ref()
-                    .is_some_and(|group| sent_groups.contains(group))
+            if entry
+                .unconfirmed_group
+                .as_ref()
+                .is_some_and(|group| sent_groups.contains(group))
             {
                 return false;
             }
@@ -721,8 +764,8 @@ impl Drafts {
                 });
             if let Some(index) = matching {
                 comments.swap_remove(index);
-                review_sent |= linked_draft;
                 if let Some(group) = &entry.unconfirmed_group {
+                    review_sent |= review_group.as_ref() == Some(group);
                     sent_groups.insert(group.clone());
                 }
                 changed = true;
@@ -762,20 +805,28 @@ impl Drafts {
             true
         });
         if review_sent {
-            self.document
-                .drafts
-                .retain(|entry| !linked.iter().any(|id| id == entry.draft.id()));
             self.clear_review();
-        } else if review_grace_elapsed
-            && !linked.is_empty()
-            && !self.document.drafts.iter().any(|entry| {
-                entry.unconfirmed.is_some() && linked.iter().any(|id| id == entry.draft.id())
-            })
+        } else if let Some(group) = review_group
             && let Some(review) = &mut self.document.review
         {
-            review.unconfirmed = None;
-            review.unconfirmed_drafts.clear();
-            changed = true;
+            let before = review.unconfirmed_drafts.len();
+            review.unconfirmed_drafts.retain(|id| {
+                self.document.drafts.iter().any(|entry| {
+                    entry.draft.id() == id
+                        && entry.unconfirmed.is_some()
+                        && entry
+                            .unconfirmed_group
+                            .as_ref()
+                            .is_none_or(|active| active == &group)
+                })
+            });
+            if review_grace_elapsed && review.unconfirmed_drafts.is_empty() {
+                review.clear_confirmation();
+                changed = true;
+            } else if review.unconfirmed_drafts.len() != before {
+                review.unconfirmed_group = Some(group);
+                changed = true;
+            }
         }
         changed
     }
@@ -829,6 +880,97 @@ fn normalized_body(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::comments::{Comment, Thread};
+    use std::time::Duration;
+
+    #[test]
+    fn only_a_match_in_the_original_group_confirms_a_waiting_summary() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            config: temp.path().join("config"),
+            cache: temp.path().join("cache"),
+            state: temp.path().join("state"),
+        };
+        let pr = PrRef {
+            host: "example.com".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 1,
+        };
+        let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+        let ids: Vec<_> = (1..=3)
+            .map(|root| {
+                let draft = Draft::reply(root, format!("reply {root}")).unwrap();
+                let id = draft.id().to_owned();
+                drafts.add(draft).unwrap();
+                id
+            })
+            .collect();
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let retry = started + Duration::from_secs(120);
+        drafts.set_review("summary", ReviewEvent::Approve);
+        drafts.mark_send_unconfirmed(&ids, started, true).unwrap();
+        drafts.mark_review_unconfirmed(&ids, started).unwrap();
+        let mut threads = Threads {
+            viewer: "viewer".into(),
+            author: None,
+            complete: true,
+            pending_review: false,
+            threads: vec![Thread {
+                truncated: true,
+                comments: [2, 3]
+                    .map(|root| Comment {
+                        database_id: Some(root),
+                        ..Comment::default()
+                    })
+                    .into(),
+                ..Thread::default()
+            }],
+        };
+        let posted = |root, at| Comment {
+            author: Some("viewer".into()),
+            reply_to: Some(root),
+            body: format!("reply {root}"),
+            created_at: crate::marks::timestamp(at).unwrap(),
+            ..Comment::default()
+        };
+        // A saved link from an older version can still point at a retried draft.
+        let mut stale_link = drafts.clone();
+        stale_link
+            .mark_send_unconfirmed(&ids[..1], retry, true)
+            .unwrap();
+        threads.threads[0].comments.push(posted(1, retry));
+        assert!(stale_link.reconcile_at(&threads, retry));
+        assert!(stale_link.review_is_unconfirmed());
+        assert_eq!(stale_link.count(), 2);
+        threads.threads[0].comments.pop();
+
+        assert!(drafts.reconcile_at(&threads, retry));
+        assert!(drafts.unconfirmed(&ids[0]).is_none());
+        assert_eq!(
+            drafts.document.review.as_ref().unwrap().unconfirmed_drafts,
+            ids[1..]
+        );
+        drafts.save().unwrap();
+        drop(drafts);
+        let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+        let mut original_only = drafts.clone();
+        threads.threads[0].comments.push(posted(2, started));
+        assert!(original_only.reconcile_at(&threads, retry));
+        assert!(original_only.review_body().is_none());
+        assert_eq!(original_only.iter().next().unwrap().id(), ids[0]);
+        assert_eq!(original_only.count(), 1);
+        threads.threads[0].comments.pop();
+        drafts
+            .mark_send_unconfirmed(&ids[..1], retry, true)
+            .unwrap();
+        threads.threads[0].comments.push(posted(1, retry));
+        assert!(drafts.reconcile_at(&threads, retry));
+        assert!(drafts.review_is_unconfirmed());
+        assert_eq!(drafts.review_body(), Some("summary"));
+        assert_eq!(drafts.review_event(), Some(ReviewEvent::Approve));
+        assert_eq!(drafts.count(), 2);
+    }
 
     #[test]
     fn a_busy_lock_on_a_replaced_inode_requires_reopening() {

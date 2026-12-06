@@ -1503,11 +1503,18 @@ fn cleanup_removes_only_unlocked_draft_locks_without_drafts() {
                 now: std::time::SystemTime::now(),
                 dry_run,
             },
-            |path, _| {
+            |path, reason| {
                 if path.extension().is_some_and(|ext| ext == "lock") {
+                    assert_eq!(
+                        reason,
+                        hunk_review_core::i18n::t("cleanup.unused_draft_lock")
+                    );
                     if dry_run && path.ends_with("pr-1.json.lock") {
                         let file = std::fs::File::open(path).unwrap();
                         file.try_lock().unwrap();
+                    }
+                    if !dry_run {
+                        assert!(!path.exists());
                     }
                     reports.push(path.to_owned());
                 }
@@ -1533,6 +1540,46 @@ fn cleanup_removes_only_unlocked_draft_locks_without_drafts() {
     drop(second);
     assert_eq!(clean(false, true), [path(2)]);
     assert!(!path(2).exists());
+}
+
+#[test]
+fn orphan_draft_cleanup_keeps_scanning_after_an_unremovable_lock() {
+    use std::fs::{self, File, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (f, runner, git, _) = mark_fixture();
+    let root = f.dirs.state.join("drafts/example.com/o");
+    let blocked_repo = root.join("a");
+    let other_repo = root.join("z");
+    for repo in [&blocked_repo, &other_repo] {
+        fs::create_dir_all(repo).unwrap();
+        File::create(repo.join("pr-1.json.lock")).unwrap();
+    }
+    fs::set_permissions(&blocked_repo, Permissions::from_mode(0o500)).unwrap();
+    let result = run(
+        &f.dirs,
+        &Cleanup {
+            unused_days: 0,
+            closed: true,
+        },
+        &runner,
+        &git,
+        None,
+        RunOptions {
+            now: std::time::SystemTime::now(),
+            dry_run: false,
+        },
+        |_, _| {},
+    );
+    fs::set_permissions(&blocked_repo, Permissions::from_mode(0o700)).unwrap();
+    assert!(!other_repo.join("pr-1.json.lock").exists());
+    if blocked_repo.join("pr-1.json.lock").exists() {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("pr-1.json.lock"));
+    } else {
+        // A privileged test runner can unlink from a read-only directory.
+        result.unwrap();
+    }
 }
 
 #[test]

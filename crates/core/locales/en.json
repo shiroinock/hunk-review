@@ -20,6 +20,7 @@
   "cleanup.defer_refs": "Marks unreadable. Ref cleanup deferred",
   "cleanup.expired": "Closed for 30+ days",
   "cleanup.dry_run": "Dry run shows candidates. Actual cleanup skips items in use.",
+  "cleanup.unused_draft_lock": "Unused draft lock",
   "cleanup.failed": "Cleanup failed ({error})",
   "cleanup.heartbeat": "Worktree heartbeat failed ({error})",
   "cleanup.merged": "Merged",

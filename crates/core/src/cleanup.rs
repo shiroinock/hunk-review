@@ -857,32 +857,54 @@ impl Cleaner<'_> {
 
     fn orphan_draft_locks(&self, report: &mut impl FnMut(&Path, &str)) -> Result<()> {
         let root = Drafts::root(self.dirs);
+        let mut error = None;
         for repo in repository_dirs(&root)? {
-            if !matches!(directory_state(&root, &repo)?, DirectoryState::Present) {
-                continue;
-            }
-            for entry in fs::read_dir(repo)? {
-                let entry = entry?;
-                let lock_path = entry.path();
-                if pr_at(&root, &lock_path, ".json.lock").is_none() || !entry.file_type()?.is_file()
-                {
+            let entries = (|| -> Result<_> {
+                match directory_state(&root, &repo)? {
+                    DirectoryState::Present => Ok(Some(fs::read_dir(&repo)?)),
+                    _ => Ok(None),
+                }
+            })();
+            let entries = match entries {
+                Ok(Some(entries)) => entries,
+                Ok(None) => continue,
+                Err(failure) => {
+                    error.get_or_insert_with(|| failure.context(repo.display().to_string()));
                     continue;
                 }
-                let draft_path = lock_path.with_extension("");
-                if present(&draft_path)? {
-                    continue;
-                }
-                if self.dry_run {
-                    report(&lock_path, t("cleanup.expired"));
-                    continue;
-                }
-                let lock = try_existing_lock(&lock_path)?;
-                if matches!(lock, CleanupLock::Held { .. }) && !present(&draft_path)? {
-                    fs::remove_file(&lock_path)?;
-                    report(&lock_path, t("cleanup.expired"));
+            };
+            for entry in entries {
+                let result = (|| -> Result<()> {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if pr_at(&root, &path, ".json.lock").is_some() && entry.file_type()?.is_file() {
+                        self.orphan_draft_lock(&path, report)
+                            .with_context(|| path.display().to_string())?;
+                    }
+                    Ok(())
+                })();
+                if let Err(failure) = result {
+                    error.get_or_insert(failure);
                 }
             }
         }
+        error.map_or(Ok(()), Err)
+    }
+
+    fn orphan_draft_lock(&self, path: &Path, report: &mut impl FnMut(&Path, &str)) -> Result<()> {
+        let draft_path = path.with_extension("");
+        if present(&draft_path)? {
+            return Ok(());
+        }
+        if !self.dry_run {
+            let lock = try_existing_lock(path)?;
+            if !matches!(lock, CleanupLock::Held { .. }) || present(&draft_path)? {
+                return Ok(());
+            }
+            fs::remove_file(path)?;
+            drop(lock);
+        }
+        report(path, t("cleanup.unused_draft_lock"));
         Ok(())
     }
 

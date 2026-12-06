@@ -20,6 +20,7 @@
   "cleanup.defer_refs": "見た印を読めないため ref の掃除を次回に回す",
   "cleanup.expired": "閉じて 30 日以上",
   "cleanup.dry_run": "掃除の候補を表示します。使用中の項目は実際の掃除では削除しません。",
+  "cleanup.unused_draft_lock": "使われていない下書きロック",
   "cleanup.failed": "掃除に失敗 ({error})",
   "cleanup.heartbeat": "worktree の使用時刻を定期更新できない ({error})",
   "cleanup.merged": "マージ済み",

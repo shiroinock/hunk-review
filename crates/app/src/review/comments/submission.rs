@@ -423,10 +423,10 @@ impl Review {
             versions: scope.versions.clone(),
             anchors: scope.anchors.clone(),
         };
-        let mut drafts = self.comments.writing.drafts.clone().unwrap();
         if waiting && !summary.is_empty() {
+            let mut drafts = self.comments.writing.drafts.clone().unwrap();
             drafts.set_review(&summary, event);
-            if !self.persist_drafts(drafts.clone(), Ok(()), cx) {
+            if !self.persist_drafts(drafts, Ok(()), cx) {
                 self.comments
                     .writing
                     .send
@@ -436,6 +436,7 @@ impl Review {
                 return;
             }
         }
+        let mut drafts = self.comments.writing.drafts.clone().unwrap();
         let roots = self.reply_roots();
         let session = self.session.clone();
         let task = cx.background_executor().spawn(async move {
