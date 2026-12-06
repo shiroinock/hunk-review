@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Focusable, Pixels, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
+use hunk_review_core::comments::Rootless;
 use hunk_review_core::config::{Config, Dirs};
 use hunk_review_core::i18n::set_test_locale;
 use hunk_review_core::interdiff::{CompareFrom, PreviousDiff};
@@ -795,6 +796,111 @@ fn reply_drafts_tab_activation_space_and_close_guard(cx: &mut TestAppContext) {
     }) if body == "reply-body"),
         "{drafts:?}"
     );
+}
+
+#[gpui::test]
+fn a_saved_reply_to_a_rootless_thread_is_unplaced_and_unsendable(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let draft = Draft::reply(42, "Saved reply".into()).unwrap();
+    let draft_id = draft.id().to_owned();
+    let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    drafts.add(draft).unwrap();
+    drafts.save().unwrap();
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+            let thread = threads
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == "visible")
+                .unwrap();
+            thread.can_reply = true;
+            thread.rootless = Rootless::Rootless;
+            thread.comments[0].database_id = Some(42);
+            thread.comments[0].is_reply = true;
+            review.update_comment_threads(threads, cx);
+            review.start_reply("visible", cx);
+            assert!(review.comments.writing.compose.is_none());
+        });
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+    assert!(cx.debug_bounds("comment-reply-control").is_none());
+    assert!(cx.debug_bounds("draft-panel").is_none());
+
+    click(cx, &review, "send-review-control");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !cx.update(|_, cx| review.read(cx).sendable(cx).is_some()) {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+        cx.run_until_parked();
+        draw(cx);
+    }
+    assert_eq!(
+        cx.update(|_, cx| review.read(cx).sendable(cx)),
+        Some((0, vec![draft_id]))
+    );
+    assert!(cx.debug_bounds("draft-panel").is_some());
+
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+            let thread = threads
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == "visible")
+                .unwrap();
+            thread.rootless = Rootless::Rooted;
+            thread.comments[0].is_reply = false;
+            review.update_comment_threads(threads, cx);
+            assert_eq!(review.sendable(cx), Some((1, Vec::new())));
+        });
+    });
+}
+
+#[test]
+fn reply_target_is_the_first_non_pending_root_with_a_database_id() {
+    use super::super::write::thread_root;
+
+    let mut thread = Thread {
+        comments: vec![
+            Comment {
+                database_id: Some(1),
+                pending: true,
+                ..Comment::default()
+            },
+            Comment {
+                database_id: Some(2),
+                is_reply: true,
+                ..Comment::default()
+            },
+            Comment::default(),
+            Comment {
+                database_id: Some(3),
+                ..Comment::default()
+            },
+            Comment {
+                database_id: Some(4),
+                ..Comment::default()
+            },
+        ],
+        ..Thread::default()
+    };
+    assert_eq!(thread_root(&thread), Some(3));
+    for state in [Rootless::Rootless, Rootless::Unknown] {
+        thread.rootless = state;
+        assert_eq!(thread_root(&thread), None);
+    }
+    thread.rootless = Rootless::Rooted;
+    thread.comments.truncate(3);
+    assert_eq!(thread_root(&thread), None);
+    thread.comments.clear();
+    assert_eq!(thread_root(&thread), None);
 }
 
 #[gpui::test]
@@ -2052,6 +2158,187 @@ fn switching_versions_reads_comments_while_an_old_resolve_is_pending(cx: &mut Te
         });
     });
     wait_for_review(cx, &review);
+}
+
+#[gpui::test]
+fn comment_badges_and_hidden_toggle_follow_the_thread_on_both_surfaces(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
+    for (file_only, index, panel) in [
+        (false, 3, "comment-inline-visible"),
+        (true, 0, "comment-thread-panel"),
+    ] {
+        let fixture = Fixture::with_file_comment(file_only);
+        let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+        cx.simulate_resize(size(px(900.0), px(900.0)));
+        wait_for_review(cx, &review);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let thread =
+                    &mut Arc::make_mut(review.comments.threads.as_mut().unwrap()).threads[index];
+                thread.outdated = true;
+                thread.can_reply = true;
+                let comment = &mut thread.comments[0];
+                comment.id = "node-comment".into();
+                comment.database_id = Some(1);
+                comment.minimized = true;
+                comment.minimized_reason = Some("OFF_TOPIC".into());
+                comment.edited = true;
+                comment.body = "First paragraph\n\nSecond paragraph\n\nThird paragraph".into();
+                review.invalidate_comment_targets();
+                review.open_thread(index, cx);
+            });
+        });
+        wait_for_review(cx, &review);
+        let collapsed_height = cx.debug_bounds(panel).unwrap().size.height;
+        assert!(cx.debug_bounds("comment-outdated").is_some());
+        assert!(cx.debug_bounds("comment-detail-0").is_none());
+        assert!(cx.debug_bounds("comment-edited-0").is_none());
+        assert!(cx.debug_bounds("comment-reply-control").is_some());
+
+        click(cx, &review, "comment-hidden-toggle-0");
+        assert!(cx.debug_bounds("comment-detail-0").is_some());
+        assert!(cx.debug_bounds("comment-edited-0").is_some());
+        assert!(cx.debug_bounds(panel).unwrap().size.height > collapsed_height);
+        click(cx, &review, "comment-hidden-toggle-0");
+        assert!(cx.debug_bounds("comment-detail-0").is_none());
+        assert_eq!(
+            cx.debug_bounds(panel).unwrap().size.height,
+            collapsed_height
+        );
+
+        for rootless in [Rootless::Rootless, Rootless::Unknown] {
+            cx.update(|_, cx| {
+                review.update(cx, |review, cx| {
+                    let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+                    let thread = &mut threads.threads[index];
+                    thread.rootless = rootless;
+                    thread.outdated = false;
+                    thread.comments[0].edited = false;
+                    thread.comments[0].minimized = false;
+                    review.update_comment_threads(threads, cx);
+                });
+            });
+            wait_for_review(cx, &review);
+            assert!(cx.debug_bounds("comment-outdated").is_none());
+            assert!(cx.debug_bounds("comment-detail-0").is_some());
+            assert!(cx.debug_bounds("comment-edited-0").is_none());
+            assert!(cx.debug_bounds("comment-hidden-toggle-0").is_none());
+            assert!(cx.debug_bounds("comment-reply-control").is_none());
+        }
+    }
+}
+
+#[test]
+fn only_other_threads_are_kept_in_the_panel_height_cache_after_a_toggle() {
+    let threads = ["one", "toggled", "two"].map(|id| Thread {
+        id: id.into(),
+        ..Thread::default()
+    });
+    let retained = other_thread_panel_keys(&threads, "toggled");
+    assert_eq!(
+        retained
+            .iter()
+            .map(|thread| thread.id.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two"]
+    );
+}
+
+#[gpui::test]
+fn refreshing_threads_prunes_missing_visible_and_reordered_expansions(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut before = (**review.comments.threads.as_ref().unwrap()).clone();
+            let thread = &mut before.threads[0];
+            let thread_id = thread.id.clone();
+            let hidden = |id: &str| Comment {
+                id: id.into(),
+                minimized: true,
+                ..Comment::default()
+            };
+            thread.comments = vec![
+                hidden("stays-hidden"),
+                hidden("shown-by-github"),
+                hidden("deleted"),
+                hidden(""),
+            ];
+            let removed_thread = &mut before.threads[1];
+            let removed_thread_id = removed_thread.id.clone();
+            removed_thread.comments = vec![hidden("removed-thread-comment")];
+            review.update_comment_threads(before.clone(), cx);
+            for (id, key) in [
+                (&thread_id, HiddenCommentId::Node("stays-hidden".into())),
+                (&thread_id, HiddenCommentId::Node("shown-by-github".into())),
+                (&thread_id, HiddenCommentId::Node("deleted".into())),
+                (&thread_id, HiddenCommentId::Position(3)),
+                (
+                    &removed_thread_id,
+                    HiddenCommentId::Node("removed-thread-comment".into()),
+                ),
+            ] {
+                review.toggle_hidden_comment((id.clone(), key), cx);
+            }
+            let review_id = cx.entity_id();
+            assert_eq!(cx.global::<ExpandedHiddenComments>().0[&review_id].len(), 5);
+
+            let mut after = before;
+            after.threads.remove(1);
+            let comments = &mut after.threads[0].comments;
+            comments[1].minimized = false;
+            comments.remove(2);
+            comments.push(hidden(""));
+            comments.swap(0, 2);
+            review.update_comment_threads(after, cx);
+
+            let expanded = &cx.global::<ExpandedHiddenComments>().0[&review_id];
+            assert_eq!(expanded.len(), 1);
+            assert!(expanded.contains(&(thread_id, HiddenCommentId::Node("stays-hidden".into()))));
+        });
+    });
+}
+
+#[test]
+fn hidden_comment_labels_localize_known_reasons_and_preserve_unknown_ones() {
+    for (wire, key) in [
+        ("SPAM", "comments.hidden_reason.spam"),
+        ("AbUsE", "comments.hidden_reason.abuse"),
+        ("OFF_TOPIC", "comments.hidden_reason.off_topic"),
+        ("Off-Topic", "comments.hidden_reason.off_topic"),
+        ("OUTDATED", "comments.hidden_reason.outdated"),
+        ("Duplicate", "comments.hidden_reason.duplicate"),
+        ("RESOLVED", "comments.hidden_reason.resolved"),
+    ] {
+        assert_eq!(minimized_reason(wire), t(key));
+    }
+    assert_eq!(minimized_reason("NEW_REASON"), "NEW_REASON");
+    let mut comment = Comment {
+        author: Some("reviewer".into()),
+        minimized_reason: Some("OFF_TOPIC".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        hidden_label(&comment),
+        t_args(
+            "comments.hidden_with_reason",
+            &[
+                ("reason", &t("comments.hidden_reason.off_topic")),
+                ("login", &"reviewer"),
+            ],
+        )
+    );
+    comment.minimized_reason = None;
+    assert_eq!(
+        hidden_label(&comment),
+        t_args("comments.hidden", &[("login", &"reviewer")])
+    );
+    let ghost = t_args("comments.hidden", &[("login", &t("comments.ghost"))]);
+    comment.author = Some("GhOsT".into());
+    assert_eq!(hidden_label(&comment), ghost);
+    comment.author = None;
+    assert_eq!(hidden_label(&comment), ghost);
 }
 
 #[gpui::test]

@@ -5,7 +5,7 @@ use gpui::{
     IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
     Subscription, Task, Window, div, px, size,
 };
-use hunk_review_core::comments::{CommentAnchor, Side, Thread};
+use hunk_review_core::comments::{CommentAnchor, Rootless, Side, Thread};
 use hunk_review_core::drafts::{Draft, Drafts};
 use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::timeline::{CommitState, TimelineEntry};
@@ -87,7 +87,14 @@ pub(super) fn draft_body(draft: &Draft) -> &str {
 }
 
 pub(super) fn thread_root(thread: &Thread) -> Option<u64> {
-    thread.comments.first()?.database_id
+    if thread.rootless != Rootless::Rooted {
+        return None;
+    }
+    thread
+        .comments
+        .iter()
+        .filter(|comment| !comment.pending && !comment.is_reply)
+        .find_map(|comment| comment.database_id)
 }
 
 impl Review {

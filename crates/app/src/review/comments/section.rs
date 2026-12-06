@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -7,21 +7,21 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, AppContext, AvailableSpace, Context, InteractiveElement, IntoElement,
-    ParentElement, Pixels, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
+    AnyElement, App, AppContext, AvailableSpace, Context, EntityId, Global, InteractiveElement,
+    IntoElement, ParentElement, Pixels, ScrollStrategy, StatefulInteractiveElement, Styled, Task,
     UniformListScrollHandle, Window, canvas, div, point, px, size, uniform_list,
 };
 use hunk_review_core::comments::{
-    self, CommentAnchor, Fallback, FallbackRow, Side, SinceStatus, Thread, Threads,
+    self, Comment, CommentAnchor, Fallback, FallbackRow, Side, SinceStatus, Thread, Threads,
 };
 use hunk_review_core::hunk::{Layout, Mode, Text};
-use hunk_review_core::i18n::t;
+use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::interdiff::PreviousVersion;
 use hunk_review_core::session::{FileView, Opened};
 use hunk_review_core::timeline::Timeline;
 use lievre_gpui::core::diff::{FileDiff, Kind};
 use lievre_gpui::tokens::{space, text, weight};
-use lievre_gpui::ui::button::{Badge, Button, Size};
+use lievre_gpui::ui::button::{Badge, Button, Size, Variant};
 use lievre_gpui::ui::code_view::{NUMBER_GAP, ROW};
 use lievre_gpui::ui::diff::BlockSide;
 use lievre_gpui::ui::markdown::MarkdownText;
@@ -387,6 +387,7 @@ impl Review {
         threads: &Threads,
         cx: &mut Context<Self>,
     ) {
+        self.prune_expanded_hidden_comments(&threads.threads, cx);
         let find = |id: &str| threads.threads.iter().find(|thread| thread.id == id);
         if let Some(mut section) = self.comments.section.take() {
             if let Some(thread) = find(&section.thread.id) {
@@ -1031,6 +1032,158 @@ pub(super) fn estimated_panel_width(cx: &App) -> Pixels {
     digit * 40.0 + px(2.0 * space::S3)
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum HiddenCommentId {
+    Node(String),
+    Database(u64),
+    Position(usize),
+}
+
+impl HiddenCommentId {
+    fn new(comment: &Comment, index: usize) -> Self {
+        if !comment.id.is_empty() {
+            Self::Node(comment.id.clone())
+        } else if let Some(id) = comment.database_id {
+            Self::Database(id)
+        } else {
+            Self::Position(index)
+        }
+    }
+
+    fn in_hidden_comments(&self, thread: &Thread) -> bool {
+        thread.comments.iter().enumerate().any(|(index, comment)| {
+            comment.minimized
+                && match self {
+                    Self::Node(id) => comment.id == *id,
+                    Self::Database(id) => comment.id.is_empty() && comment.database_id == Some(*id),
+                    Self::Position(position) => {
+                        comment.id.is_empty() && comment.database_id.is_none() && index == *position
+                    }
+                }
+        })
+    }
+}
+
+type HiddenComment = (String, HiddenCommentId);
+
+/// The inline blocks and the fixed thread panel share expansion state within a review.
+#[derive(Default)]
+struct ExpandedHiddenComments(HashMap<EntityId, HashSet<HiddenComment>>);
+
+impl Global for ExpandedHiddenComments {}
+
+impl Review {
+    fn prune_expanded_hidden_comments(&self, threads: &[Thread], cx: &mut Context<Self>) {
+        let review = cx.entity_id();
+        if cx
+            .try_global::<ExpandedHiddenComments>()
+            .and_then(|state| state.0.get(&review))
+            .is_none_or(HashSet::is_empty)
+        {
+            return;
+        }
+        let expanded = &mut cx.global_mut::<ExpandedHiddenComments>().0;
+        expanded.get_mut(&review).unwrap().retain(|(id, key)| {
+            let Some(thread) = threads.iter().find(|thread| thread.id == *id) else {
+                return false;
+            };
+            if matches!(key, HiddenCommentId::Position(_))
+                && !self
+                    .threads()
+                    .iter()
+                    .any(|old| old.id == *id && old.comments == thread.comments)
+            {
+                // A position only identifies a comment within the unchanged list.
+                return false;
+            }
+            key.in_hidden_comments(thread)
+        });
+    }
+
+    fn toggle_hidden_comment(&mut self, comment: HiddenComment, cx: &mut Context<Self>) {
+        if !self
+            .threads()
+            .iter()
+            .any(|thread| thread.id == comment.0 && comment.1.in_hidden_comments(thread))
+        {
+            return;
+        }
+        let retained_panels = other_thread_panel_keys(self.threads(), &comment.0);
+        let id = cx.entity_id();
+        let reviews = &mut cx.default_global::<ExpandedHiddenComments>().0;
+        let first_toggle = !reviews.contains_key(&id);
+        let expanded = reviews.entry(id).or_default();
+        if !expanded.remove(&comment) {
+            expanded.insert(comment);
+        }
+        if first_toggle {
+            cx.on_release(move |_, cx| {
+                cx.global_mut::<ExpandedHiddenComments>().0.remove(&id);
+            })
+            .detach();
+        }
+        // The hidden row and the expanded Markdown have different measured heights.
+        self.comments
+            .panel_heights
+            .get_mut()
+            .retain_threads(&retained_panels);
+        self.comments.block_revision += 1;
+        cx.notify();
+    }
+}
+
+fn other_thread_panel_keys(threads: &[Thread], toggled: &str) -> Vec<Thread> {
+    // The cache's retention API reads only the thread ids.
+    threads
+        .iter()
+        .filter(|thread| thread.id != toggled)
+        .map(|thread| Thread {
+            id: thread.id.clone(),
+            ..Thread::default()
+        })
+        .collect()
+}
+
+fn comment_author(comment: &Comment) -> &str {
+    comment
+        .author
+        .as_deref()
+        .filter(|login| !login.eq_ignore_ascii_case("ghost"))
+        .unwrap_or_else(|| t("comments.ghost"))
+}
+
+fn minimized_reason(reason: &str) -> &str {
+    match reason.to_ascii_lowercase().replace('_', "-").as_str() {
+        "spam" => t("comments.hidden_reason.spam"),
+        "abuse" => t("comments.hidden_reason.abuse"),
+        "off-topic" => t("comments.hidden_reason.off_topic"),
+        "outdated" => t("comments.hidden_reason.outdated"),
+        "duplicate" => t("comments.hidden_reason.duplicate"),
+        "resolved" => t("comments.hidden_reason.resolved"),
+        _ => reason,
+    }
+}
+
+fn hidden_label(comment: &Comment) -> String {
+    let login = comment_author(comment);
+    if let Some(reason) = comment.minimized_reason.as_deref() {
+        t_args(
+            "comments.hidden_with_reason",
+            &[("reason", &minimized_reason(reason)), ("login", &login)],
+        )
+    } else {
+        t_args("comments.hidden", &[("login", &login)])
+    }
+}
+
+fn outdated_badge() -> impl IntoElement {
+    div()
+        .id("comment-outdated")
+        .debug_selector(|| "comment-outdated".into())
+        .flex_none()
+        .child(Badge::new(t("comments.outdated")))
+}
+
 fn thread_panel_element(
     thread: &Thread,
     history: Option<&History>,
@@ -1078,7 +1231,10 @@ fn thread_panel_element(
         let label = format!("{} · {}", t("comments.resolved"), author(thread));
         return panel
             .flex()
+            .items_center()
+            .gap(px(space::S2))
             .child(toggle("expand", label.into()))
+            .when(thread.outdated, |panel| panel.child(outdated_badge()))
             .into_any_element();
     }
     let action = thread.can_toggle_resolution().then(|| {
@@ -1109,6 +1265,9 @@ fn thread_panel_element(
                 let _ = review.update(cx, |review, cx| review.start_reply(&id, cx));
             })
     });
+    let expanded_hidden = cx
+        .try_global::<ExpandedHiddenComments>()
+        .and_then(|state| state.0.get(&review.entity_id()));
     let change = |(index, item): (usize, &Change)| {
         div()
             .id(("comment-change", index))
@@ -1126,6 +1285,7 @@ fn thread_panel_element(
         .enumerate()
         .peekable();
     let mut entries = Vec::new();
+    let mut anonymous_comments = None;
     for (index, comment) in thread.comments.iter().enumerate() {
         while index > 0
             && changes.peek().is_some_and(|(_, item)| {
@@ -1140,35 +1300,108 @@ fn thread_panel_element(
         {
             entries.extend(changes.next().map(|item| change(item).into_any_element()));
         }
-        entries.push(
-            div()
-                .id(("comment-message", index))
-                .debug_selector(move || format!("comment-message-{index}"))
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2))
-                        .child(
-                            comment
-                                .author
-                                .as_deref()
-                                .unwrap_or_else(|| t("comments.ghost"))
-                                .to_owned(),
-                        )
-                        .child(
-                            div()
-                                .text_color(hsla(p.muted))
-                                .child(comment.created_at.clone()),
-                        ),
+        let mut entry = div()
+            .id(("comment-message", index))
+            .debug_selector(move || format!("comment-message-{index}"))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(space::S1));
+        let mut show_body = true;
+        if comment.minimized {
+            let key = (id.clone(), HiddenCommentId::new(comment, index));
+            let anonymous_list = matches!(key.1, HiddenCommentId::Position(_)).then(|| {
+                Rc::clone(
+                    anonymous_comments.get_or_insert_with(|| Rc::new(thread.comments.clone())),
                 )
-                .child(MarkdownText::new(&comment.body))
-                .into_any_element(),
-        );
+            });
+            show_body = expanded_hidden.is_some_and(|expanded| expanded.contains(&key));
+            let review = review.clone();
+            let button = Button::new(
+                "hidden-toggle",
+                t(if show_body {
+                    "comments.hide"
+                } else {
+                    "comments.show"
+                }),
+            )
+            .variant(Variant::Ghost)
+            .size(Size::Sm)
+            .on_click(move |_, _, cx| {
+                let _ = review.update(cx, |review, cx| {
+                    if anonymous_list.as_ref().is_none_or(|list| {
+                        review
+                            .threads()
+                            .iter()
+                            .any(|thread| thread.id == key.0 && thread.comments == **list)
+                    }) {
+                        review.toggle_hidden_comment(key.clone(), cx);
+                    }
+                });
+            });
+            entry = entry.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2))
+                    .px(px(space::S2))
+                    .bg(hsla(p.surface_sunken))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(hsla(p.muted))
+                            .child(hidden_label(comment)),
+                    )
+                    .when(index == 0 && thread.outdated, |row| {
+                        row.child(outdated_badge())
+                    })
+                    .child(
+                        div()
+                            .id("comment-hidden-toggle-control")
+                            .debug_selector(move || format!("comment-hidden-toggle-{index}"))
+                            .flex_none()
+                            .child(button),
+                    ),
+            );
+        }
+        if show_body {
+            entry = entry.child(
+                div()
+                    .id("comment-detail")
+                    .debug_selector(move || format!("comment-detail-{index}"))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S1))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2))
+                            .child(comment_author(comment).to_owned())
+                            .child(
+                                div()
+                                    .text_color(hsla(p.muted))
+                                    .child(comment.created_at.clone()),
+                            )
+                            .when(comment.edited, |row| {
+                                row.child(
+                                    div()
+                                        .id("comment-edited")
+                                        .debug_selector(move || format!("comment-edited-{index}"))
+                                        .text_color(hsla(p.muted))
+                                        .child(format!("· {}", t("comments.edited"))),
+                                )
+                            })
+                            .when(index == 0 && thread.outdated && !comment.minimized, |row| {
+                                row.child(outdated_badge())
+                            }),
+                    )
+                    .child(MarkdownText::new(&comment.body)),
+            );
+        }
+        entries.push(entry.into_any_element());
         if index == 0
             && history
                 .is_some_and(|history| history.fallback == Some(FallbackReason::OriginalMissing))
