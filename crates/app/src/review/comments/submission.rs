@@ -128,6 +128,7 @@ fn outcome(result: &SendResult) -> (&'static str, Option<String>) {
         None => "comments.sent",
         Some(Stopped::Blocked(Blocked::PendingReview)) => "comments.pending",
         Some(Stopped::Blocked(Blocked::HeadMoved)) => "comments.head_moved",
+        Some(Stopped::Blocked(Blocked::EmptySummary)) => "comments.needs_summary",
         Some(Stopped::Send(SendError::Unknown { .. })) => "comments.send_unknown",
         Some(Stopped::Send(_)) => "comments.send_failed",
         Some(Stopped::Save(_)) if result.sent > 0 || result.reviews_sent > 0 => {

@@ -338,7 +338,9 @@ mod tests {
                 original_commit: None,
                 diff_hunk: String::new(),
                 reply_to: None,
+                ..Default::default()
             }],
+            ..Default::default()
         };
         let key = PanelHeightKey {
             width: comment_measurement_width(px(300.0)),
