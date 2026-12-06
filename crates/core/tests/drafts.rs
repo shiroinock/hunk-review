@@ -141,6 +141,39 @@ fn draft_lock_is_nonblocking_and_shared_by_writer_clones() {
 }
 
 #[test]
+fn an_empty_read_creates_nothing_and_the_first_writer_claims_the_lock() {
+    let (_temp, dirs, pr) = fixture();
+    let mut first = Drafts::load(&dirs, &pr).unwrap();
+    let mut second = Drafts::load(&dirs, &pr).unwrap();
+    assert!(first.writable() && second.writable());
+    assert!(!dirs.state.exists());
+    first.begin_write().unwrap();
+    assert!(first.owns_lock());
+    second.begin_write().unwrap();
+    assert!(!second.writable());
+    first.set_review("latest", ReviewEvent::Comment);
+    first.save().unwrap();
+    drop(first);
+    let reopened = Drafts::load(&dirs, &pr).unwrap();
+    assert!(reopened.owns_lock());
+    assert_eq!(reopened.review_body(), Some("latest"));
+}
+
+#[test]
+fn a_stale_unlocked_snapshot_cannot_overwrite_a_newer_save() {
+    let (_temp, dirs, pr) = fixture();
+    let mut stale = Drafts::load(&dirs, &pr).unwrap();
+    let mut writer = Drafts::load(&dirs, &pr).unwrap();
+    writer.set_review_body("new");
+    writer.save().unwrap();
+    drop(writer);
+    stale.set_review_body("stale");
+    assert!(stale.save().is_err());
+    stale.begin_write().unwrap();
+    assert_eq!(stale.review_body(), Some("new"));
+}
+
+#[test]
 fn a_lock_open_error_still_loads_readable_drafts() {
     let (_temp, dirs, pr) = fixture();
     let mut writer = Drafts::load(&dirs, &pr).unwrap();
@@ -319,8 +352,21 @@ fn reconciliation_waits_for_full_threads_and_the_two_minute_grace_period() {
     assert!(drafts.unconfirmed(&ids[0]).is_some());
     assert!(drafts.unconfirmed(&ids[1]).is_some());
     assert!(drafts.unconfirmed(&ids[2]).is_none());
+    assert!(drafts.needs_confirmation_read(started + Duration::from_secs(119)));
+    assert!(!drafts.needs_confirmation_read(grace_elapsed));
+    threads.threads[0].comments.push(Comment {
+        body: "reply".into(),
+        author: Some("viewer".into()),
+        reply_to: Some(1),
+        is_reply: true,
+        created_at: drafts.unconfirmed(&ids[1]).unwrap().into(),
+        ..Comment::default()
+    });
+    assert!(drafts.reconcile_at(&threads, grace_elapsed));
+    assert!(!drafts.iter().any(|draft| draft.id() == ids[1]));
+    assert!(drafts.unconfirmed(&ids[0]).is_some());
     threads.threads[0].truncated = false;
     assert!(drafts.reconcile_at(&threads, grace_elapsed));
     assert!(!drafts.has_unconfirmed());
-    assert_eq!(drafts.count(), 4);
+    assert_eq!(drafts.count(), 3);
 }

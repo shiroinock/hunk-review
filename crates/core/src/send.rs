@@ -200,6 +200,7 @@ pub struct SendResult {
     pub stopped: Option<Stopped>,
     pub rejected_commit: Option<String>,
     pub unconfirmed_save_error: Option<anyhow::Error>,
+    pub drafts_saved: bool,
 }
 
 fn other(error: anyhow::Error) -> Stopped {
@@ -217,9 +218,8 @@ fn record_send_error(
     review: bool,
     result: &mut SendResult,
 ) -> Stopped {
-    if matches!(error, SendError::Unknown { .. })
-        && (!ids.is_empty() || review)
-        && let Err(save_error) = drafts
+    if matches!(error, SendError::Unknown { .. }) && (!ids.is_empty() || review) {
+        match drafts
             .mark_unconfirmed(ids, started)
             .and_then(|()| {
                 if review {
@@ -229,8 +229,10 @@ fn record_send_error(
                 }
             })
             .and_then(|()| drafts.save().or_else(|_| drafts.save()))
-    {
-        result.unconfirmed_save_error = Some(save_error);
+        {
+            Ok(()) => result.drafts_saved = true,
+            Err(save_error) => result.unconfirmed_save_error = Some(save_error),
+        }
     }
     Stopped::Send(error)
 }
@@ -306,10 +308,12 @@ fn execute(
                     if drafts.review_body().is_some() {
                         drafts.clear_review();
                         drafts.save().map_err(Stopped::Save)?;
+                        result.drafts_saved = true;
                     }
                 } else {
                     drafts.set_review(selection.summary, selection.event);
                     drafts.save().map_err(Stopped::Save)?;
+                    result.drafts_saved = true;
                 }
             }
             summary_saved = true;
@@ -369,6 +373,7 @@ fn execute(
         if drafts.save().is_err() {
             drafts.save().map_err(Stopped::Save)?;
         }
+        result.drafts_saved = true;
     }
     Ok(())
 }

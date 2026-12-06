@@ -226,9 +226,13 @@ impl Review {
         let Some(head) = self.head.clone() else {
             return;
         };
+        if !self.begin_drafts_write(cx) {
+            return;
+        }
         self.clear_hint();
         self.comments.writing.notice = None;
         self.reconcile_drafts(cx);
+        self.refresh_unconfirmed_drafts(cx);
         let drafts = self.comments.writing.drafts.clone().unwrap();
         let event = if self.own_pull_request() || drafts.review_is_unconfirmed() {
             ReviewEvent::Comment
@@ -359,7 +363,10 @@ impl Review {
             .drafts
             .as_ref()
             .is_some_and(Drafts::review_is_unconfirmed);
-        let summary = if waiting || summary.trim().is_empty() {
+        if waiting && !summary.is_empty() {
+            return;
+        }
+        let summary = if summary.trim().is_empty() {
             String::new()
         } else {
             summary.to_owned()
@@ -415,7 +422,11 @@ impl Review {
             super::warn_comments(&self.session, "comments.draft_error_detail", error);
         }
         let writing = &mut self.comments.writing;
-        writing.unconfirmed_save_failed = result.unconfirmed_save_error.is_some();
+        if result.unconfirmed_save_error.is_some() {
+            writing.unconfirmed_save_failed = true;
+        } else if result.drafts_saved {
+            writing.unconfirmed_save_failed = false;
+        }
         writing.drafts = Some(drafts);
         // Keep the summary only when GitHub surely created nothing; after an
         // unknown failure a second press could post the same review twice.
@@ -436,7 +447,7 @@ impl Review {
         writing.hint = None;
         writing.notice = Some(outcome(&result));
         self.comments.block_revision += 1;
-        self.read_comments(cx);
+        self.read_comments_for_drafts(cx);
         cx.notify();
     }
 
@@ -522,12 +533,14 @@ impl Review {
         let (count, mut unsendable) = self.sendable(cx).unwrap_or_default();
         let drafts = self.comments.writing.drafts.as_ref()?;
         let waiting = drafts.review_is_unconfirmed();
+        let waiting_with_input = waiting && !summary.is_empty();
         unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
         let own = self.own_pull_request();
         let disabled = !self.send_available()
             || send.scope.is_none()
             || (send.event != ReviewEvent::Comment && own)
+            || waiting_with_input
             || !can_submit(send.event, count, if waiting { "" } else { summary });
         let latest = match (&self.state, &self.head) {
             (State::Ready(ready), Some(head))
@@ -601,6 +614,13 @@ impl Review {
                     },
                     |panel| panel.child(send.input.clone()),
                 )
+                .children(waiting_with_input.then(|| {
+                    div()
+                        .id("unconfirmed-summary-input")
+                        .debug_selector(|| "unconfirmed-summary-input".into())
+                        .text_color(hsla(p.warning))
+                        .child(t("comments.unconfirmed_summary_input"))
+                }))
                 .children(needs_summary.then(|| {
                     div()
                         .text_color(hsla(p.warning))

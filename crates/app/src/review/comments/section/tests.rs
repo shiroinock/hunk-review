@@ -861,7 +861,7 @@ fn a_draft_lock_open_error_uses_the_draft_error_notice(cx: &mut TestAppContext) 
         "drafts/{}/{}/{}/pr-{}.json.lock",
         pr.host, pr.owner, pr.repo, pr.number,
     ));
-    fs::remove_file(&lock).unwrap();
+    fs::create_dir_all(lock.parent().unwrap()).unwrap();
     fs::create_dir(lock).unwrap();
     let (review, cx) = writing_window(cx, &fixture);
     wait_for_review(cx, &review);
@@ -875,12 +875,15 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
     cx: &mut TestAppContext,
 ) {
     use hunk_review_core::comments::ReviewEvent;
-    use hunk_review_core::drafts::Drafts;
+    use hunk_review_core::drafts::{Draft, Drafts};
 
     for rewrite in [false, true] {
         let fixture = Fixture::new();
         let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
         drafts.set_review("Maybe sent", ReviewEvent::Approve);
+        drafts
+            .add(Draft::reply(42, "A sendable reply".into()).unwrap())
+            .unwrap();
         drafts.save().unwrap();
         drop(drafts);
         let pr = &fixture.opened.pr;
@@ -892,10 +895,29 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
             r#""event": "APPROVE""#,
             r#""event": "APPROVE", "unconfirmed": "2026-12-04T10:00:00Z""#,
         );
-        fs::write(path, json).unwrap();
+        fs::write(&path, json).unwrap();
         let (review, cx) = writing_window(cx, &fixture);
         wait_for_review(cx, &review);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+                threads.threads[3].comments[0].database_id = Some(42);
+                review.update_comment_threads(threads, cx);
+            });
+        });
+        wait_for_review(cx, &review);
         click(cx, &review, "send-review-control");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !cx.update(|_, cx| review.read(cx).sendable(cx).is_some()) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            cx.run_until_parked();
+            draw(cx);
+        }
+        assert_eq!(
+            cx.update(|_, cx| review.read(cx).sendable(cx).unwrap().0),
+            1
+        );
         assert!(cx.debug_bounds("unconfirmed-review").is_some());
         cx.update(|_, cx| {
             let send = review.read(cx).comments.writing.send.as_ref().unwrap();
@@ -903,16 +925,77 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
             assert!(send.input.read(cx).text().is_empty());
         });
         if rewrite {
+            cx.update(|_, cx| {
+                review.update(cx, |review, _| {
+                    review.comments.writing.unconfirmed_save_failed = true;
+                });
+            });
+            let backup = path.with_extension("backup");
+            fs::rename(&path, &backup).unwrap();
+            fs::create_dir(&path).unwrap();
             cx.simulate_input("New summary");
+            draw(cx);
+            assert!(cx.debug_bounds("unconfirmed-summary-input").is_some());
+            submit_textarea(cx);
+            assert!(cx.debug_bounds("unconfirmed-review").is_some());
+            cx.update(|_, cx| {
+                let writing = &review.read(cx).comments.writing;
+                assert!(writing.send_task.is_none());
+                assert!(writing.unconfirmed_save_failed);
+                assert_eq!(
+                    writing.send.as_ref().unwrap().input.read(cx).text(),
+                    "New summary"
+                );
+            });
+            fs::remove_dir(&path).unwrap();
+            fs::rename(backup, &path).unwrap();
+            cx.simulate_input(" revised");
         } else {
             click(cx, &review, "delete-unconfirmed-review-control");
         }
         draw(cx);
         assert!(cx.debug_bounds("unconfirmed-review").is_none());
+        assert!(!cx.update(|_, cx| review.read(cx).comments.writing.unconfirmed_save_failed));
         let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
         assert_eq!(persisted.review_event(), None);
         assert!(!persisted.review_is_unconfirmed());
     }
+}
+
+#[gpui::test]
+fn opening_send_refreshes_an_unconfirmed_draft_after_an_untracked_read(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    let draft = Draft::reply(42, "No matching reply".into()).unwrap();
+    let id = draft.id().to_owned();
+    drafts.add(draft).unwrap();
+    drafts
+        .mark_unconfirmed(
+            std::slice::from_ref(&id),
+            std::time::SystemTime::now() - Duration::from_secs(180),
+        )
+        .unwrap();
+    drafts.save().unwrap();
+    drop(drafts);
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    let previous = cx.update(|_, cx| {
+        let review = review.read(cx);
+        let drafts = review.comments.writing.drafts.as_ref().unwrap();
+        assert!(drafts.unconfirmed(&id).is_some());
+        review.comments.read_generation
+    });
+    click(cx, &review, "send-review-control");
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.read_generation > previous);
+        let drafts = review.comments.writing.drafts.as_ref().unwrap();
+        assert!(drafts.unconfirmed(&id).is_none());
+        assert_eq!(drafts.count(), 1);
+    });
 }
 
 #[gpui::test]
