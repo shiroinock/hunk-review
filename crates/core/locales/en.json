@@ -1,5 +1,6 @@
 {
   "capture.comments_timeout": "Timed out waiting for comments",
+  "capture.comparison_timeout": "Timed out waiting for the comparison",
   "capture.create_dir": "Output directory unavailable",
   "capture.feature_required": "--capture requires the capture feature (cargo run --features capture)",
   "capture.invalid_mark": "Invalid --capture-mark: {value}",

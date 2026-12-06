@@ -696,6 +696,8 @@ pub struct Review {
 const LIST_WIDTH: f32 = 440.0;
 /// The most height the file list takes at the bottom of the left column; it scrolls beyond.
 const FILES_HEIGHT: f32 = 240.0;
+/// The least height the timeline and Hunks at T keep before the file list shrinks.
+const LEFT_COLUMN_MIN_HEIGHT: f32 = 120.0;
 
 type SyntaxSpans = (Vec<Vec<Span>>, Vec<Vec<Span>>);
 
@@ -1807,7 +1809,7 @@ impl Review {
                 div()
                     .id("left-column")
                     .flex_1()
-                    .min_h_0()
+                    .min_h(px(LEFT_COLUMN_MIN_HEIGHT))
                     .overflow_y_scroll()
                     .children(self.timeline_panel(cx))
                     .children(hunks),
@@ -1839,18 +1841,25 @@ impl Review {
                     })),
             )
             .children((!self.files_folded).then(|| {
-                let all = file_rows as f32 * cx.theme().density.control_height;
-                div().flex_none().h(px(all.min(FILES_HEIGHT))).child(
-                    FileList::new("pr-files", rows, selected).on_select(move |i, _, cx| {
-                        view.update(cx, |this, cx| {
-                            if this.generation == generation
-                                && let Some(tab) = order.get(i)
-                            {
-                                this.select_tab(tab.clone(), cx);
-                            }
-                        })
-                    }),
-                )
+                // In a short window the file list gives up height (down to two rows) before
+                // the timeline and Hunks at T do.
+                let row = cx.theme().density.control_height;
+                let all = file_rows as f32 * row;
+                div()
+                    .flex_shrink(1.0)
+                    .h(px(all.min(FILES_HEIGHT)))
+                    .min_h(px((2.0 * row).min(all)))
+                    .child(
+                        FileList::new("pr-files", rows, selected).on_select(move |i, _, cx| {
+                            view.update(cx, |this, cx| {
+                                if this.generation == generation
+                                    && let Some(tab) = order.get(i)
+                                {
+                                    this.select_tab(tab.clone(), cx);
+                                }
+                            })
+                        }),
+                    )
             }))
             .into_any_element()
     }

@@ -210,7 +210,7 @@ pub fn run(
                 comparison_limit = Duration::from_secs(15);
             } else {
                 if !warned_timeout {
-                    eprintln!("{}", t("capture.comments_timeout"));
+                    eprintln!("{}", t("capture.comparison_timeout"));
                     warned_timeout = true;
                 }
                 comparison_limit = Duration::from_secs(2);
@@ -253,7 +253,7 @@ pub fn run(
                     )
                     .await
                     {
-                        eprintln!("{}", t("capture.comments_timeout"));
+                        eprintln!("{}", t("capture.comparison_timeout"));
                     }
                     cx.update(|cx| {
                         handle

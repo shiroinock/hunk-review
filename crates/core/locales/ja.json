@@ -1,5 +1,6 @@
 {
   "capture.comments_timeout": "コメントの読み込みが時間切れになった",
+  "capture.comparison_timeout": "比べの読み込みが時間切れになった",
   "capture.create_dir": "書き出し先を作れない",
   "capture.feature_required": "--capture は feature capture で作ったときだけ使える(cargo run --features capture)",
   "capture.invalid_mark": "--capture-mark が読めない: {value}",
