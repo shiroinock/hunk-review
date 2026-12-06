@@ -834,6 +834,7 @@ fn a_second_draft_window_is_read_only_until_it_retries_the_lock(cx: &mut TestApp
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("drafts-locked").is_some());
     assert!(cx.debug_bounds("draft-panel").is_some());
+    assert!(cx.debug_bounds("comment-reply-control").is_none());
 
     drop(first);
     cx.update(|_, cx| {
@@ -846,6 +847,72 @@ fn a_second_draft_window_is_read_only_until_it_retries_the_lock(cx: &mut TestApp
     });
     draw(cx);
     assert!(cx.debug_bounds("drafts-locked").is_none());
+}
+
+#[gpui::test]
+fn a_draft_lock_open_error_uses_the_draft_error_notice(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::Drafts;
+
+    let fixture = Fixture::new();
+    let pr = &fixture.opened.pr;
+    let drafts = Drafts::load(&fixture.session.dirs, pr).unwrap();
+    drop(drafts);
+    let lock = fixture.session.dirs.state.join(format!(
+        "drafts/{}/{}/{}/pr-{}.json.lock",
+        pr.host, pr.owner, pr.repo, pr.number,
+    ));
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(lock).unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("drafts-lock-error").is_some());
+    assert!(cx.debug_bounds("drafts-locked").is_none());
+    assert!(!cx.update(|_, cx| review.read(cx).send_available()));
+}
+
+#[gpui::test]
+fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten(
+    cx: &mut TestAppContext,
+) {
+    use hunk_review_core::comments::ReviewEvent;
+    use hunk_review_core::drafts::Drafts;
+
+    for rewrite in [false, true] {
+        let fixture = Fixture::new();
+        let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+        drafts.set_review("Maybe sent", ReviewEvent::Approve);
+        drafts.save().unwrap();
+        drop(drafts);
+        let pr = &fixture.opened.pr;
+        let path = fixture.session.dirs.state.join(format!(
+            "drafts/{}/{}/{}/pr-{}.json",
+            pr.host, pr.owner, pr.repo, pr.number
+        ));
+        let json = fs::read_to_string(&path).unwrap().replace(
+            r#""event": "APPROVE""#,
+            r#""event": "APPROVE", "unconfirmed": "2026-12-04T10:00:00Z""#,
+        );
+        fs::write(path, json).unwrap();
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        click(cx, &review, "send-review-control");
+        assert!(cx.debug_bounds("unconfirmed-review").is_some());
+        cx.update(|_, cx| {
+            let send = review.read(cx).comments.writing.send.as_ref().unwrap();
+            assert_eq!(send.event, ReviewEvent::Comment);
+            assert!(send.input.read(cx).text().is_empty());
+        });
+        if rewrite {
+            cx.simulate_input("New summary");
+        } else {
+            click(cx, &review, "delete-unconfirmed-review-control");
+        }
+        draw(cx);
+        assert!(cx.debug_bounds("unconfirmed-review").is_none());
+        let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+        assert_eq!(persisted.review_event(), None);
+        assert!(!persisted.review_is_unconfirmed());
+    }
 }
 
 #[gpui::test]
@@ -2289,7 +2356,7 @@ fn comment_badges_and_hidden_toggle_follow_the_thread_on_both_surfaces(cx: &mut 
         (true, 0, "comment-thread-panel"),
     ] {
         let fixture = Fixture::with_file_comment(file_only);
-        let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
+        let (review, cx) = writing_window(cx, &fixture);
         cx.simulate_resize(size(px(900.0), px(900.0)));
         wait_for_review(cx, &review);
         cx.update(|_, cx| {

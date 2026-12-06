@@ -1807,6 +1807,127 @@ fn uncertain_reply_is_saved_and_excluded_from_the_next_send_plan() {
     assert!(matches!(plan.steps.as_slice(), [Step::Reply { id, .. }] if id == "unattempted"));
 }
 
+#[test]
+fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    for with_comment in [false, true] {
+        let fake = FakeGh::new();
+        let dirs = dirs(fake.temp.path());
+        let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+        if with_comment {
+            drafts
+                .add(draft_comment("linked", &fixture.head, 2))
+                .unwrap();
+        }
+        fake.preflight(1, &fixture.head, false);
+        fake.preflight(2, &fixture.head, false);
+        fake.response(3, 1, json!({}), "gh: lost connection");
+        let selection = SendSelection {
+            event: ReviewEvent::Approve,
+            summary: "Summary",
+            loaded_head: &fixture.head,
+            versions: std::slice::from_ref(&fixture.head),
+            reply_roots: &HashSet::new(),
+            in_hunk: &|_, _| true,
+            empty_comment_fallback: false,
+        };
+        let result = send(
+            &fake.sink(),
+            &mut drafts,
+            &selection,
+            &review,
+            &mut HashSet::new(),
+        );
+        assert!(matches!(
+            result.stopped,
+            Some(Stopped::Send(SendError::Unknown { .. }))
+        ));
+        drop(drafts);
+        let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+        assert!(drafts.review_is_unconfirmed());
+        assert_eq!(drafts.review_body(), Some("Summary"));
+        assert_eq!(drafts.review_event(), Some(ReviewEvent::Approve));
+        let plan = plan_send(
+            &drafts,
+            &selection,
+            &Preflight {
+                head: fixture.head.clone(),
+                pending_review: false,
+            },
+        )
+        .unwrap();
+        assert!(plan.steps.is_empty());
+        let mut posted = threads(Vec::new());
+        if with_comment {
+            let draft = drafts.iter().next().unwrap();
+            let Draft::Comment {
+                commit,
+                anchor,
+                body,
+                ..
+            } = draft
+            else {
+                panic!("expected a comment");
+            };
+            posted.threads.push(Thread {
+                path: anchor.path.clone(),
+                anchor: Some(anchor.clone()),
+                comments: vec![Comment {
+                    author: Some(posted.viewer.clone()),
+                    original_commit: Some(commit.clone()),
+                    body: body.clone(),
+                    created_at: drafts.unconfirmed("linked").unwrap().into(),
+                    ..Comment::default()
+                }],
+                ..Thread::default()
+            });
+            assert!(drafts.reconcile(&posted));
+            assert_eq!(drafts.review_body(), None);
+            assert_eq!(drafts.review_event(), None);
+        } else {
+            assert!(!drafts.reconcile(&posted));
+            drafts.set_review("Rewritten", ReviewEvent::Comment);
+            assert!(!drafts.review_is_unconfirmed());
+            assert_eq!(drafts.review_body(), Some("Rewritten"));
+        }
+    }
+}
+
+#[test]
+fn sending_an_empty_comment_summary_clears_a_previous_review_draft() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    let fake = FakeGh::new();
+    let dirs = dirs(fake.temp.path());
+    let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+    drafts.set_review("old summary", ReviewEvent::Approve);
+    drafts.add(draft_reply("reply", 42)).unwrap();
+    drafts.save().unwrap();
+    fake.preflight(1, &fixture.head, false);
+    fake.ok(2);
+    let selection = SendSelection {
+        event: ReviewEvent::Comment,
+        summary: "",
+        loaded_head: &fixture.head,
+        versions: &[],
+        reply_roots: &HashSet::from([42]),
+        in_hunk: &|_, _| true,
+        empty_comment_fallback: false,
+    };
+    let result = send(
+        &fake.sink(),
+        &mut drafts,
+        &selection,
+        &review,
+        &mut HashSet::new(),
+    );
+    assert!(result.stopped.is_none());
+    let persisted = Drafts::load(&dirs, &pr()).unwrap();
+    assert_eq!(persisted.review_body(), None);
+    assert_eq!(persisted.review_event(), None);
+}
+
 fn thread(commit: &str, side: Side) -> Thread {
     Thread {
         id: "thread".into(),

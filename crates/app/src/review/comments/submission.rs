@@ -230,21 +230,28 @@ impl Review {
         self.comments.writing.notice = None;
         self.reconcile_drafts(cx);
         let drafts = self.comments.writing.drafts.clone().unwrap();
-        let event = if self.own_pull_request() {
+        let event = if self.own_pull_request() || drafts.review_is_unconfirmed() {
             ReviewEvent::Comment
         } else {
             drafts.review_event().unwrap_or(ReviewEvent::Comment)
         };
-        let original = drafts.review_body().unwrap_or_default().to_owned();
+        let original = if drafts.review_is_unconfirmed() {
+            String::new()
+        } else {
+            drafts.review_body().unwrap_or_default().to_owned()
+        };
         let input = cx.new(|cx| {
             Textarea::new(t("comments.summary"), cx)
                 .min_lines(2)
                 .max_lines(5)
                 .placeholder(t("comments.summary"))
         });
-        let events = cx.subscribe(&input, |this, _, event, cx| match event {
+        let events = cx.subscribe(&input, |this, input, event, cx| match event {
             TextareaEvent::Changed => {
                 this.comments.writing.discard = None;
+                if !input.read(cx).text().trim().is_empty() {
+                    this.clear_unconfirmed_review(cx);
+                }
                 cx.notify();
             }
             TextareaEvent::Submit => this.submit_review(cx),
@@ -277,6 +284,18 @@ impl Review {
         cx.notify();
     }
 
+    fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(drafts) = &self.comments.writing.drafts
+            && drafts.writable()
+            && drafts.review_is_unconfirmed()
+            && self.comments.writing.send_task.is_none()
+        {
+            let mut drafts = drafts.clone();
+            drafts.clear_review();
+            self.persist_drafts(drafts, Ok(()), cx);
+        }
+    }
+
     pub(super) fn cancel_send(&mut self, cx: &mut Context<Self>) {
         if self.cancel_discard("cancel-send", cx) {
             return;
@@ -286,6 +305,12 @@ impl Review {
 
     fn select_event(&mut self, event: ReviewEvent, cx: &mut Context<Self>) {
         if self.send_available()
+            && !self
+                .comments
+                .writing
+                .drafts
+                .as_ref()
+                .is_some_and(Drafts::review_is_unconfirmed)
             && (event == ReviewEvent::Comment || !self.own_pull_request())
             && let Some(send) = &mut self.comments.writing.send
         {
@@ -328,7 +353,13 @@ impl Review {
         };
         let confirmation = self.comments.writing.send.as_ref().unwrap();
         let summary = confirmation.input.read(cx).text();
-        let summary = if summary.trim().is_empty() {
+        let waiting = self
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .is_some_and(Drafts::review_is_unconfirmed);
+        let summary = if waiting || summary.trim().is_empty() {
             String::new()
         } else {
             summary.to_owned()
@@ -380,7 +411,11 @@ impl Review {
     }
 
     fn finish_send(&mut self, drafts: Drafts, result: SendResult, cx: &mut Context<Self>) {
+        if let Some(error) = &result.unconfirmed_save_error {
+            super::warn_comments(&self.session, "comments.draft_error_detail", error);
+        }
         let writing = &mut self.comments.writing;
+        writing.unconfirmed_save_failed = result.unconfirmed_save_error.is_some();
         writing.drafts = Some(drafts);
         // Keep the summary only when GitHub surely created nothing; after an
         // unknown failure a second press could post the same review twice.
@@ -419,12 +454,20 @@ impl Review {
 
     pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let notice = self.comments.writing.notice.as_ref();
-        let drafts_locked = self
+        let lock_notice = self
             .comments
             .writing
             .drafts
             .as_ref()
-            .is_some_and(|drafts| !drafts.writable());
+            .filter(|drafts| !drafts.writable())
+            .map(|drafts| {
+                if drafts.lock_error().is_some() {
+                    ("drafts-lock-error", "comments.draft_error")
+                } else {
+                    ("drafts-locked", "comments.drafts_locked")
+                }
+            });
+        let unconfirmed_save_failed = self.comments.writing.unconfirmed_save_failed;
         // A hint holds only while its reason does; it is not cleared when it stops
         // holding, so work that starts later clears it (see `clear_hint`).
         let hint = self.comments.writing.hint.filter(|hint| match *hint {
@@ -433,7 +476,12 @@ impl Review {
         });
         let pending =
             self.pending_review() && !notice.is_some_and(|notice| notice.0 == "comments.pending");
-        if !pending && !drafts_locked && notice.is_none() && hint.is_none() {
+        if !pending
+            && lock_notice.is_none()
+            && !unconfirmed_save_failed
+            && notice.is_none()
+            && hint.is_none()
+        {
             return None;
         }
         let p = cx.palette();
@@ -448,12 +496,12 @@ impl Review {
                 .bg(hsla(p.warning_soft))
                 .text_color(hsla(p.warning))
                 .children(pending.then(|| t("comments.pending")))
-                .children(drafts_locked.then(|| {
-                    div()
-                        .id("drafts-locked")
-                        .debug_selector(|| "drafts-locked".into())
-                        .child(t("comments.drafts_locked"))
-                }))
+                .children(
+                    lock_notice.map(|(id, key)| {
+                        div().id(id).debug_selector(move || id.into()).child(t(key))
+                    }),
+                )
+                .children(unconfirmed_save_failed.then(|| t("comments.draft_error")))
                 .children(hint.map(t))
                 .children(notice.map(|notice| {
                     div().flex().gap(px(space::S2)).child(t(notice.0)).children(
@@ -473,13 +521,14 @@ impl Review {
         let needs_summary = send.event == ReviewEvent::RequestChanges && summary.trim().is_empty();
         let (count, mut unsendable) = self.sendable(cx).unwrap_or_default();
         let drafts = self.comments.writing.drafts.as_ref()?;
+        let waiting = drafts.review_is_unconfirmed();
         unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
         let own = self.own_pull_request();
         let disabled = !self.send_available()
             || send.scope.is_none()
             || (send.event != ReviewEvent::Comment && own)
-            || !can_submit(send.event, count, summary);
+            || !can_submit(send.event, count, if waiting { "" } else { summary });
         let latest = match (&self.state, &self.head) {
             (State::Ready(ready), Some(head))
                 if send.event != ReviewEvent::Comment
@@ -530,7 +579,7 @@ impl Review {
                                         } else {
                                             Variant::Secondary
                                         })
-                                        .disabled(unavailable || busy)
+                                        .disabled(unavailable || busy || waiting)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.select_event(event, cx)
                                         })),
@@ -566,6 +615,42 @@ impl Review {
                         .flex()
                         .flex_col()
                         .child(t("comments.checking_sent"))
+                        .children(waiting.then(|| {
+                            let event = match drafts.review_event().unwrap_or(ReviewEvent::Comment)
+                            {
+                                ReviewEvent::Comment => "comments.comment",
+                                ReviewEvent::Approve => "comments.approve",
+                                ReviewEvent::RequestChanges => "comments.request_changes",
+                            };
+                            div()
+                                .id("unconfirmed-review")
+                                .debug_selector(|| "unconfirmed-review".into())
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S2))
+                                .child(t(event))
+                                .child(drafts.review_body().unwrap_or_default().to_owned())
+                                .child(
+                                    div()
+                                        .id("delete-unconfirmed-review-control")
+                                        .debug_selector(|| {
+                                            "delete-unconfirmed-review-control".into()
+                                        })
+                                        .child(
+                                            Button::new(
+                                                "delete-unconfirmed-review",
+                                                t("comments.delete"),
+                                            )
+                                            .size(Size::Sm)
+                                            .disabled(busy || !self.drafts_writable())
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.clear_unconfirmed_review(cx)
+                                                }),
+                                            ),
+                                        ),
+                                )
+                        }))
                         .children(
                             drafts
                                 .iter()

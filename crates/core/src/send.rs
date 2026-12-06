@@ -12,6 +12,7 @@ use crate::proc::redact;
 
 pub const COMMENTS_ON: &str = "Comments on {sha}";
 
+#[derive(Clone, Copy)]
 pub struct SendSelection<'a> {
     pub event: ReviewEvent,
     pub summary: &'a str,
@@ -22,6 +23,20 @@ pub struct SendSelection<'a> {
     pub in_hunk: &'a dyn Fn(&str, &CommentAnchor) -> bool,
     /// Compatibility fallback for hosts that reject comment reviews with an empty body.
     pub empty_comment_fallback: bool,
+}
+
+impl SendSelection<'_> {
+    fn without_unconfirmed_review(self, drafts: &Drafts) -> Self {
+        if drafts.review_is_unconfirmed() {
+            Self {
+                event: ReviewEvent::Comment,
+                summary: "",
+                ..self
+            }
+        } else {
+            self
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -74,6 +89,7 @@ pub fn plan_send(
     selection: &SendSelection<'_>,
     preflight: &Preflight,
 ) -> Result<SendPlan, Blocked> {
+    let selection = &selection.without_unconfirmed_review(drafts);
     check(preflight, selection)?;
     let mut steps = Vec::new();
     let mut unsendable = Vec::new();
@@ -183,6 +199,7 @@ pub struct SendResult {
     pub unsendable: Vec<String>,
     pub stopped: Option<Stopped>,
     pub rejected_commit: Option<String>,
+    pub unconfirmed_save_error: Option<anyhow::Error>,
 }
 
 fn other(error: anyhow::Error) -> Stopped {
@@ -197,14 +214,23 @@ fn record_send_error(
     drafts: &mut Drafts,
     ids: &[String],
     started: SystemTime,
+    review: bool,
+    result: &mut SendResult,
 ) -> Stopped {
     if matches!(error, SendError::Unknown { .. })
-        && !ids.is_empty()
+        && (!ids.is_empty() || review)
         && let Err(save_error) = drafts
             .mark_unconfirmed(ids, started)
+            .and_then(|()| {
+                if review {
+                    drafts.mark_review_unconfirmed(ids, started)
+                } else {
+                    Ok(())
+                }
+            })
             .and_then(|()| drafts.save().or_else(|_| drafts.save()))
     {
-        return Stopped::Save(save_error.context(error.to_string()));
+        result.unconfirmed_save_error = Some(save_error);
     }
     Stopped::Send(error)
 }
@@ -232,6 +258,8 @@ fn execute(
     result: &mut SendResult,
 ) -> Result<(), Stopped> {
     drafts.ensure_writable().map_err(Stopped::Save)?;
+    let keep_unconfirmed_review = drafts.review_is_unconfirmed();
+    let selection = &selection.without_unconfirmed_review(drafts);
     let pr = drafts.pr().clone();
     let preflight = sink.preflight(&pr).map_err(other)?;
     let plan = plan_send(drafts, selection, &preflight).map_err(Stopped::Blocked)?;
@@ -273,13 +301,16 @@ fn execute(
         if !summary_saved {
             // Save only once we are about to make the first mutation. Keep it
             // available if a reply or an earlier review fails.
-            if !selection.summary.is_empty()
-                || drafts.review_body().is_some_and(|body| !body.is_empty())
-                || selection.event != ReviewEvent::Comment
-                || drafts.review_event().is_some()
-            {
-                drafts.set_review(selection.summary, selection.event);
-                drafts.save().map_err(Stopped::Save)?;
+            if !keep_unconfirmed_review {
+                if selection.summary.trim().is_empty() && selection.event == ReviewEvent::Comment {
+                    if drafts.review_body().is_some() {
+                        drafts.clear_review();
+                        drafts.save().map_err(Stopped::Save)?;
+                    }
+                } else {
+                    drafts.set_review(selection.summary, selection.event);
+                    drafts.save().map_err(Stopped::Save)?;
+                }
             }
             summary_saved = true;
         }
@@ -287,7 +318,14 @@ fn execute(
         match step {
             Step::Reply { id, reply_to, body } => {
                 sink.reply(&pr, reply_to, &body).map_err(|error| {
-                    record_send_error(error, drafts, std::slice::from_ref(&id), started)
+                    record_send_error(
+                        error,
+                        drafts,
+                        std::slice::from_ref(&id),
+                        started,
+                        false,
+                        result,
+                    )
                 })?;
                 result.sent += 1;
                 drafts.remove(&id);
@@ -307,14 +345,21 @@ fn execute(
                             return Err(Stopped::Blocked(Blocked::PendingReview));
                         }
                     }
-                    return Err(record_send_error(error, drafts, &ids, started));
+                    return Err(record_send_error(
+                        error,
+                        drafts,
+                        &ids,
+                        started,
+                        carries_summary && !keep_unconfirmed_review,
+                        result,
+                    ));
                 }
                 result.reviews_sent += 1;
                 result.sent += ids.len();
                 for id in ids {
                     drafts.remove(&id);
                 }
-                if carries_summary {
+                if carries_summary && !keep_unconfirmed_review {
                     drafts.clear_review();
                 }
             }
@@ -326,4 +371,49 @@ fn execute(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Dirs;
+    use crate::pr::PrRef;
+    use std::fs;
+
+    #[test]
+    fn a_failed_save_does_not_turn_unknown_into_a_definite_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let dirs = Dirs {
+            config: temp.path().join("config"),
+            cache: temp.path().join("cache"),
+            state: temp.path().join("state"),
+        };
+        let pr = PrRef {
+            host: "github.com".into(),
+            owner: "owner".into(),
+            repo: "repo".into(),
+            number: 1,
+        };
+        let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+        drafts.set_review("", ReviewEvent::Approve);
+        drafts.save().unwrap();
+        let path = Drafts::path(&dirs, &pr);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+
+        let mut result = SendResult::default();
+        let stopped = record_send_error(
+            SendError::Unknown {
+                message: "lost response".into(),
+            },
+            &mut drafts,
+            &[],
+            SystemTime::now(),
+            true,
+            &mut result,
+        );
+        assert!(matches!(stopped, Stopped::Send(SendError::Unknown { .. })));
+        assert!(result.unconfirmed_save_error.is_some());
+        assert!(drafts.review_is_unconfirmed());
+    }
 }

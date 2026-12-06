@@ -686,6 +686,14 @@ impl Cleaner<'_> {
         if reason_key.is_none() && !expired {
             return Ok(());
         }
+        let draft_lock = if expired {
+            self.expiry_draft_lock(pr)?
+        } else {
+            (CleanupLock::Absent, false)
+        };
+        if matches!(draft_lock.0, CleanupLock::Busy) {
+            return Ok(());
+        }
         let new_lock = if lock.is_some() {
             CleanupLock::Absent
         } else if self.dry_run {
@@ -760,14 +768,41 @@ impl Cleaner<'_> {
         if expired {
             self.expired(
                 candidate,
-                &lock_name,
-                lock.is_some(),
+                (&lock_name, lock.is_some()),
+                &draft_lock,
                 &git_dir,
                 has_clone,
                 report,
             )?;
         }
         Ok(())
+    }
+
+    fn expiry_draft_lock(&self, pr: &PrRef) -> Result<(CleanupLock, bool)> {
+        let draft = Drafts::path(self.dirs, pr);
+        if !matches!(
+            directory_state(&Drafts::root(self.dirs), draft.parent().unwrap())?,
+            DirectoryState::Present
+        ) || modified(&draft)?.is_none()
+        {
+            return Ok((CleanupLock::Absent, false));
+        }
+        let path = draft.with_extension("json.lock");
+        if self.dry_run {
+            let lock = existing_lock(&path)?;
+            let existed = !matches!(lock, CleanupLock::Absent);
+            return Ok((lock, existed));
+        }
+        let (file, created) = open_lock(&path)?;
+        if !try_lock(&file)? || !lock_matches(&file, &path)? {
+            return Ok((CleanupLock::Busy, !created));
+        }
+        Ok((
+            CleanupLock::Held {
+                _file: HeldLock(file),
+            },
+            !created,
+        ))
     }
 
     fn cache_lock(&self, git_dir: &Path) -> Result<CleanupLock> {
@@ -854,8 +889,8 @@ impl Cleaner<'_> {
     fn expired(
         &mut self,
         candidate: &Candidate,
-        worktree_lock: &Path,
-        had_worktree_lock: bool,
+        (worktree_lock, had_worktree_lock): (&Path, bool),
+        (draft_guard, had_draft_lock): &(CleanupLock, bool),
         git_dir: &Path,
         has_clone: bool,
         report: &mut impl FnMut(&Path, &str),
@@ -871,6 +906,12 @@ impl Cleaner<'_> {
         } else {
             None
         };
+        if draft_stamp.is_some()
+            && !self.dry_run
+            && !matches!(draft_guard, CleanupLock::Held { .. })
+        {
+            return Ok(());
+        }
         if draft_stamp.is_some_and(|stamp| {
             self.now.duration_since(stamp).unwrap_or_default() < DAY
                 || candidate.draft != Some(stamp)
@@ -901,6 +942,7 @@ impl Cleaner<'_> {
         {
             return Ok(());
         }
+        let draft_lock = draft.with_extension("json.lock");
         if has_clone && Repo::cache_exists(self.dirs, git_dir)? {
             for namespace in [MARK_REFS, COMMENT_REFS] {
                 let prefix = format!("{namespace}pr-{}/", pr.number);
@@ -916,8 +958,12 @@ impl Cleaner<'_> {
             if !self.dry_run {
                 fs::remove_file(&draft)?;
                 self.removed_drafts += 1;
+                fs::remove_file(&draft_lock)?;
             }
             report(&draft, t("cleanup.expired"));
+            if *had_draft_lock {
+                report(&draft_lock, t("cleanup.expired"));
+            }
         }
         for path in [mark.as_path(), mark_lock.as_path(), worktree_lock] {
             if modified(path)?.is_some() {

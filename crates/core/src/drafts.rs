@@ -143,7 +143,11 @@ mod flat_anchor {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "read_confirmation_time",
+        skip_serializing_if = "Option::is_none"
+    )]
     unconfirmed: Option<String>,
     #[serde(flatten)]
     draft: Draft,
@@ -173,8 +177,27 @@ struct ReviewSummary {
     body: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "read_confirmation_time",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unconfirmed: Option<String>,
+    #[serde(
+        default,
+        rename = "unconfirmedDrafts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    unconfirmed_drafts: Vec<String>,
     #[serde(flatten)]
     extra: Extra,
+}
+
+fn read_confirmation_time<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?
+        .map(|value| value.as_str().unwrap_or_default().to_owned()))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -200,11 +223,21 @@ struct Document {
 pub struct Drafts {
     path: PathBuf,
     document: Document,
-    lock: Option<Arc<File>>,
+    lock: Option<Arc<DraftLock>>,
     lock_error: Option<Arc<anyhow::Error>>,
 }
 
-fn try_draft_lock(path: &Path) -> Result<Option<Arc<File>>> {
+#[derive(Debug)]
+struct DraftLock(File);
+
+impl Drop for DraftLock {
+    fn drop(&mut self) {
+        // A child of another thread may still hold its inherited descriptor before exec.
+        let _ = self.0.unlock();
+    }
+}
+
+fn try_draft_lock(path: &Path) -> Result<Option<Arc<DraftLock>>> {
     fs::create_dir_all(path.parent().unwrap())?;
     let file = match lock_file(path, true) {
         Ok(file) => file,
@@ -212,7 +245,7 @@ fn try_draft_lock(path: &Path) -> Result<Option<Arc<File>>> {
         Err(error) => return Err(error.into()),
     };
     match file.try_lock() {
-        Ok(()) if lock_matches(&file, path)? => Ok(Some(Arc::new(file))),
+        Ok(()) if lock_matches(&file, path)? => Ok(Some(Arc::new(DraftLock(file)))),
         Ok(()) | Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(error)) => Err(error.into()),
     }
@@ -287,8 +320,8 @@ impl Drafts {
 
     pub(crate) fn ensure_writable(&self) -> Result<()> {
         ensure!(
-            self.lock.as_ref().is_some_and(|file| {
-                lock_matches(file, &self.path.with_extension("json.lock")).unwrap_or(false)
+            self.lock.as_ref().is_some_and(|lock| {
+                lock_matches(&lock.0, &self.path.with_extension("json.lock")).unwrap_or(false)
             }),
             t("comments.drafts_locked")
         );
@@ -352,14 +385,16 @@ impl Drafts {
     }
 
     pub fn set_review_body(&mut self, body: impl Into<String>) {
-        self.document
-            .review
-            .get_or_insert_with(|| ReviewSummary {
-                body: String::new(),
-                event: None,
-                extra: Extra::new(),
-            })
-            .body = body.into();
+        let review = self.document.review.get_or_insert_with(|| ReviewSummary {
+            body: String::new(),
+            event: None,
+            unconfirmed: None,
+            unconfirmed_drafts: Vec::new(),
+            extra: Extra::new(),
+        });
+        review.body = body.into();
+        review.unconfirmed = None;
+        review.unconfirmed_drafts.clear();
     }
 
     pub fn set_review(&mut self, body: impl Into<String>, event: ReviewEvent) {
@@ -384,10 +419,19 @@ impl Drafts {
     }
 
     pub fn has_unconfirmed(&self) -> bool {
+        self.review_is_unconfirmed()
+            || self
+                .document
+                .drafts
+                .iter()
+                .any(|entry| entry.unconfirmed.is_some())
+    }
+
+    pub fn review_is_unconfirmed(&self) -> bool {
         self.document
-            .drafts
-            .iter()
-            .any(|entry| entry.unconfirmed.is_some())
+            .review
+            .as_ref()
+            .is_some_and(|review| review.unconfirmed.is_some())
     }
 
     pub(crate) fn iter_with_unconfirmed(&self) -> impl Iterator<Item = (&Draft, bool)> {
@@ -407,10 +451,49 @@ impl Drafts {
         Ok(())
     }
 
+    pub(crate) fn mark_review_unconfirmed(
+        &mut self,
+        ids: &[String],
+        started: SystemTime,
+    ) -> Result<()> {
+        if let Some(review) = &mut self.document.review
+            && review.unconfirmed.is_none()
+        {
+            review.unconfirmed = Some(crate::marks::timestamp(started)?);
+            review.unconfirmed_drafts = ids.to_vec();
+        }
+        Ok(())
+    }
+
     /// Reconcile each draft against a different returned comment.
     pub fn reconcile(&mut self, threads: &Threads) -> bool {
+        self.reconcile_at(threads, SystemTime::now())
+    }
+
+    pub fn reconcile_at(&mut self, threads: &Threads, now: SystemTime) -> bool {
         if !threads.complete || threads.pending_review || !self.has_unconfirmed() {
             return false;
+        }
+        let now = chrono::DateTime::<chrono::Utc>::from(now);
+        let truncated: Vec<_> = threads
+            .threads
+            .iter()
+            .filter(|thread| thread.truncated)
+            .collect();
+        let mut changed = false;
+        let mut review_sent = false;
+        let mut linked = &[][..];
+        if let Some(review) = &mut self.document.review {
+            if let Some(time) = &review.unconfirmed
+                && chrono::DateTime::parse_from_rfc3339(time).is_err()
+            {
+                review.unconfirmed = None;
+                review.unconfirmed_drafts.clear();
+                changed = true;
+            }
+            if review.unconfirmed.is_some() {
+                linked = &review.unconfirmed_drafts;
+            }
         }
         let mut comments: Vec<_> = threads
             .threads
@@ -434,17 +517,37 @@ impl Drafts {
                 })
             })
             .collect();
-        let mut changed = false;
         self.document.drafts.retain_mut(|entry| {
-            let Some(since) = entry
-                .unconfirmed
-                .as_deref()
-                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
-                .and_then(|time| time.checked_sub_signed(chrono::TimeDelta::minutes(5)))
-            else {
+            let Some(time) = entry.unconfirmed.as_deref() else {
                 return true;
             };
-            changed = true;
+            let timing = chrono::DateTime::parse_from_rfc3339(time)
+                .ok()
+                .and_then(|started| {
+                    Some((
+                        started,
+                        started.checked_sub_signed(chrono::TimeDelta::minutes(5))?,
+                    ))
+                });
+            let Some((started, since)) = timing else {
+                entry.unconfirmed = None;
+                changed = true;
+                return true;
+            };
+            if truncated.iter().any(|thread| match &entry.draft {
+                Draft::Comment { anchor, .. } => {
+                    thread.path == anchor.path
+                        || thread
+                            .anchor
+                            .as_ref()
+                            .is_some_and(|a| a.path == anchor.path)
+                }
+                Draft::Reply { reply_to, .. } => thread.comments.iter().any(|comment| {
+                    comment.database_id == Some(*reply_to) || comment.reply_to == Some(*reply_to)
+                }),
+            }) {
+                return true;
+            }
             let draft_body = normalized_body(match &entry.draft {
                 Draft::Comment { body, .. } | Draft::Reply { body, .. } => body,
             });
@@ -471,11 +574,19 @@ impl Drafts {
                 });
             if let Some(index) = matching {
                 comments.swap_remove(index);
+                review_sent |= linked.iter().any(|id| id == entry.draft.id());
+                changed = true;
                 return false;
             }
-            entry.unconfirmed = None;
+            if now.signed_duration_since(started.to_utc()) >= chrono::TimeDelta::minutes(2) {
+                entry.unconfirmed = None;
+                changed = true;
+            }
             true
         });
+        if review_sent {
+            self.clear_review();
+        }
         changed
     }
 
@@ -518,4 +629,23 @@ fn normalized_body(body: &str) -> String {
         .replace('\r', "\n")
         .trim_end()
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn last_writer_releases_the_lock_even_with_an_inherited_descriptor() {
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        let file = lock_file(temp.path(), false).unwrap();
+        file.try_lock().unwrap();
+        let inherited = file.try_clone().unwrap();
+        let writer = DraftLock(file);
+        let next = lock_file(temp.path(), false).unwrap();
+        assert!(matches!(next.try_lock(), Err(TryLockError::WouldBlock)));
+        drop(writer);
+        next.try_lock().unwrap();
+        drop(inherited);
+    }
 }

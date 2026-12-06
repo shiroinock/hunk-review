@@ -1376,11 +1376,18 @@ esac
         .unwrap();
         reports
     };
-    let planned = [repo.git_dir.join(head_ref(1)), path(1)];
+    let draft_lock = path(1).with_extension("json.lock");
+    let open_drafts = Drafts::load(&f.dirs, &review_pr(1)).unwrap();
+    assert!(open_drafts.writable());
+    assert!(clean(false).is_empty());
+    assert!(path(1).exists() && draft_lock.exists());
+    drop(open_drafts);
+    let planned = [repo.git_dir.join(head_ref(1)), path(1), draft_lock.clone()];
     assert_eq!(clean(true), planned);
     assert!(path(1).exists());
     assert_eq!(clean(false), planned);
     assert!(!path(1).exists());
+    assert!(!draft_lock.exists());
     assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_none());
     for number in 2..=5 {
         assert!(path(number).exists());

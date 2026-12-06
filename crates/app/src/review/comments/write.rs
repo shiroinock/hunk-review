@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, AppContext, AvailableSpace, Context, Entity, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, px, size,
+    AnyElement, App, AppContext, AvailableSpace, Context, Entity, EntityId, Focusable, Global,
+    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, size,
 };
 use hunk_review_core::comments::{CommentAnchor, Rootless, Side, Thread};
 use hunk_review_core::drafts::{Draft, Drafts};
@@ -27,15 +29,26 @@ pub(super) struct Writing {
     pub drafts: Option<Drafts>,
     lock_error_reported: bool,
     check_loaded_drafts: bool,
+    observed_comment_read: Option<(u64, SystemTime)>,
     pub compose: Option<Composer>,
     pub(super) discard: Option<(String, DiscardAction)>,
     pub pending_focus: Option<(Entity<Textarea>, String)>,
     pub send: Option<super::submission::Confirmation>,
     pub send_task: Option<Task<()>>,
     pub notice: Option<(&'static str, Option<String>)>,
+    pub(super) unconfirmed_save_failed: bool,
     /// Why the last key press or click did nothing. Shown beside `notice`, never over
     /// it, and only while the reason still holds (see `send_notice`).
     pub hint: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct ReadOnlyDraftWindows(HashSet<EntityId>);
+impl Global for ReadOnlyDraftWindows {}
+
+pub(super) fn reply_drafts_enabled(review: EntityId, cx: &App) -> bool {
+    cx.try_global::<ReadOnlyDraftWindows>()
+        .is_none_or(|state| !state.0.contains(&review))
 }
 
 #[derive(Clone)]
@@ -135,28 +148,42 @@ impl Review {
             .is_some_and(Drafts::writable)
     }
 
-    pub(super) fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
-        if !self.drafts_writable()
-            || self.comments.read_task.is_some()
+    fn observe_comment_read(&mut self) -> Option<SystemTime> {
+        if self.comments.read_task.is_some()
             || self.comments.read_failed
             || self.comments.resolve_read_pending
-            || self.comments.writing.send_task.is_some()
+            || !self.comments.resolving.is_empty()
         {
-            return;
+            return None;
         }
-        let Some(threads) = self
-            .comments
+        self.comments
             .threads
             .as_ref()
-            .filter(|threads| threads.complete && !threads.pending_review)
-        else {
+            .filter(|threads| threads.complete && !threads.pending_review)?;
+        let generation = self.comments.read_generation;
+        let observed = &mut self.comments.writing.observed_comment_read;
+        if let Some((previous, time)) = *observed
+            && previous == generation
+        {
+            return Some(time);
+        }
+        let time = SystemTime::now();
+        *observed = Some((generation, time));
+        Some(time)
+    }
+
+    pub(super) fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
+        if !self.drafts_writable() || self.comments.writing.send_task.is_some() {
+            return;
+        }
+        let Some(read_at) = self.observe_comment_read() else {
             return;
         };
         self.comments.writing.check_loaded_drafts = false;
         let drafts = self.comments.writing.drafts.as_ref().unwrap();
         if drafts.has_unconfirmed() {
             let mut drafts = drafts.clone();
-            if drafts.reconcile(threads) {
+            if drafts.reconcile_at(self.comments.threads.as_ref().unwrap(), read_at) {
                 self.persist_drafts(drafts, Ok(()), cx);
             }
         }
@@ -479,7 +506,7 @@ impl Review {
         }
     }
 
-    fn persist_drafts(
+    pub(super) fn persist_drafts(
         &mut self,
         drafts: Drafts,
         change: anyhow::Result<()>,
@@ -510,9 +537,28 @@ impl Review {
     }
 
     pub(in crate::review) fn sync_comment_gutter(&mut self, cx: &mut Context<Self>) {
+        let review = cx.entity_id();
+        let writable = self.drafts_writable();
+        // Both the block's measurement and the panel render use this window state.
+        if reply_drafts_enabled(review, cx) != writable {
+            let windows = &mut cx.default_global::<ReadOnlyDraftWindows>().0;
+            if writable {
+                windows.remove(&review);
+            } else {
+                windows.insert(review);
+                cx.on_release(move |_, cx| {
+                    cx.global_mut::<ReadOnlyDraftWindows>().0.remove(&review);
+                })
+                .detach();
+            }
+            *self.comments.panel_heights.get_mut() = Default::default();
+            self.comments.block_revision += 1;
+        }
         // load_drafts runs before the PR starts its asynchronous comment read.
         if self.comments.writing.check_loaded_drafts {
             self.reconcile_drafts(cx);
+        } else {
+            self.observe_comment_read();
         }
         let State::Ready(ready) = &self.state else {
             return;
@@ -532,7 +578,7 @@ impl Review {
         let compared = self.comment_comparison_hunk(file);
         let raw = &ready.opened.files[file].raw;
         let renamed = raw.has_old() && raw.old_path != raw.path();
-        let enabled = self.drafts_writable()
+        let enabled = writable
             && !self.gone(ready.opened.shown_head())
             && std::str::from_utf8(raw.path()).is_ok_and(|path| {
                 (0..shown.hunks.len()).any(|hunk| {

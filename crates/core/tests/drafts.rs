@@ -251,7 +251,7 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
     assert!(!drafts.reconcile(&threads));
     assert!(drafts.has_unconfirmed());
     threads.pending_review = false;
-    assert!(drafts.reconcile(&threads));
+    assert!(drafts.reconcile_at(&threads, started + Duration::from_secs(120)));
     assert_eq!(
         drafts.iter().map(Draft::id).collect::<Vec<_>>(),
         ids.iter()
@@ -262,4 +262,65 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
     );
     assert!(!drafts.has_unconfirmed());
     assert!(!drafts.reconcile(&threads));
+}
+
+#[test]
+fn reconciliation_waits_for_full_threads_and_the_two_minute_grace_period() {
+    let (_temp, dirs, pr) = fixture();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    let anchor = CommentAnchor {
+        path: "file".into(),
+        start: None,
+        side: Side::Right,
+        end: 2,
+    };
+    let mut ids = Vec::new();
+    for draft in [
+        Draft::comment("abc".into(), anchor.clone(), "comment".into()).unwrap(),
+        Draft::reply(1, "reply".into()).unwrap(),
+        Draft::reply(2, "missing".into()).unwrap(),
+        Draft::reply(3, "invalid marker".into()).unwrap(),
+    ] {
+        ids.push(draft.id().to_owned());
+        drafts.add(draft).unwrap();
+    }
+    drafts.mark_unconfirmed(&ids, started).unwrap();
+    drafts.save().unwrap();
+    drop(drafts);
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["drafts"][3]["unconfirmed"] = json!(12345);
+    fs::write(&path, document.to_string()).unwrap();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    let mut threads = Threads {
+        viewer: "viewer".into(),
+        author: None,
+        pending_review: false,
+        complete: true,
+        threads: vec![Thread {
+            path: anchor.path.clone(),
+            anchor: Some(anchor),
+            truncated: true,
+            comments: vec![Comment {
+                database_id: Some(1),
+                ..Comment::default()
+            }],
+            ..Thread::default()
+        }],
+    };
+    assert!(drafts.reconcile_at(&threads, started + Duration::from_secs(119)));
+    for id in &ids[..3] {
+        assert!(drafts.unconfirmed(id).is_some());
+    }
+    assert!(drafts.unconfirmed(&ids[3]).is_none());
+    let grace_elapsed = started + Duration::from_secs(120);
+    assert!(drafts.reconcile_at(&threads, grace_elapsed));
+    assert!(drafts.unconfirmed(&ids[0]).is_some());
+    assert!(drafts.unconfirmed(&ids[1]).is_some());
+    assert!(drafts.unconfirmed(&ids[2]).is_none());
+    threads.threads[0].truncated = false;
+    assert!(drafts.reconcile_at(&threads, grace_elapsed));
+    assert!(!drafts.has_unconfirmed());
+    assert_eq!(drafts.count(), 4);
 }
