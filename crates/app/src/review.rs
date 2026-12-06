@@ -41,9 +41,9 @@ use crate::diff_mode::{self, DiffMode};
 use crate::history::{JumpHistory, TabId};
 use crate::jump::{self, BannerSpec};
 use crate::lsp_worker::{self, CheckoutTrust, Worker};
-use crate::review_progress::{
-    FileProgress, Hunks, mark_target, pending_order, restore_tabs, total_label,
-};
+#[cfg(feature = "capture")]
+use crate::review_progress::total_label;
+use crate::review_progress::{FileProgress, Hunks, mark_target, pending_order, restore_tabs};
 use crate::scroll_anchor::ScrollAnchor;
 
 mod comments;
@@ -1695,7 +1695,7 @@ impl Review {
                     )),
             )
             .child(self.viewing_line(ready, cx))
-            .children(self.compare_bar(ready, cx))
+            .child(self.compare_bar(ready, cx))
             .into_any_element()
     }
 

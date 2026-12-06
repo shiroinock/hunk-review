@@ -19,6 +19,9 @@ use lievre_gpui::ui::segmented::SegmentedControl;
 use lievre_gpui::ui::{ActiveTheme, hsla, mono};
 
 use super::versions::short_sha;
+
+/// Height of the Compare from bar, kept when the bar is empty.
+const COMPARE_BAR_HEIGHT: f32 = 40.0;
 use super::{DiffView, FileState, Ready, Review, State, SyntaxSpans, TabId};
 
 pub struct NormalDiff {
@@ -175,55 +178,52 @@ impl Review {
             )
     }
 
-    /// The bar above the diff: `Compare from`, the two versions being compared, and how to pin.
-    pub(super) fn compare_bar(&self, ready: &Ready, cx: &Context<Self>) -> Option<AnyElement> {
+    /// The bar under the Viewing line: `Compare from`, the two versions being compared, and
+    /// how to pin. It keeps its height on other tabs and in the comment section, so the header
+    /// does not grow in the frame that scrolls to a hunk.
+    pub(super) fn compare_bar(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
+        let bar = div()
+            .id("compare-bar")
+            .flex_none()
+            .h(px(COMPARE_BAR_HEIGHT))
+            .flex()
+            .overflow_hidden()
+            .items_center()
+            .gap(px(space::S3))
+            .px(px(space::S3))
+            .rounded(px(lievre_gpui::tokens::radius::SM))
+            .text_size(px(text::SM));
         if self.in_comment_section() || !matches!(ready.active_tab(), Some(TabId::Pr(_))) {
-            return None;
+            return bar.into_any_element();
         }
         let p = cx.palette();
         let to = ready.opened.shown_head();
-        let merge_base = self.timeline_entries().and_then(|entries| {
-            entries.iter().find_map(|entry| match entry {
-                hunk_review_core::timeline::TimelineEntry::Base { merge_base } => {
-                    Some(merge_base.as_str())
-                }
-                _ => None,
-            })
-        });
-        let from = match self.compare_from {
-            CompareFrom::Main => merge_base,
-            _ => self
+        // The diff is built from the merge-base of the shown version, not the timeline's.
+        let from = match &self.compare_from {
+            CompareFrom::Main => ready.opened.merge_base.as_str(),
+            CompareFrom::Pinned(sha) => sha.as_str(),
+            CompareFrom::Last => self
                 .comment_comparison()
                 .filter(|(file, _)| Some(TabId::Pr(*file)) == ready.active_tab())
-                .map(|(_, head)| head)
-                .or(merge_base),
+                .map_or(ready.opened.merge_base.as_str(), |(_, head)| head),
         };
-        Some(
-            div()
-                .id("compare-bar")
-                .debug_selector(|| "compare-bar".into())
-                .flex()
-                .overflow_hidden()
-                .items_center()
-                .gap(px(space::S3))
-                .px(px(space::S3))
-                .py(px(space::S1))
-                .rounded(px(lievre_gpui::tokens::radius::SM))
-                .bg(hsla(p.info_soft))
-                .text_size(px(text::SM))
-                .child(self.compare_control(cx))
-                .children(from.map(|from| {
-                    div()
-                        .id("compare-range")
-                        .debug_selector(|| "compare-range".into())
-                        .font(mono(weight::REGULAR))
-                        .text_size(px(text::MONO_MIN))
-                        .child(t_args(
-                            "review.compare_range",
-                            &[("from", &short_sha(from)), ("to", &short_sha(to))],
-                        ))
-                }))
-                .children(self.pinned.is_none().then(|| {
+        bar.debug_selector(|| "compare-bar".into())
+            .bg(hsla(p.info_soft))
+            .child(self.compare_control(cx))
+            .child(
+                div()
+                    .id("compare-range")
+                    .debug_selector(|| "compare-range".into())
+                    .flex_none()
+                    .font(mono(weight::REGULAR))
+                    .text_size(px(text::MONO_MIN))
+                    .child(t_args(
+                        "review.compare_range",
+                        &[("from", &short_sha(from)), ("to", &short_sha(to))],
+                    )),
+            )
+            .children(
+                (self.pinned.is_none() && self.timeline_entries().is_some()).then(|| {
                     div()
                         .ml_auto()
                         .min_w_0()
@@ -231,9 +231,9 @@ impl Review {
                         .text_size(px(text::XS))
                         .text_color(hsla(p.muted))
                         .child(t("review.compare_pin_hint"))
-                }))
-                .into_any_element(),
-        )
+                }),
+            )
+            .into_any_element()
     }
 
     fn set_compare_from(&mut self, mode: CompareFrom, cx: &mut Context<Self>) {

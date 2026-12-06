@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 
 use hunk_review_core::hunk::{FileChange, HunkSpan};
-use hunk_review_core::i18n::{t, t_args};
+use hunk_review_core::i18n::t;
 use hunk_review_core::marks::{self, MarkTarget, Marks, Progress};
 
 pub enum Hunks {
@@ -95,8 +95,9 @@ pub fn progress_label(progress: Progress) -> Option<String> {
     }
 }
 
+#[cfg(any(feature = "capture", test))]
 pub fn total_label(progress: Progress) -> String {
-    t_args(
+    hunk_review_core::i18n::t_args(
         "review_progress.total",
         &[("viewed", &progress.viewed), ("total", &progress.total)],
     )
