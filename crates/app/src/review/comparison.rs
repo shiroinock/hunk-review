@@ -211,7 +211,11 @@ impl Review {
             .map(|(_, head)| head)
             .or_else(|| {
                 let request = self.comparison.request.as_ref()?;
-                if Some(request.at.file) != file || self.comparison.pending.is_none() {
+                if Some(request.at.file) != file
+                    || request.at.generation != self.generation
+                    || request.at.view_generation != self.view_generation
+                    || self.comparison.pending.is_none()
+                {
                     return None;
                 }
                 match &request.source {
