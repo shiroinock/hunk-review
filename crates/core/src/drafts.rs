@@ -36,10 +36,12 @@ impl CommentBaseline {
                 .filter_map(|comment| Some((comment.timestamp()?, comment.id.as_str())))
         };
         let latest = comments().map(|(time, _)| time).max();
-        let existing_ids = latest.and_then(|latest| {
+        let existing_ids = latest.map(|latest| {
             comments()
                 .filter(|(time, _)| time.timestamp() == latest.timestamp())
-                .map(|(_, id)| (!id.is_empty()).then(|| id.to_owned()))
+                .map(|(_, id)| id)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned)
                 .collect()
         });
         Self {
@@ -1065,6 +1067,16 @@ impl Drafts {
             true
         });
         if review_sent {
+            if let Some(review) = &self.document.review {
+                self.document.drafts.retain(|entry| {
+                    let id = entry.draft.id();
+                    !review
+                        .unconfirmed_draft_misses
+                        .iter()
+                        .chain(&review_draft_misses)
+                        .any(|missed| missed == id)
+                });
+            }
             self.clear_review();
         } else if let Some(group) = review_group
             && let Some(review) = &mut self.document.review
@@ -1275,6 +1287,43 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn the_comment_baseline_keeps_nonempty_ids_in_the_latest_second() {
+        let mut threads = Threads {
+            viewer: "viewer".into(),
+            author: None,
+            complete: true,
+            pending_review: false,
+            threads: vec![Thread {
+                comments: vec![
+                    Comment {
+                        id: "older".into(),
+                        created_at: "2026-12-04T08:00:00Z".into(),
+                        ..Comment::default()
+                    },
+                    Comment {
+                        id: "boundary".into(),
+                        created_at: "2026-12-04T08:00:01Z".into(),
+                        ..Comment::default()
+                    },
+                    Comment {
+                        created_at: "2026-12-04T08:00:01Z".into(),
+                        ..Comment::default()
+                    },
+                ],
+                ..Thread::default()
+            }],
+        };
+        let baseline = CommentBaseline::from_threads(&threads);
+        assert_eq!(
+            baseline.existing_ids.as_deref(),
+            Some(&["boundary".into()][..])
+        );
+        threads.threads[0].comments.remove(1);
+        let baseline = CommentBaseline::from_threads(&threads);
+        assert_eq!(baseline.existing_ids.as_deref(), Some(&[][..]));
+    }
+
+    #[test]
     fn only_a_match_in_the_original_group_confirms_a_waiting_summary() {
         let temp = tempfile::tempdir().unwrap();
         let dirs = Dirs {
@@ -1357,10 +1406,13 @@ mod tests {
         assert!(!missed.review_is_unconfirmed());
         assert_eq!(missed.review_event(), Some(ReviewEvent::Approve));
         let mut original_only = drafts.clone();
+        let unrelated = Draft::reply(9, "Unrelated".into()).unwrap();
+        let unrelated_id = unrelated.id().to_owned();
+        original_only.add(unrelated).unwrap();
         threads.threads[0].comments.push(posted(2, started));
         assert!(original_only.reconcile_at(&threads, retry));
         assert!(original_only.review_body().is_none());
-        assert_eq!(original_only.iter().next().unwrap().id(), ids[0]);
+        assert_eq!(original_only.iter().next().unwrap().id(), unrelated_id);
         assert_eq!(original_only.count(), 1);
         threads.threads[0].comments.pop();
         drafts

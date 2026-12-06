@@ -544,7 +544,7 @@ fn a_partial_read_allows_send_and_supplies_its_confirmation_baseline(cx: &mut Te
 
     let fixture = Fixture::new();
     let root = &fixture.temp.0;
-    let thread = r#"{"id":"visible","path":"file.txt","diffSide":"RIGHT","originalLine":2,"isResolved":false,"subjectType":"LINE","comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"root","fullDatabaseId":"42","body":"Root","createdAt":"2019-12-31T23:59:59Z","diffHunk":"","originalCommit":{"oid":"HEAD"},"replyTo":null},{"id":"old-reply","fullDatabaseId":"41","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}REPLY]}}"#;
+    let thread = r#"{"id":"visible","path":"file.txt","diffSide":"RIGHT","originalLine":2,"isResolved":false,"subjectType":"LINE","comments":{"pageInfo":{"hasNextPage":false},"nodes":[{"id":"root","fullDatabaseId":"42","body":"Root","createdAt":"2019-12-31T23:59:59Z","diffHunk":"","originalCommit":{"oid":"HEAD"},"replyTo":null},{"id":"old-reply","fullDatabaseId":"41","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}},{"id":"","fullDatabaseId":"40","author":{"login":"viewer"},"body":"May have been posted","createdAt":"2020-01-01T00:00:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"42"}}REPLY]}}"#;
     let response = |reply: &str| {
         let node = thread
             .replace("HEAD", &fixture.head)
@@ -1103,6 +1103,12 @@ fn a_lock_acquired_after_reload_is_kept_without_replaying_the_composer_action(
         review.update(cx, |review, cx| {
             review.start_line_comment(Some(0), cx);
             assert!(review.comments.writing.draft_lock_retry.is_some());
+            review.start_line_comment(Some(0), cx);
+            assert_eq!(review.comments.writing.hint, Some("comments.busy"));
+            review.clear_hint();
+            review.open_send(cx);
+            assert_eq!(review.comments.writing.hint, Some("comments.busy"));
+            assert!(review.comments.writing.send.is_none());
             review.generation += 1;
             review.load_drafts();
             drop(first);

@@ -168,10 +168,10 @@ impl Review {
         cx: &mut Context<Self>,
         retry: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
     ) -> bool {
-        let writing = &mut self.comments.writing;
-        if writing.draft_lock_retry.is_some() {
+        if self.draft_lock_retry_blocks_write(cx) {
             return false;
         }
+        let writing = &mut self.comments.writing;
         let Some(drafts) = writing.drafts.as_mut() else {
             return false;
         };
@@ -179,6 +179,7 @@ impl Review {
         let was_waiting = drafts.review_is_unconfirmed();
         let result = drafts.begin_write_now();
         if result.is_ok() && !drafts.owns_lock() {
+            writing.hint = None;
             let mut drafts = drafts.clone();
             let generation = self.generation;
             let task = cx.background_executor().spawn(async move {
@@ -434,6 +435,15 @@ impl Review {
             || self.pending_version.is_some()
     }
 
+    pub(super) fn draft_lock_retry_blocks_write(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.comments.writing.draft_lock_retry.is_some() {
+            self.transient_notice("comments.busy", cx);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Say why a key press or click did nothing, instead of ignoring it.
     pub(in crate::review) fn transient_notice(
         &mut self,
@@ -648,7 +658,7 @@ impl Review {
         edit: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        if !self.drafts_writable() {
+        if self.draft_lock_retry_blocks_write(cx) || !self.drafts_writable() {
             return;
         }
         if self.writes_wait() {
@@ -704,6 +714,9 @@ impl Review {
     }
 
     fn save_composer(&mut self, cx: &mut Context<Self>) {
+        if self.draft_lock_retry_blocks_write(cx) {
+            return;
+        }
         if !self.drafts_writable() {
             self.transient_notice("comments.drafts_locked", cx);
             return;
@@ -739,7 +752,7 @@ impl Review {
     }
 
     pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.drafts_writable() {
+        if self.draft_lock_retry_blocks_write(cx) || !self.drafts_writable() {
             return;
         }
         let writing = &self.comments.writing;
@@ -900,7 +913,7 @@ impl Review {
         gutter: Option<usize>,
         cx: &mut Context<Self>,
     ) {
-        if !self.drafts_writable() {
+        if self.draft_lock_retry_blocks_write(cx) || !self.drafts_writable() {
             return;
         }
         let destination = if self.in_comment_section() {
@@ -1062,6 +1075,9 @@ impl Review {
     }
 
     pub(super) fn start_reply(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.draft_lock_retry_blocks_write(cx) {
+            return;
+        }
         if let Some(root) = self
             .threads()
             .iter()
@@ -1080,7 +1096,7 @@ impl Review {
     }
 
     pub(super) fn edit_draft(&mut self, id: &str, cx: &mut Context<Self>) {
-        if !self.drafts_writable() {
+        if self.draft_lock_retry_blocks_write(cx) || !self.drafts_writable() {
             return;
         }
         if self.writes_wait() {

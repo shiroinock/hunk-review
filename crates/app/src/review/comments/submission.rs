@@ -227,7 +227,8 @@ impl Review {
     }
 
     pub(super) fn open_send(&mut self, cx: &mut Context<Self>) {
-        if !self.send_available()
+        if self.draft_lock_retry_blocks_write(cx)
+            || !self.send_available()
             || self.comments.writing.send.is_some()
             || !self.guard_write("open-send", Self::open_send, cx)
         {
@@ -331,7 +332,8 @@ impl Review {
     }
 
     fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
-        if self.drafts_writable()
+        if !self.draft_lock_retry_blocks_write(cx)
+            && self.drafts_writable()
             && self.comments.writing.send_task.is_none()
             && self.begin_drafts_write_or_retry(cx, Self::clear_unconfirmed_review)
             && let Some(drafts) = &self.comments.writing.drafts
