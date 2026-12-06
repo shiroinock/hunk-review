@@ -216,12 +216,17 @@ enum PostKind {
     Review { carries_summary: bool },
 }
 
+struct ConfirmationContext<'a> {
+    baseline: Option<&'a CommentBaseline>,
+    acknowledged: &'a [Draft],
+}
+
 fn record_send_error(
     error: SendError,
     drafts: &mut Drafts,
     ids: &[String],
     started: SystemTime,
-    comment_baseline: Option<&CommentBaseline>,
+    context: ConfirmationContext<'_>,
     kind: PostKind,
     result: &mut SendResult,
 ) -> Stopped {
@@ -236,8 +241,9 @@ fn record_send_error(
             .mark_send_unconfirmed(
                 ids,
                 started,
-                comment_baseline,
+                context.baseline,
                 matches!(kind, PostKind::Review { .. }),
+                context.acknowledged,
             )
             .and_then(|()| {
                 if carries_summary {
@@ -307,6 +313,7 @@ fn execute(
     );
 
     let mut summary_saved = false;
+    let mut acknowledged = Vec::new();
     for step in plan.steps {
         if matches!(
             &step,
@@ -345,13 +352,16 @@ fn execute(
                         drafts,
                         std::slice::from_ref(&id),
                         started,
-                        selection.comment_baseline,
+                        ConfirmationContext {
+                            baseline: selection.comment_baseline,
+                            acknowledged: &acknowledged,
+                        },
                         PostKind::Reply,
                         result,
                     )
                 })?;
                 result.sent += 1;
-                drafts.remove(&id);
+                acknowledged.extend(drafts.take(&id));
             }
             Step::Review {
                 commit,
@@ -373,7 +383,10 @@ fn execute(
                         drafts,
                         &ids,
                         started,
-                        selection.comment_baseline,
+                        ConfirmationContext {
+                            baseline: selection.comment_baseline,
+                            acknowledged: &acknowledged,
+                        },
                         PostKind::Review {
                             carries_summary: carries_summary && !keep_unconfirmed_review,
                         },
@@ -383,7 +396,7 @@ fn execute(
                 result.reviews_sent += 1;
                 result.sent += ids.len();
                 for id in ids {
-                    drafts.remove(&id);
+                    acknowledged.extend(drafts.take(&id));
                 }
                 if carries_summary && !keep_unconfirmed_review {
                     drafts.clear_review();
@@ -436,7 +449,10 @@ mod tests {
             &mut drafts,
             &[],
             SystemTime::now(),
-            None,
+            ConfirmationContext {
+                baseline: None,
+                acknowledged: &[],
+            },
             PostKind::Review {
                 carries_summary: true,
             },

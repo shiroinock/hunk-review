@@ -129,6 +129,7 @@
   "comments.drafts_locked": "別の窓で下書きを開いています",
   "comments.drafts_retry": "再試行",
   "comments.checking_sent": "送れたか確認中",
+  "comments.send_incomplete": "コメントの読み込みが不完全です · 再読み込みしてください",
   "comments.unconfirmed_summary_input": "まとめの変更を保存できません。やり直すか、前のまとめを削除してください",
   "comments.edit": "編集",
   "comments.gone": "外れた版",

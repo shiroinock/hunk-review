@@ -32,6 +32,7 @@ pub(super) struct Writing {
     confirmation_timer: Option<(SystemTime, Task<()>)>,
     confirmation_timer_after: Option<SystemTime>,
     pub(super) draft_lock_retry: Option<Task<()>>,
+    draft_lock_action: Option<DiscardAction>,
     reconciled_dirty: bool,
     draft_reconcile_observer_registered: bool,
     comment_read_started: Option<(u64, SystemTime)>,
@@ -128,6 +129,7 @@ impl Review {
             drafts.check_writer_lock();
             if drafts.owns_lock() {
                 writing.check_loaded_drafts = drafts.has_unconfirmed();
+                writing.confirmation_read_queued |= has_overdue_confirmation(drafts);
                 return;
             }
         }
@@ -137,6 +139,7 @@ impl Review {
                     drafts.update_writer_from(previous);
                 }
                 writing.check_loaded_drafts = drafts.has_unconfirmed();
+                writing.confirmation_read_queued |= has_overdue_confirmation(&drafts);
                 writing.reconciled_dirty = false;
                 writing.drafts = Some(drafts);
             }
@@ -187,23 +190,28 @@ impl Review {
                     let writing = &mut this.comments.writing;
                     writing.draft_lock_retry = None;
                     if this.generation != generation {
-                        if drafts.owns_lock()
-                            && let Some(current) = &mut writing.drafts
-                            && current.pr() == drafts.pr()
-                        {
-                            if current.same_snapshot(&drafts) {
-                                current.update_writer_from(&drafts);
-                            } else {
-                                // The retry read the disk again under the newly acquired lock.
-                                writing.check_loaded_drafts = drafts.has_unconfirmed();
-                                writing.reconciled_dirty = false;
-                                writing.drafts = Some(drafts);
-                            }
-                            if writing.notice == Some(("comments.draft_error", None)) {
-                                writing.notice = None;
-                            }
+                        let Some(current) = &mut writing.drafts else {
+                            return;
+                        };
+                        if current.pr() != drafts.pr() || (result.is_ok() && !drafts.owns_lock()) {
+                            this.write_changed(cx);
+                            return;
                         }
-                        this.write_changed(cx);
+                        let reloaded = result.is_ok() && !current.same_snapshot(&drafts);
+                        if reloaded {
+                            writing.drafts = Some(drafts);
+                        } else {
+                            current.update_writer_from(&drafts);
+                        }
+                        if this.finish_drafts_write(
+                            result.map(|_| reloaded),
+                            was_read_only,
+                            was_waiting,
+                            cx,
+                        ) {
+                            this.comments.writing.draft_lock_action = Some(Box::new(retry));
+                            cx.notify();
+                        }
                         return;
                     }
                     if matches!(result, Ok(true)) {
@@ -791,6 +799,11 @@ impl Review {
         if !self.comments.writing.draft_reconcile_observer_registered {
             self.comments.writing.draft_reconcile_observer_registered = true;
             cx.observe_self(|this, cx| {
+                if !this.writes_wait()
+                    && let Some(action) = this.comments.writing.draft_lock_action.take()
+                {
+                    action(this, cx);
+                }
                 if this.comments.writing.check_loaded_drafts {
                     this.reconcile_drafts(cx);
                 }
@@ -1475,4 +1488,10 @@ impl Review {
     pub(crate) fn capture_cancel_compose(&mut self, cx: &mut Context<Self>) {
         self.cancel_compose(cx);
     }
+}
+
+fn has_overdue_confirmation(drafts: &Drafts) -> bool {
+    drafts
+        .next_confirmation_deadline(SystemTime::UNIX_EPOCH)
+        .is_some_and(|deadline| deadline <= SystemTime::now())
 }

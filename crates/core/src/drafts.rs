@@ -1,5 +1,5 @@
 //! Drafts for one PR, with a writer lock independent of the PR worktree.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -10,13 +10,14 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::comments::{CommentAnchor, ReviewEvent, Side, Thread, Threads};
+use crate::comments::{Comment, CommentAnchor, ReviewEvent, Side, Thread, Threads};
 use crate::config::Dirs;
 use crate::i18n::{t, t_args};
 use crate::pr::PrRef;
 use crate::repo::{lock_file, lock_matches};
 
 const VERSION: u32 = 1;
+type CommentTime = chrono::DateTime<chrono::FixedOffset>;
 type Extra = BTreeMap<String, Value>;
 
 pub struct CommentBaseline {
@@ -111,6 +112,33 @@ impl Draft {
             Self::Comment { body, .. } | Self::Reply { body, .. } => body,
         }
     }
+
+    fn body(&self) -> &str {
+        match self {
+            Self::Comment { body, .. } | Self::Reply { body, .. } => body,
+        }
+    }
+
+    fn same_destination_and_body(&self, other: &Self) -> bool {
+        let same_destination = match (self, other) {
+            (
+                Self::Comment { commit, anchor, .. },
+                Self::Comment {
+                    commit: other,
+                    anchor: other_anchor,
+                    ..
+                },
+            ) => commit.eq_ignore_ascii_case(other) && anchor == other_anchor,
+            (
+                Self::Reply { reply_to, .. },
+                Self::Reply {
+                    reply_to: other, ..
+                },
+            ) => reply_to == other,
+            _ => false,
+        };
+        same_destination && normalized_body(self.body()) == normalized_body(other.body())
+    }
 }
 
 fn identity() -> Result<(String, String)> {
@@ -201,6 +229,20 @@ struct Entry {
     unconfirmed_after_ids: Option<Vec<String>>,
     #[serde(
         default,
+        rename = "unconfirmedPriorPosts",
+        deserialize_with = "read_prior_posts",
+        skip_serializing_if = "is_zero"
+    )]
+    unconfirmed_prior_posts: usize,
+    #[serde(
+        default,
+        rename = "unconfirmedMatchedIds",
+        deserialize_with = "read_linked_drafts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    unconfirmed_matched_ids: Vec<String>,
+    #[serde(
+        default,
         rename = "unconfirmedGroup",
         deserialize_with = "read_optional_string",
         skip_serializing_if = "Option::is_none"
@@ -224,6 +266,8 @@ impl Entry {
             "unconfirmed",
             "unconfirmedAfter",
             "unconfirmedAfterIds",
+            "unconfirmedPriorPosts",
+            "unconfirmedMatchedIds",
             "unconfirmedGroup",
         ] {
             self.extra.remove(key);
@@ -236,6 +280,51 @@ impl Entry {
             self.extra.remove(*field);
         }
     }
+
+    fn matches_comment(
+        &self,
+        candidate: &ObservedComment<'_>,
+        since: Option<CommentTime>,
+        body: &str,
+    ) -> bool {
+        let comment = candidate.comment;
+        since.is_none_or(|since| match &self.unconfirmed_after_ids {
+            Some(ids) => {
+                candidate.created >= since
+                    && (candidate.created > since || !comment.id.is_empty())
+                    && !ids.contains(&comment.id)
+            }
+            None => candidate.created > since,
+        }) && candidate.body == body
+            && match &self.draft {
+                Draft::Comment { anchor, commit, .. } => {
+                    !comment.is_reply
+                        && candidate.anchor == Some(anchor)
+                        && comment
+                            .original_commit
+                            .as_deref()
+                            .is_some_and(|oid| oid.eq_ignore_ascii_case(commit))
+                }
+                Draft::Reply { reply_to, .. } => comment.reply_to == Some(*reply_to),
+            }
+    }
+}
+
+struct ObservedComment<'a> {
+    anchor: Option<&'a CommentAnchor>,
+    comment: &'a Comment,
+    created: CommentTime,
+    body: String,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+fn read_prior_posts<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<usize, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -598,6 +687,8 @@ impl Drafts {
             unconfirmed: None,
             unconfirmed_after: None,
             unconfirmed_after_ids: None,
+            unconfirmed_prior_posts: 0,
+            unconfirmed_matched_ids: Vec::new(),
             unconfirmed_group: None,
             draft,
             extra: Extra::new(),
@@ -619,9 +710,16 @@ impl Drafts {
     }
 
     pub fn remove(&mut self, id: &str) -> bool {
-        let count = self.count();
-        self.document.drafts.retain(|entry| entry.draft.id() != id);
-        self.count() != count
+        self.take(id).is_some()
+    }
+
+    pub(crate) fn take(&mut self, id: &str) -> Option<Draft> {
+        let index = self
+            .document
+            .drafts
+            .iter()
+            .position(|entry| entry.draft.id() == id)?;
+        Some(self.document.drafts.remove(index).draft)
     }
 
     pub fn review_body(&self) -> Option<&str> {
@@ -723,7 +821,7 @@ impl Drafts {
     }
 
     pub fn mark_unconfirmed(&mut self, ids: &[String], started: SystemTime) -> Result<()> {
-        self.mark_send_unconfirmed(ids, started, None, false)
+        self.mark_send_unconfirmed(ids, started, None, false, &[])
     }
 
     pub(crate) fn mark_send_unconfirmed(
@@ -732,6 +830,7 @@ impl Drafts {
         started: SystemTime,
         comment_baseline: Option<&CommentBaseline>,
         grouped: bool,
+        acknowledged: &[Draft],
     ) -> Result<()> {
         let timestamp = crate::marks::timestamp(started)?;
         let group = if grouped {
@@ -746,6 +845,11 @@ impl Drafts {
                     comment_baseline.map(|baseline| baseline.latest.to_rfc3339());
                 entry.unconfirmed_after_ids =
                     comment_baseline.and_then(|baseline| baseline.existing_ids.clone());
+                entry.unconfirmed_prior_posts = acknowledged
+                    .iter()
+                    .filter(|draft| entry.draft.same_destination_and_body(draft))
+                    .count();
+                entry.unconfirmed_matched_ids.clear();
                 entry.unconfirmed_group = group.clone();
             }
         }
@@ -809,37 +913,10 @@ impl Drafts {
                 }
             }
         }
-        let mut comments: Vec<_> = threads
-            .threads
-            .iter()
-            .flat_map(|thread| {
-                thread.comments.iter().filter_map(|comment| {
-                    if comment.pending
-                        || !comment
-                            .author
-                            .as_deref()
-                            .is_some_and(|author| author.eq_ignore_ascii_case(&threads.viewer))
-                    {
-                        return None;
-                    }
-                    Some((
-                        thread.anchor.as_ref(),
-                        comment,
-                        comment.timestamp()?,
-                        normalized_body(&comment.body),
-                    ))
-                })
-            })
-            .collect();
+        let (matched, recorded_matches) = match_unconfirmed(&mut self.document.drafts, threads);
+        changed |= recorded_matches;
         let mut review_draft_misses = Vec::new();
         self.document.drafts.retain_mut(|entry| {
-            if entry
-                .unconfirmed_group
-                .as_ref()
-                .is_some_and(|group| sent_groups.contains(group))
-            {
-                return false;
-            }
             let Some(time) = entry.unconfirmed.as_deref() else {
                 return true;
             };
@@ -848,42 +925,7 @@ impl Drafts {
                 changed = true;
                 return true;
             };
-            let since = entry
-                .unconfirmed_after
-                .as_deref()
-                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok());
-            let draft_body = normalized_body(match &entry.draft {
-                Draft::Comment { body, .. } | Draft::Reply { body, .. } => body,
-            });
-            let matching = comments
-                .iter()
-                .position(|(anchor, comment, created, body)| {
-                    since.is_none_or(|since| match &entry.unconfirmed_after_ids {
-                        Some(ids) => {
-                            *created >= since
-                                && (*created > since || !comment.id.is_empty())
-                                && !ids.contains(&comment.id)
-                        }
-                        None => *created > since,
-                    }) && *body == draft_body
-                        && match &entry.draft {
-                            Draft::Comment {
-                                anchor: draft_anchor,
-                                commit,
-                                ..
-                            } => {
-                                !comment.is_reply
-                                    && *anchor == Some(draft_anchor)
-                                    && comment
-                                        .original_commit
-                                        .as_deref()
-                                        .is_some_and(|oid| oid.eq_ignore_ascii_case(commit))
-                            }
-                            Draft::Reply { reply_to, .. } => comment.reply_to == Some(*reply_to),
-                        }
-                });
-            if let Some(index) = matching {
-                comments.swap_remove(index);
+            if matched.contains(entry.draft.id()) {
                 if let Some(group) = &entry.unconfirmed_group {
                     review_sent |= review_group.as_ref() == Some(group);
                     sent_groups.insert(group.clone());
@@ -932,6 +974,9 @@ impl Drafts {
                 changed |= entry.unconfirmed_group.take().is_some();
                 changed |= entry.unconfirmed_after.take().is_some();
                 changed |= entry.unconfirmed_after_ids.take().is_some();
+                changed |= std::mem::take(&mut entry.unconfirmed_prior_posts) != 0;
+                changed |= !entry.unconfirmed_matched_ids.is_empty();
+                entry.unconfirmed_matched_ids.clear();
             }
             true
         });
@@ -1014,6 +1059,124 @@ impl Drafts {
     }
 }
 
+fn match_unconfirmed(entries: &mut [Entry], threads: &Threads) -> (HashSet<String>, bool) {
+    let mut comments: Vec<_> = threads
+        .threads
+        .iter()
+        .flat_map(|thread| {
+            thread.comments.iter().filter_map(move |comment| {
+                if comment.pending
+                    || !comment
+                        .author
+                        .as_deref()
+                        .is_some_and(|author| author.eq_ignore_ascii_case(&threads.viewer))
+                {
+                    return None;
+                }
+                Some(ObservedComment {
+                    anchor: thread.anchor.as_ref(),
+                    comment,
+                    created: comment.timestamp()?,
+                    body: normalized_body(&comment.body),
+                })
+            })
+        })
+        .collect();
+    comments.sort_by_key(|candidate| {
+        (
+            candidate.created,
+            candidate.comment.database_id,
+            &candidate.comment.id,
+        )
+    });
+    let mut observed_ids = HashSet::new();
+    comments.retain(|candidate| {
+        candidate.comment.id.is_empty() || observed_ids.insert(candidate.comment.id.as_str())
+    });
+    let consumed: HashSet<_> = entries
+        .iter()
+        .filter(|entry| entry.unconfirmed.is_some())
+        .flat_map(|entry| entry.unconfirmed_matched_ids.iter().map(String::as_str))
+        .collect();
+    let mut reserved = HashSet::new();
+    let mut candidates = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(started) = entry
+            .unconfirmed
+            .as_deref()
+            .and_then(|time| CommentTime::parse_from_rfc3339(time).ok())
+        else {
+            continue;
+        };
+        let since = entry
+            .unconfirmed_after
+            .as_deref()
+            .and_then(|time| CommentTime::parse_from_rfc3339(time).ok());
+        let body = normalized_body(entry.draft.body());
+        let eligible: Vec<_> = comments
+            .iter()
+            .enumerate()
+            .filter(|(_, comment)| entry.matches_comment(comment, since, &body))
+            .map(|(index, _)| index)
+            .collect();
+        // Reserve posts acknowledged earlier in the same Send before assigning any uncertain draft.
+        reserved.extend(eligible.iter().copied().take(entry.unconfirmed_prior_posts));
+        candidates.push((index, started, eligible));
+    }
+    for (_, _, eligible) in &mut candidates {
+        eligible.retain(|index| {
+            !reserved.contains(index) && !consumed.contains(comments[*index].comment.id.as_str())
+        });
+    }
+    // Narrower matches go first, then older sends. Draft storage order does not determine ownership.
+    candidates.sort_by_key(|(index, started, eligible)| {
+        (eligible.len(), *started, entries[*index].draft.id())
+    });
+    let mut assignments = vec![None; comments.len()];
+    for draft in 0..candidates.len() {
+        assign_comment(draft, &candidates, &mut assignments, &mut HashSet::new());
+    }
+    let matched: HashSet<_> = assignments
+        .iter()
+        .flatten()
+        .map(|draft| entries[candidates[*draft].0].draft.id().to_owned())
+        .collect();
+    let mut changed = false;
+    for (index, _, eligible) in candidates {
+        let entry = &mut entries[index];
+        if !matched.contains(entry.draft.id()) {
+            for id in eligible
+                .into_iter()
+                .filter(|index| assignments[*index].is_some())
+                .map(|index| &comments[index].comment.id)
+                .filter(|id| !id.is_empty())
+            {
+                entry.unconfirmed_matched_ids.push(id.to_owned());
+                changed = true;
+            }
+        }
+    }
+    (matched, changed)
+}
+
+fn assign_comment(
+    draft: usize,
+    candidates: &[(usize, CommentTime, Vec<usize>)],
+    assignments: &mut [Option<usize>],
+    visited: &mut HashSet<usize>,
+) -> bool {
+    for &comment in &candidates[draft].2 {
+        if visited.insert(comment)
+            && assignments[comment]
+                .is_none_or(|other| assign_comment(other, candidates, assignments, visited))
+        {
+            assignments[comment] = Some(draft);
+            return true;
+        }
+    }
+    false
+}
+
 fn normalized_body(body: &str) -> String {
     body.replace("\r\n", "\n")
         .replace('\r', "\n")
@@ -1054,7 +1217,7 @@ mod tests {
         let retry = started + Duration::from_secs(120);
         drafts.set_review("summary", ReviewEvent::Approve);
         drafts
-            .mark_send_unconfirmed(&ids, started, None, true)
+            .mark_send_unconfirmed(&ids, started, None, true, &[])
             .unwrap();
         drafts.mark_review_unconfirmed(&ids, started).unwrap();
         let mut threads = Threads {
@@ -1083,7 +1246,7 @@ mod tests {
         // A saved link from an older version can still point at a retried draft.
         let mut stale_link = drafts.clone();
         stale_link
-            .mark_send_unconfirmed(&ids[..1], retry, None, true)
+            .mark_send_unconfirmed(&ids[..1], retry, None, true, &[])
             .unwrap();
         threads.threads[0].comments.push(posted(1, retry));
         assert!(stale_link.reconcile_at(&threads, retry));
@@ -1117,7 +1280,7 @@ mod tests {
         assert_eq!(original_only.count(), 1);
         threads.threads[0].comments.pop();
         drafts
-            .mark_send_unconfirmed(&ids[..1], retry, None, true)
+            .mark_send_unconfirmed(&ids[..1], retry, None, true, &[])
             .unwrap();
         threads.threads[0].comments.push(posted(1, retry));
         assert!(drafts.reconcile_at(&threads, retry));

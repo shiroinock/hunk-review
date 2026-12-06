@@ -1813,6 +1813,85 @@ fn uncertain_reply_is_saved_and_excluded_from_the_next_send_plan() {
 }
 
 #[test]
+fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    for (first_acknowledged, posted_count) in [(true, 1), (false, 1), (false, 2)] {
+        let fake = FakeGh::new();
+        let dirs = dirs(fake.temp.path());
+        let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+        for id in ["first", "second"] {
+            drafts.add(draft_reply(id, 42)).unwrap();
+            assert!(drafts.edit(id, "same body"));
+        }
+        fake.preflight(1, &fixture.head, false);
+        if first_acknowledged {
+            fake.ok(2);
+            fake.response(3, 1, json!({}), "gh: lost connection");
+        } else {
+            fake.response(2, 1, json!({}), "gh: lost connection");
+            fake.preflight(3, &fixture.head, false);
+            fake.response(4, 1, json!({}), "gh: lost connection");
+        }
+        let selection = SendSelection {
+            event: ReviewEvent::Comment,
+            summary: "",
+            loaded_head: &fixture.head,
+            versions: &[],
+            reply_roots: &HashSet::from([42]),
+            in_hunk: &|_, _| true,
+            comment_baseline: None,
+            empty_comment_fallback: false,
+        };
+        for _ in 0..if first_acknowledged { 1 } else { 2 } {
+            let result = send(
+                &fake.sink(),
+                &mut drafts,
+                &selection,
+                &review,
+                &mut HashSet::new(),
+            );
+            assert!(matches!(
+                result.stopped,
+                Some(Stopped::Send(SendError::Unknown { .. }))
+            ));
+        }
+        drop(drafts);
+        let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+        let posted = threads(vec![Thread {
+            comments: (1..=posted_count)
+                .rev()
+                .map(|number| Comment {
+                    id: format!("reply-{number}"),
+                    database_id: Some(number),
+                    author: Some("viewer".into()),
+                    body: "same body".into(),
+                    created_at: "2026-12-04T08:00:00Z".into(),
+                    reply_to: Some(42),
+                    is_reply: true,
+                    ..Comment::default()
+                })
+                .collect(),
+            ..Thread::default()
+        }]);
+        drafts.reconcile(&posted);
+        let remaining = if first_acknowledged || posted_count == 1 {
+            1
+        } else {
+            0
+        };
+        assert_eq!(drafts.count(), remaining);
+        if remaining > 0 {
+            drafts.save().unwrap();
+            drop(drafts);
+            let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+            assert!(!drafts.reconcile(&posted));
+            assert_eq!(drafts.count(), 1);
+        }
+    }
+}
+
+#[test]
 fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() {
     let fixture = Fixture::new();
     let review = fixture.review(&fixture.head);
