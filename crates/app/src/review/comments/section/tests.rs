@@ -950,6 +950,54 @@ fn drafts_in_confirmation_cannot_be_opened_or_saved_for_editing(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn saving_an_edit_to_a_removed_draft_keeps_the_composer_text(cx: &mut TestAppContext) {
+    use hunk_review_core::comments::{CommentAnchor, Side};
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    let draft = Draft::comment(
+        fixture.head.clone(),
+        CommentAnchor {
+            path: "file.txt".into(),
+            side: Side::Right,
+            end: 2,
+            start: None,
+        },
+        "Original draft".into(),
+    )
+    .unwrap();
+    let id = draft.id().to_owned();
+    drafts.add(draft).unwrap();
+    drafts.save().unwrap();
+    drop(drafts);
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| review.update(cx, |review, cx| review.edit_draft(&id, cx)));
+    draw(cx);
+    cx.simulate_input(" edited");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let composer = review.comments.writing.compose.as_ref().unwrap();
+            assert_eq!(composer.input.read(cx).text(), "Original draft edited");
+            let drafts = review.comments.writing.drafts.as_mut().unwrap();
+            assert!(drafts.remove(&id));
+            drafts.save().unwrap();
+        });
+    });
+    submit_textarea(cx);
+    assert!(cx.debug_bounds("review-send-notice").is_some());
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert_eq!(review.comments.writing.hint, Some("comments.draft_missing"));
+        let composer = review.comments.writing.compose.as_ref().unwrap();
+        assert_eq!(composer.input.read(cx).text(), "Original draft edited");
+        assert_eq!(review.drafts().count(), 0);
+    });
+}
+
+#[gpui::test]
 fn a_composer_that_loses_its_lock_reports_the_blocked_save(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let (review, cx) = writing_window(cx, &fixture);

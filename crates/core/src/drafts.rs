@@ -427,6 +427,13 @@ struct ReviewSummary {
         skip_serializing_if = "Vec::is_empty"
     )]
     unconfirmed_draft_misses: Vec<String>,
+    #[serde(
+        default,
+        rename = "unconfirmedDraftBodies",
+        deserialize_with = "read_draft_bodies",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    unconfirmed_draft_bodies: BTreeMap<String, String>,
     #[serde(flatten)]
     extra: Extra,
 }
@@ -438,6 +445,7 @@ impl ReviewSummary {
         self.unconfirmed_group = None;
         self.unconfirmed_drafts.clear();
         self.unconfirmed_draft_misses.clear();
+        self.unconfirmed_draft_bodies.clear();
     }
 }
 
@@ -460,6 +468,12 @@ fn read_optional_string<'de, D: serde::Deserializer<'de>>(
 fn read_linked_drafts<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> std::result::Result<Vec<String>, D::Error> {
+    Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
+}
+
+fn read_draft_bodies<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, String>, D::Error> {
     Ok(serde_json::from_value(Value::deserialize(deserializer)?).unwrap_or_default())
 }
 
@@ -797,7 +811,15 @@ impl Drafts {
         else {
             return false;
         };
-        *entry.draft.body_mut() = body.into();
+        let body = body.into();
+        if entry.draft.body() != body {
+            *entry.draft.body_mut() = body;
+            if let Some(review) = &mut self.document.review {
+                review
+                    .unconfirmed_draft_misses
+                    .retain(|missed| missed != id);
+            }
+        }
         true
     }
 
@@ -839,6 +861,7 @@ impl Drafts {
             unconfirmed_group: None,
             unconfirmed_drafts: Vec::new(),
             unconfirmed_draft_misses: Vec::new(),
+            unconfirmed_draft_bodies: BTreeMap::new(),
             extra: Extra::new(),
         });
         review.body = body.into();
@@ -999,6 +1022,14 @@ impl Drafts {
             review.unconfirmed_baseline_incomplete =
                 comment_baseline.is_some_and(|baseline| baseline.incomplete);
             review.unconfirmed_drafts = ids.to_vec();
+            review.unconfirmed_draft_bodies = self
+                .document
+                .drafts
+                .iter()
+                .map(|entry| &entry.draft)
+                .filter(|draft| ids.iter().any(|id| id == draft.id()))
+                .map(|draft| (draft.id().to_owned(), draft.body().to_owned()))
+                .collect();
         }
         Ok(())
     }
@@ -1099,6 +1130,10 @@ impl Drafts {
                 .unconfirmed_group
                 .as_ref()
                 .is_some_and(|group| sent_groups.contains(group))
+                && !(review_sent
+                    && review_draft_misses
+                        .iter()
+                        .any(|missed| missed == entry.draft.id()))
             {
                 return false;
             }
@@ -1118,11 +1153,16 @@ impl Drafts {
             if let Some(review) = &self.document.review {
                 self.document.drafts.retain(|entry| {
                     let id = entry.draft.id();
-                    !review
+                    let was_missed = review
                         .unconfirmed_draft_misses
                         .iter()
                         .chain(&review_draft_misses)
-                        .any(|missed| missed == id)
+                        .any(|missed| missed == id);
+                    !(was_missed
+                        && review
+                            .unconfirmed_draft_bodies
+                            .get(id)
+                            .is_some_and(|sent| sent == entry.draft.body()))
                 });
             }
             self.clear_review();
@@ -1454,14 +1494,48 @@ mod tests {
         assert!(!missed.review_is_unconfirmed());
         assert_eq!(missed.review_event(), Some(ReviewEvent::Approve));
         let mut original_only = drafts.clone();
+        assert!(original_only.edit(&ids[0], "reply 1"));
         let unrelated = Draft::reply(9, "Unrelated".into()).unwrap();
         let unrelated_id = unrelated.id().to_owned();
         original_only.add(unrelated).unwrap();
+        let mut edited = drafts.clone();
+        assert!(edited.edit(&ids[0], "Edited after the grace period"));
+        assert!(
+            !edited
+                .document
+                .review
+                .as_ref()
+                .unwrap()
+                .unconfirmed_draft_misses
+                .contains(&ids[0])
+        );
+        let mut external_edit = drafts.clone();
+        *external_edit.document.drafts[0].draft.body_mut() = "Edited on disk".into();
+        let mut legacy = drafts.clone();
+        legacy
+            .document
+            .review
+            .as_mut()
+            .unwrap()
+            .unconfirmed_draft_bodies
+            .clear();
         threads.threads[0].comments.push(posted(2, started));
         assert!(original_only.reconcile_at(&threads, retry));
         assert!(original_only.review_body().is_none());
         assert_eq!(original_only.iter().next().unwrap().id(), unrelated_id);
         assert_eq!(original_only.count(), 1);
+        for (mut document, body) in [
+            (edited, "Edited after the grace period"),
+            (external_edit, "Edited on disk"),
+            (legacy, "reply 1"),
+        ] {
+            assert!(document.reconcile_at(&threads, retry));
+            assert!(document.review_body().is_none());
+            assert_eq!(document.count(), 1);
+            let draft = document.iter().next().unwrap();
+            assert_eq!(draft.id(), ids[0]);
+            assert_eq!(draft.body(), body);
+        }
         threads.threads[0].comments.pop();
         drafts
             .mark_send_unconfirmed(&ids[..1], retry, None, true, &AcknowledgedPosts::default())

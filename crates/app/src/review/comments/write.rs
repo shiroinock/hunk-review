@@ -124,6 +124,15 @@ impl Review {
         self.comments.writing.compose.is_some() || self.comments.writing.send.is_some()
     }
 
+    pub(super) fn composer_draft_missing(&self) -> bool {
+        self.comments
+            .writing
+            .compose
+            .as_ref()
+            .and_then(|composer| composer.edit.as_deref())
+            .is_some_and(|id| !self.drafts().any(|draft| draft.id() == id))
+    }
+
     pub(in crate::review) fn load_drafts(&mut self) {
         let writing = &mut self.comments.writing;
         if let Some(drafts) = &mut writing.drafts {
@@ -734,7 +743,10 @@ impl Review {
                 self.transient_notice("comments.checking_sent", cx);
                 return;
             }
-            drafts.edit(id, body);
+            if !drafts.edit(id, body) {
+                self.transient_notice("comments.draft_missing", cx);
+                return;
+            }
             Ok(())
         } else {
             match &compose.destination {

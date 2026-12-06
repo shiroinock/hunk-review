@@ -125,6 +125,7 @@
   "comments.draft": "下書き",
   "comments.draft_count": "下書き {count}",
   "comments.draft_error": "下書きを読み書きできません",
+  "comments.draft_missing": "下書きが見つかりません",
   "comments.draft_error_detail": "下書きを読み書きできません（{error}）",
   "comments.drafts_locked": "別の窓で下書きを開いています",
   "comments.drafts_retry": "再試行",

@@ -129,6 +129,7 @@
   "comments.draft": "Draft",
   "comments.draft_count": "Draft {count}",
   "comments.draft_error": "Could not save or read drafts",
+  "comments.draft_missing": "Draft no longer exists",
   "comments.draft_error_detail": "Could not save or read drafts ({error})",
   "comments.drafts_locked": "Drafts open in another window",
   "comments.drafts_retry": "Retry",
