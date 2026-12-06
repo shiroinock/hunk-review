@@ -1412,6 +1412,9 @@ impl Review {
                                 let view = cx.new(|cx| {
                                     let mut view = SplitDiff::new(diff, cx);
                                     view.show_hunks(true, cx);
+                                    // Reserves the header row from the first layout, so the text that
+                                    // `sync_compare_headers` sets later never changes the list's height.
+                                    view.set_headers(Some(Default::default()), cx);
                                     view.set_viewed(viewed, cx);
                                     if let Some((base, head)) = spans {
                                         view.set_spans(base, head, cx);

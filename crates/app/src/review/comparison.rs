@@ -244,7 +244,9 @@ impl Review {
         }
     }
 
-    fn compare_versions<'a>(&'a self, ready: &'a Ready, file: usize) -> (&'a str, &'a str) {
+    /// The two versions the diff of `file` is drawn from, and whether `from` is the one that
+    /// `Compare from` names (not the merge-base it falls back to).
+    fn compare_versions<'a>(&'a self, ready: &'a Ready, file: usize) -> (&'a str, &'a str, bool) {
         // The diff is built from the merge-base of the shown version, not the timeline's.
         // Last viewed and Pinned name their version only while it is drawn for this file or
         // being loaded for it; otherwise the diff is the PR diff from the merge-base.
@@ -266,13 +268,12 @@ impl Review {
                     Source::Unavailable => None,
                 }
             });
-        let from = match &self.compare_from {
-            CompareFrom::Main => ready.opened.merge_base.as_str(),
-            CompareFrom::Pinned(_) | CompareFrom::Last => {
-                drawn.unwrap_or(ready.opened.merge_base.as_str())
-            }
+        let named = match &self.compare_from {
+            CompareFrom::Main => None,
+            CompareFrom::Pinned(_) | CompareFrom::Last => drawn,
         };
-        (from, ready.opened.shown_head())
+        let from = named.unwrap_or(ready.opened.merge_base.as_str());
+        (from, ready.opened.shown_head(), named.is_some())
     }
 
     pub(super) fn sync_compare_headers(&self, cx: &mut Context<Self>) {
@@ -289,8 +290,14 @@ impl Review {
         else {
             return;
         };
-        let (from, to) = self.compare_versions(ready, file);
-        let headers = compare_headers(&self.compare_from, from, to);
+        let (from, to, named) = self.compare_versions(ready, file);
+        // The left column is the merge-base where no comparison is drawn, so it says `main`.
+        let mode = if named {
+            &self.compare_from
+        } else {
+            &CompareFrom::Main
+        };
+        let headers = compare_headers(mode, from, to);
         if blocks.borrow().split_headers.as_ref() == Some(&headers) {
             return;
         }
@@ -319,7 +326,7 @@ impl Review {
             return bar.into_any_element();
         };
         let p = cx.palette();
-        let (from, to) = self.compare_versions(ready, file);
+        let (from, to, _) = self.compare_versions(ready, file);
         bar.debug_selector(|| "compare-bar".into())
             .bg(hsla(p.info_soft))
             .child(self.compare_control(cx))
@@ -1238,7 +1245,10 @@ mod tests {
         ] {
             let (left, right) = compare_headers(&mode, from, to);
             assert_eq!(left.as_ref(), t_args(key, &[("sha", &"1234567")]));
-            assert!(left.contains("1234567") && !left.contains("{sha}"), "{left}");
+            assert!(
+                left.contains("1234567") && !left.contains("{sha}"),
+                "{left}"
+            );
             assert_eq!(
                 right.as_ref(),
                 t_args("review.compare_header_viewing", &[("sha", &"abcdef0")])
