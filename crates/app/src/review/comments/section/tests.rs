@@ -539,7 +539,7 @@ esac
 }
 
 #[gpui::test]
-fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext) {
+fn a_partial_read_allows_send_and_supplies_its_confirmation_baseline(cx: &mut TestAppContext) {
     use hunk_review_core::drafts::{Draft, Drafts};
 
     let fixture = Fixture::new();
@@ -558,6 +558,14 @@ fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext)
         let page = format!(
             r#"{{"data":{{"viewer":{{"login":"viewer"}},"repository":{{"pullRequest":{{"reviewThreads":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{node}]}}}}}}}}}}"#
         );
+        let page = if filename == "comments.json" {
+            format!(
+                r#"{{"errors":[{{"message":"partial"}}],{}"#,
+                page.strip_prefix('{').unwrap()
+            )
+        } else {
+            page
+        };
         fs::write(root.join(filename), page).unwrap();
     }
     let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
@@ -569,6 +577,7 @@ fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext)
     write_send_sink(&fixture, &fixture.head, false, "unknown");
     let (review, cx) = writing_window(cx, &fixture);
     wait_for_review(cx, &review);
+    assert!(!cx.update(|_, cx| review.read(cx).comments.threads.as_ref().unwrap().complete));
     click(cx, &review, "send-review-control");
     let deadline = Instant::now() + Duration::from_secs(10);
     while !cx.update(|_, cx| review.read(cx).sendable(cx).is_some()) {
@@ -930,6 +939,32 @@ fn drafts_in_confirmation_cannot_be_opened_or_saved_for_editing(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_composer_that_loses_its_lock_reports_the_blocked_save(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click_gutter_comment(cx, &review);
+    cx.simulate_input("Still in the composer");
+
+    let pr = &fixture.opened.pr;
+    let lock = fixture.session.dirs.state.join(format!(
+        "drafts/{}/{}/{}/pr-{}.json.lock",
+        pr.host, pr.owner, pr.repo, pr.number,
+    ));
+    fs::remove_file(lock).unwrap();
+    cx.update(|_, cx| review.update(cx, |review, _| review.load_drafts()));
+    submit_textarea(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.drafts_writable());
+        assert_eq!(review.comments.writing.hint, Some("comments.drafts_locked"));
+        let composer = review.comments.writing.compose.as_ref().unwrap();
+        assert_eq!(composer.input.read(cx).text(), "Still in the composer");
+        assert_eq!(review.drafts().count(), 0);
+    });
+}
+
+#[gpui::test]
 fn a_save_blocked_by_another_draft_writer_only_shows_the_lock_banner(cx: &mut TestAppContext) {
     use hunk_review_core::drafts::Drafts;
 
@@ -1043,7 +1078,9 @@ fn a_second_draft_window_is_read_only_until_it_retries_the_lock(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn a_lock_acquired_after_reload_replays_the_composer_action(cx: &mut TestAppContext) {
+fn a_lock_acquired_after_reload_is_kept_without_replaying_the_composer_action(
+    cx: &mut TestAppContext,
+) {
     use hunk_review_core::drafts::Drafts;
 
     let fixture = Fixture::new();
@@ -1064,7 +1101,7 @@ fn a_lock_acquired_after_reload_replays_the_composer_action(cx: &mut TestAppCont
     cx.update(|_, cx| {
         let review = review.read(cx);
         assert!(review.comments.writing.drafts.as_ref().unwrap().owns_lock());
-        assert!(review.comments.writing.compose.is_some());
+        assert!(review.comments.writing.compose.is_none());
     });
 }
 
@@ -1460,14 +1497,11 @@ fn send_restores_review_event_and_lists_unconfirmed_drafts_while_the_read_is_par
     wait_for_review(cx, &review);
     click(cx, &review, "send-review-control");
     assert!(cx.debug_bounds("unconfirmed-drafts").is_some());
-    assert!(cx.debug_bounds("send-comments-incomplete").is_some());
     cx.update(|_, cx| {
         let send = review.read(cx).comments.writing.send.as_ref().unwrap();
         assert_eq!(send.event, ReviewEvent::RequestChanges);
         assert_eq!(send.input.read(cx).text(), "Saved review");
     });
-    submit_textarea(cx);
-    assert!(cx.update(|_, cx| review.read(cx).comments.writing.send_task.is_none()));
     cx.simulate_keystrokes("escape");
     draw(cx);
     assert!(cx.debug_bounds("send-confirmation").is_none());

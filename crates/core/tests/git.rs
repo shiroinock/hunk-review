@@ -1487,6 +1487,9 @@ fn cleanup_removes_only_unlocked_draft_locks_without_drafts() {
     let mut second = Drafts::load(&f.dirs, &review_pr(2)).unwrap();
     second.begin_write().unwrap();
     assert!(second.owns_lock());
+    let mut third = Drafts::load(&f.dirs, &review_pr(3)).unwrap();
+    third.save().unwrap();
+    drop(third);
     drop(first);
     let clean = |dry_run, closed| {
         let mut reports = Vec::new();
@@ -1524,8 +1527,7 @@ fn cleanup_removes_only_unlocked_draft_locks_without_drafts() {
         reports.sort();
         reports
     };
-    assert!(clean(true, false).is_empty());
-    assert!(clean(false, false).is_empty());
+    assert_eq!(clean(true, false), [path(1), path(2)]);
     assert_eq!(clean(true, true), [path(1), path(2)]);
     let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
     assert_eq!(
@@ -1534,12 +1536,14 @@ fn cleanup_removes_only_unlocked_draft_locks_without_drafts() {
         2
     );
     assert!(path(1).exists());
-    assert_eq!(clean(false, true), [path(1)]);
+    assert_eq!(clean(false, false), [path(1)]);
     assert!(!path(1).exists());
     assert!(path(2).exists());
     drop(second);
     assert_eq!(clean(false, true), [path(2)]);
     assert!(!path(2).exists());
+    assert!(path(3).is_file());
+    assert!(path(3).with_extension("").is_file());
 }
 
 #[test]

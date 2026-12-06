@@ -1874,7 +1874,7 @@ fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
                 .collect(),
             ..Thread::default()
         }]);
-        drafts.reconcile(&posted);
+        drafts.reconcile_at(&posted, std::time::SystemTime::UNIX_EPOCH);
         let remaining = if first_acknowledged || posted_count == 1 {
             1
         } else {
@@ -1885,7 +1885,7 @@ fn identical_replies_do_not_reuse_acknowledged_or_already_matched_comments() {
             drafts.save().unwrap();
             drop(drafts);
             let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
-            assert!(!drafts.reconcile(&posted));
+            assert!(!drafts.reconcile_at(&posted, std::time::SystemTime::UNIX_EPOCH));
             assert_eq!(drafts.count(), 1);
         }
     }
@@ -1997,7 +1997,7 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
                 }],
                 ..Thread::default()
             });
-            assert!(drafts.reconcile(&posted));
+            assert!(drafts.reconcile_at(&posted, std::time::SystemTime::UNIX_EPOCH));
             assert_eq!(drafts.count(), 0);
             assert_eq!(drafts.review_body(), None);
             assert_eq!(drafts.review_event(), None);
@@ -2068,7 +2068,7 @@ fn an_unknown_comment_only_review_confirms_its_entire_group() {
             }],
             ..Thread::default()
         }]);
-        assert!(drafts.reconcile(&after));
+        assert!(drafts.reconcile_at(&after, std::time::SystemTime::UNIX_EPOCH));
         assert_eq!(drafts.count(), 0);
         assert_eq!(
             drafts.review_event(),

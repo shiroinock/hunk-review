@@ -508,6 +508,10 @@ fn draft_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
     }
 }
 
+fn draft_load_context(path: &Path) -> String {
+    t_args("drafts.load", &[("path", &path.display())])
+}
+
 impl Drafts {
     pub(crate) fn root(dirs: &Dirs) -> PathBuf {
         dirs.state.join("drafts")
@@ -524,9 +528,9 @@ impl Drafts {
     pub fn load(dirs: &Dirs, pr: &PrRef) -> Result<Self> {
         let pr = pr.canonical()?;
         let path = Self::path(dirs, &pr);
-        let snapshot = draft_bytes(&path)
-            .with_context(|| t_args("drafts.load", &[("path", &path.display())]))?;
-        let document = Self::read_document(&path, &pr, &snapshot)?;
+        let snapshot = draft_bytes(&path).with_context(|| draft_load_context(&path))?;
+        let document =
+            Self::read_document(&pr, &snapshot).with_context(|| draft_load_context(&path))?;
         Ok(Self {
             path,
             pr,
@@ -538,10 +542,9 @@ impl Drafts {
         })
     }
 
-    fn read_document(path: &Path, pr: &PrRef, bytes: &Option<Vec<u8>>) -> Result<Document> {
-        let read = || t_args("drafts.load", &[("path", &path.display())]);
+    fn read_document(pr: &PrRef, bytes: &Option<Vec<u8>>) -> Result<Document> {
         let mut document: Document = match bytes {
-            Some(bytes) => serde_json::from_slice(bytes).with_context(read)?,
+            Some(bytes) => serde_json::from_slice(bytes)?,
             None => Document {
                 version: VERSION,
                 pr: Pull {
@@ -593,7 +596,7 @@ impl Drafts {
                     self.lock_error = Some(Arc::new(anyhow::anyhow!(t("drafts.lock_changed"))));
                 }
                 Err(error) => {
-                    self.record_lock_error(error.into());
+                    self.record_lock_error(anyhow::Error::new(error).context(self.lock_context()));
                 }
             }
         }
@@ -614,9 +617,12 @@ impl Drafts {
         self.lock_error.as_deref()
     }
 
-    fn record_lock_error(&mut self, error: anyhow::Error) -> anyhow::Error {
+    fn lock_context(&self) -> String {
         let path = self.path.with_extension("json.lock");
-        let error = error.context(t_args("drafts.lock", &[("path", &path.display())]));
+        t_args("drafts.lock", &[("path", &path.display())])
+    }
+
+    fn record_lock_error(&mut self, error: anyhow::Error) -> anyhow::Error {
         let message = format!("{error:#}");
         self.lock_error = Some(Arc::new(error));
         anyhow::anyhow!(message)
@@ -629,22 +635,33 @@ impl Drafts {
                 return Ok(false);
             }
             Ok(false) => {}
-            Err(error) => return Err(self.record_lock_error(error.into())),
+            Err(error) => {
+                return Err(
+                    self.record_lock_error(anyhow::Error::new(error).context(self.lock_context()))
+                );
+            }
         }
         let replaced = self.lock.take().is_some();
         self.may_claim = false;
         self.lock_error = None;
         let path = self.path.with_extension("json.lock");
         let result = (|| -> Result<bool> {
-            let LockAttempt::Held(lock) = try_draft_lock(&path, wait)? else {
-                ensure!(!replaced, t("drafts.lock_changed"));
+            let LockAttempt::Held(lock) =
+                try_draft_lock(&path, wait).with_context(|| self.lock_context())?
+            else {
+                if replaced {
+                    return Err(
+                        anyhow::anyhow!(t("drafts.lock_changed")).context(self.lock_context())
+                    );
+                }
                 return Ok(false);
             };
-            let bytes = draft_bytes(&self.path)?;
+            let bytes = draft_bytes(&self.path).with_context(|| draft_load_context(&self.path))?;
             let changed = bytes != self.snapshot;
             if changed {
                 ensure!(refresh, t("drafts.changed"));
-                self.document = Self::read_document(&self.path, &self.pr, &bytes)?;
+                self.document = Self::read_document(&self.pr, &bytes)
+                    .with_context(|| draft_load_context(&self.path))?;
             }
             self.lock = Some(lock);
             self.snapshot = bytes;
@@ -801,14 +818,38 @@ impl Drafts {
     }
 
     pub fn next_confirmation_deadline(&self, after: SystemTime) -> Option<SystemTime> {
+        self.confirmation_deadlines(self.document.review.as_ref())
+            .filter(|deadline| *deadline > after)
+            .min()
+    }
+
+    pub fn has_overdue_confirmation(&self, now: SystemTime) -> bool {
+        let grouped_review = self.document.review.as_ref().filter(|review| {
+            self.document.drafts.iter().any(|entry| {
+                let id = entry.draft.id();
+                (entry.unconfirmed.is_some()
+                    && review.unconfirmed_drafts.iter().any(|linked| linked == id))
+                    || review
+                        .unconfirmed_draft_misses
+                        .iter()
+                        .any(|missed| missed == id)
+            })
+        });
+        self.confirmation_deadlines(grouped_review)
+            .any(|deadline| deadline <= now)
+    }
+
+    fn confirmation_deadlines<'a>(
+        &'a self,
+        review: Option<&'a ReviewSummary>,
+    ) -> impl Iterator<Item = SystemTime> + 'a {
         self.document
             .drafts
             .iter()
             .map(|entry| entry.unconfirmed.as_deref())
             .chain(
-                self.document
-                    .review
-                    .iter()
+                review
+                    .into_iter()
                     .map(|review| review.unconfirmed.as_deref()),
             )
             .filter_map(|time| {
@@ -816,8 +857,6 @@ impl Drafts {
                 let deadline = started.checked_add_signed(chrono::TimeDelta::minutes(2))?;
                 Some(SystemTime::from(deadline.to_utc()))
             })
-            .filter(|deadline| *deadline > after)
-            .min()
     }
 
     pub fn mark_unconfirmed(&mut self, ids: &[String], started: SystemTime) -> Result<()> {
@@ -872,11 +911,7 @@ impl Drafts {
         Ok(())
     }
 
-    /// Match distinct returned comments and settle linked reviews as a unit.
-    pub fn reconcile(&mut self, threads: &Threads) -> bool {
-        self.reconcile_at(threads, SystemTime::now())
-    }
-
+    /// Match distinct returned comments using the time this read began.
     pub fn reconcile_at(&mut self, threads: &Threads, now: SystemTime) -> bool {
         if !threads.complete || threads.pending_review || !self.has_unconfirmed() {
             return false;

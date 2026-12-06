@@ -512,8 +512,7 @@ pub fn run(
             }
         }
     }
-    if settings.closed
-        && let Err(failure) = cleaner.orphan_draft_locks(&mut report)
+    if let Err(failure) = cleaner.orphan_draft_locks(&mut report)
         && error.is_none()
     {
         error = Some(failure);

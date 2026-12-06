@@ -300,6 +300,53 @@ fn an_error_reading_lock_metadata_preserves_the_held_lock() {
 }
 
 #[test]
+fn malformed_document_during_writer_reload_reports_a_load_error() {
+    use hunk_review_core::i18n::t_args;
+
+    let (_temp, dirs, pr) = fixture();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "{").unwrap();
+
+    let expected = t_args("drafts.load", &[("path", &path.display())]);
+    let error = drafts.begin_write().unwrap_err();
+    assert!(error.to_string().starts_with(&expected));
+    assert_eq!(drafts.lock_error().unwrap().to_string(), expected);
+    assert!(!drafts.owns_lock());
+}
+
+#[test]
+fn an_overdue_summary_only_needs_a_startup_read_if_it_has_linked_drafts() {
+    let (_temp, dirs, pr) = fixture();
+    let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    let reply = Draft::reply(42, "reply".into()).unwrap();
+    let id = reply.id().to_owned();
+    drafts.add(reply).unwrap();
+    drafts.set_review("summary", ReviewEvent::Approve);
+    drafts
+        .mark_unconfirmed(std::slice::from_ref(&id), started)
+        .unwrap();
+    drafts.save().unwrap();
+    drop(drafts);
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["review"]["unconfirmed"] = document["drafts"][0]["unconfirmed"].clone();
+    document["drafts"][0]["unconfirmed"] = json!("2099-01-01T00:00:00Z");
+    fs::write(&path, document.to_string()).unwrap();
+    let deadline = started + Duration::from_secs(120);
+    let drafts = Drafts::load(&dirs, &pr).unwrap();
+    assert!(!drafts.has_overdue_confirmation(deadline));
+    document["review"]["unconfirmedDrafts"] = json!([id]);
+    fs::write(&path, document.to_string()).unwrap();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    assert!(drafts.has_overdue_confirmation(deadline));
+    assert!(drafts.remove(&id));
+    assert!(!drafts.has_overdue_confirmation(deadline));
+}
+
+#[test]
 fn writer_reload_validates_the_stored_pr_against_the_canonical_pr() {
     let (_temp, dirs, pr) = fixture();
     let mut writer = Drafts::load(&dirs, &pr).unwrap();
@@ -458,10 +505,10 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
             ..Thread::default()
         }],
     };
-    assert!(!drafts.reconcile(&threads));
+    assert!(!drafts.reconcile_at(&threads, std::time::SystemTime::UNIX_EPOCH));
     threads.complete = true;
     threads.pending_review = true;
-    assert!(!drafts.reconcile(&threads));
+    assert!(!drafts.reconcile_at(&threads, std::time::SystemTime::UNIX_EPOCH));
     assert!(drafts.has_unconfirmed());
     threads.pending_review = false;
     assert!(legacy.reconcile_at(&threads, started + Duration::from_secs(120)));
@@ -476,7 +523,7 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
             .collect::<Vec<_>>()
     );
     assert!(!drafts.has_unconfirmed());
-    assert!(!drafts.reconcile(&threads));
+    assert!(!drafts.reconcile_at(&threads, std::time::SystemTime::UNIX_EPOCH));
 }
 
 #[test]

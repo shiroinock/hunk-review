@@ -32,7 +32,6 @@ pub(super) struct Writing {
     confirmation_timer: Option<(SystemTime, Task<()>)>,
     confirmation_timer_after: Option<SystemTime>,
     pub(super) draft_lock_retry: Option<Task<()>>,
-    draft_lock_action: Option<DiscardAction>,
     reconciled_dirty: bool,
     draft_reconcile_observer_registered: bool,
     comment_read_started: Option<(u64, SystemTime)>,
@@ -203,15 +202,12 @@ impl Review {
                         } else {
                             current.update_writer_from(&drafts);
                         }
-                        if this.finish_drafts_write(
+                        this.finish_drafts_write(
                             result.map(|_| reloaded),
                             was_read_only,
                             was_waiting,
                             cx,
-                        ) {
-                            this.comments.writing.draft_lock_action = Some(Box::new(retry));
-                            cx.notify();
-                        }
+                        );
                         return;
                     }
                     if matches!(result, Ok(true)) {
@@ -689,6 +685,7 @@ impl Review {
 
     fn save_composer(&mut self, cx: &mut Context<Self>) {
         if !self.drafts_writable() {
+            self.transient_notice("comments.drafts_locked", cx);
             return;
         }
         let writing = &self.comments.writing;
@@ -799,11 +796,6 @@ impl Review {
         if !self.comments.writing.draft_reconcile_observer_registered {
             self.comments.writing.draft_reconcile_observer_registered = true;
             cx.observe_self(|this, cx| {
-                if !this.writes_wait()
-                    && let Some(action) = this.comments.writing.draft_lock_action.take()
-                {
-                    action(this, cx);
-                }
                 if this.comments.writing.check_loaded_drafts {
                     this.reconcile_drafts(cx);
                 }
@@ -1491,7 +1483,5 @@ impl Review {
 }
 
 fn has_overdue_confirmation(drafts: &Drafts) -> bool {
-    drafts
-        .next_confirmation_deadline(SystemTime::UNIX_EPOCH)
-        .is_some_and(|deadline| deadline <= SystemTime::now())
+    drafts.has_overdue_confirmation(SystemTime::now())
 }

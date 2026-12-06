@@ -133,7 +133,6 @@
   "comments.drafts_locked": "Drafts open in another window",
   "comments.drafts_retry": "Retry",
   "comments.checking_sent": "Checking whether it was sent",
-  "comments.send_incomplete": "Comments incomplete · reload",
   "comments.unconfirmed_summary_input": "Could not save the summary change. Retry or delete the previous summary before sending.",
   "comments.edit": "Edit",
   "comments.gone": "Gone",

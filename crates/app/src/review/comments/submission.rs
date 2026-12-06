@@ -198,15 +198,10 @@ impl Review {
             && self.pending_version.is_none()
     }
 
-    fn comments_ready_to_send(&self) -> bool {
-        self.comments
-            .threads
-            .as_ref()
-            .is_some_and(|threads| threads.complete)
-            && !self.comments.read_failed
-            && self.comments.read_task.is_none()
-            && !self.comments.resolve_read_pending
-            && self.comments.resolving.is_empty()
+    fn comments_refresh_in_progress(&self) -> bool {
+        self.comments.read_task.is_some()
+            || self.comments.resolve_read_pending
+            || !self.comments.resolving.is_empty()
     }
 
     fn reply_roots(&self) -> HashSet<u64> {
@@ -425,10 +420,8 @@ impl Review {
             self.transient_notice("comments.checking_sent", cx);
             return;
         }
-        if !self.comments_ready_to_send() {
-            if self.comments.read_task.is_some() {
-                self.transient_notice("comments.busy", cx);
-            }
+        if self.comments_refresh_in_progress() {
+            self.transient_notice("comments.busy", cx);
             return;
         }
         let Some((count, _)) = self.sendable(cx) else {
@@ -589,7 +582,11 @@ impl Review {
         // A hint holds only while its reason does; it is not cleared when it stops
         // holding, so work that starts later clears it (see `clear_hint`).
         let hint = self.comments.writing.hint.filter(|hint| match *hint {
-            "comments.busy" => self.writes_wait() || self.comments.read_task.is_some(),
+            "comments.busy" => self.writes_wait() || self.comments_refresh_in_progress(),
+            "comments.drafts_locked" => {
+                !self.drafts_writable()
+                    && !lock_notice.is_some_and(|(_, key)| key == "comments.drafts_locked")
+            }
             "comments.checking_sent" => {
                 self.comments
                     .writing
@@ -678,15 +675,9 @@ impl Review {
         unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
         let own = self.own_pull_request();
-        let incomplete = self.comments.read_failed
-            || !self
-                .comments
-                .threads
-                .as_ref()
-                .is_some_and(|threads| threads.complete);
-        let comments_ready = self.comments_ready_to_send();
+        let refreshing_comments = self.comments_refresh_in_progress();
         let disabled = !self.send_available()
-            || !comments_ready
+            || refreshing_comments
             || send.scope.is_none()
             || (send.event != ReviewEvent::Comment && own)
             || send.restoring_summary
@@ -713,14 +704,7 @@ impl Review {
                 .gap(px(space::S2))
                 .p(px(space::S3))
                 .bg(hsla(p.surface))
-                .children(incomplete.then(|| {
-                    div()
-                        .id("send-comments-incomplete")
-                        .debug_selector(|| "send-comments-incomplete".into())
-                        .text_color(hsla(p.warning))
-                        .child(t("comments.send_incomplete"))
-                }))
-                .children((!incomplete && !comments_ready).then(|| {
+                .children(refreshing_comments.then(|| {
                     div().text_color(hsla(p.muted)).child(t(if waiting {
                         "comments.checking_sent"
                     } else {
