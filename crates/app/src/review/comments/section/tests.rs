@@ -955,6 +955,32 @@ fn a_second_draft_window_is_read_only_until_it_retries_the_lock(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_lock_acquired_after_reload_is_kept_without_opening_the_old_composer(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::Drafts;
+
+    let fixture = Fixture::new();
+    let mut first = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    first.begin_write().unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.start_line_comment(Some(0), cx);
+            assert!(review.comments.writing.draft_lock_retry.is_some());
+            review.generation += 1;
+            review.load_drafts();
+            drop(first);
+        });
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.writing.drafts.as_ref().unwrap().owns_lock());
+        assert!(review.comments.writing.compose.is_none());
+    });
+}
+
+#[gpui::test]
 fn a_draft_lock_open_error_uses_the_draft_error_notice(cx: &mut TestAppContext) {
     use hunk_review_core::drafts::Drafts;
 
@@ -1214,6 +1240,45 @@ fn opening_send_refreshes_an_unconfirmed_draft_after_an_untracked_read(cx: &mut 
         assert!(drafts.unconfirmed(&id).is_none());
         assert_eq!(drafts.count(), 1);
     });
+}
+
+#[gpui::test]
+fn an_unconfirmed_draft_triggers_one_timed_read_when_the_grace_period_ends(
+    cx: &mut TestAppContext,
+) {
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    let draft = Draft::reply(42, "No matching reply".into()).unwrap();
+    let ids = [draft.id().to_owned()];
+    drafts.add(draft).unwrap();
+    drafts
+        .mark_unconfirmed(&ids, std::time::SystemTime::now())
+        .unwrap();
+    drafts.save().unwrap();
+    drop(drafts);
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    let generation = cx.update(|_, cx| review.read(cx).comments.read_generation);
+    advance_resize_clock(cx, 60_000);
+    assert_eq!(
+        cx.update(|_, cx| review.read(cx).comments.read_generation),
+        generation
+    );
+    advance_resize_clock(cx, 61_000);
+    wait_for_review(cx, &review);
+    assert_eq!(
+        cx.update(|_, cx| review.read(cx).comments.read_generation),
+        generation + 1
+    );
+    advance_resize_clock(cx, 121_000);
+    wait_for_review(cx, &review);
+    assert_eq!(
+        cx.update(|_, cx| review.read(cx).comments.read_generation),
+        generation + 1
+    );
 }
 
 #[gpui::test]

@@ -29,6 +29,8 @@ pub(super) struct Writing {
     pub drafts: Option<Drafts>,
     pub(super) check_loaded_drafts: bool,
     confirmation_read_queued: bool,
+    confirmation_timer: Option<(SystemTime, Task<()>)>,
+    confirmation_timer_after: Option<SystemTime>,
     pub(super) draft_lock_retry: Option<Task<()>>,
     reconciled_dirty: bool,
     draft_reconcile_observer_registered: bool,
@@ -185,7 +187,20 @@ impl Review {
                     let writing = &mut this.comments.writing;
                     writing.draft_lock_retry = None;
                     if this.generation != generation {
-                        cx.notify();
+                        if drafts.owns_lock()
+                            && let Some(current) = &mut writing.drafts
+                            && current.pr() == drafts.pr()
+                        {
+                            if current.same_snapshot(&drafts) {
+                                current.update_writer_from(&drafts);
+                            } else {
+                                // The retry read the disk again under the newly acquired lock.
+                                writing.check_loaded_drafts = drafts.has_unconfirmed();
+                                writing.reconciled_dirty = false;
+                                writing.drafts = Some(drafts);
+                            }
+                        }
+                        this.write_changed(cx);
                         return;
                     }
                     if matches!(result, Ok(true)) {
@@ -299,6 +314,46 @@ impl Review {
                 self.comments.writing.confirmation_read_queued = true;
             }
         }
+    }
+
+    fn schedule_confirmation_read(&mut self, cx: &mut Context<Self>) {
+        let writing = &mut self.comments.writing;
+        let after = *writing
+            .confirmation_timer_after
+            .get_or_insert_with(SystemTime::now);
+        let deadline = writing
+            .drafts
+            .as_ref()
+            .and_then(|drafts| drafts.next_confirmation_deadline(after));
+        if writing
+            .confirmation_timer
+            .as_ref()
+            .map(|(deadline, _)| *deadline)
+            == deadline
+        {
+            return;
+        }
+        writing.confirmation_timer = deadline.map(|deadline| {
+            let delay = deadline
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            let timer = cx.background_executor().timer(delay);
+            let task = cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |this, cx| {
+                    let writing = &mut this.comments.writing;
+                    writing.confirmation_timer = None;
+                    writing.confirmation_timer_after = Some(deadline);
+                    if writing.drafts.as_ref().is_some_and(Drafts::has_unconfirmed) {
+                        writing.confirmation_read_queued = true;
+                        writing.check_loaded_drafts = true;
+                        this.reconcile_drafts(cx);
+                    }
+                    cx.notify();
+                });
+            });
+            (deadline, task)
+        });
     }
 
     fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
@@ -726,6 +781,7 @@ impl Review {
                 if this.comments.writing.check_loaded_drafts {
                     this.reconcile_drafts(cx);
                 }
+                this.schedule_confirmation_read(cx);
             })
             .detach();
             let review = cx.weak_entity();
@@ -734,6 +790,7 @@ impl Review {
                     if this.comments.writing.check_loaded_drafts {
                         this.reconcile_drafts(cx);
                     }
+                    this.schedule_confirmation_read(cx);
                 });
             });
         }

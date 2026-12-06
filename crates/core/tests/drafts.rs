@@ -321,7 +321,7 @@ fn writer_reload_validates_the_stored_pr_against_the_canonical_pr() {
 }
 
 #[test]
-fn a_waiting_summary_requests_a_read_even_after_its_draft_was_deleted() {
+fn a_waiting_summary_stays_unconfirmed_after_its_draft_was_deleted() {
     let (_temp, dirs, pr) = fixture();
     let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     let mut drafts = Drafts::load(&dirs, &pr).unwrap();
@@ -351,7 +351,8 @@ fn a_waiting_summary_requests_a_read_even_after_its_draft_was_deleted() {
         },
         started + Duration::from_secs(120),
     ));
-    assert!(!drafts.review_is_unconfirmed());
+    assert!(drafts.review_is_unconfirmed());
+    assert_eq!(drafts.review_body(), Some("summary"));
     assert_eq!(drafts.review_event(), Some(ReviewEvent::Approve));
 }
 
@@ -380,6 +381,7 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
         Draft::comment("ABC".into(), anchor.clone(), "Line 1\nLine 2".into()).unwrap(),
         Draft::reply(42, "reply".into()).unwrap(),
         Draft::reply(42, "cutoff".into()).unwrap(),
+        Draft::reply(42, "too old".into()).unwrap(),
         Draft::reply(42, "pending".into()).unwrap(),
         Draft::reply(42, "different author".into()).unwrap(),
         Draft::reply(99, "different root".into()).unwrap(),
@@ -440,6 +442,10 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
                     ..reply("cutoff")
                 },
                 Comment {
+                    created_at: "2026-12-04T07:59:59Z".into(),
+                    ..reply("too old")
+                },
+                Comment {
                     pending: true,
                     ..reply("pending")
                 },
@@ -465,7 +471,7 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
         drafts.iter().map(Draft::id).collect::<Vec<_>>(),
         ids.iter()
             .enumerate()
-            .filter(|(index, _)| ![0, 2].contains(index))
+            .filter(|(index, _)| ![0, 2, 3].contains(index))
             .map(|(_, id)| id.as_str())
             .collect::<Vec<_>>()
     );

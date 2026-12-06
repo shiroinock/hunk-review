@@ -223,6 +223,13 @@ struct ReviewSummary {
         skip_serializing_if = "Vec::is_empty"
     )]
     unconfirmed_drafts: Vec<String>,
+    #[serde(
+        default,
+        rename = "unconfirmedDraftMisses",
+        deserialize_with = "read_linked_drafts",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    unconfirmed_draft_misses: Vec<String>,
     #[serde(flatten)]
     extra: Extra,
 }
@@ -232,6 +239,7 @@ impl ReviewSummary {
         self.unconfirmed = None;
         self.unconfirmed_group = None;
         self.unconfirmed_drafts.clear();
+        self.unconfirmed_draft_misses.clear();
     }
 }
 
@@ -523,6 +531,10 @@ impl Drafts {
         self.may_claim = attempt.may_claim;
     }
 
+    pub fn same_snapshot(&self, other: &Self) -> bool {
+        self.snapshot == other.snapshot
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Draft> {
         self.document.drafts.iter().map(|entry| &entry.draft)
     }
@@ -584,6 +596,7 @@ impl Drafts {
             unconfirmed: None,
             unconfirmed_group: None,
             unconfirmed_drafts: Vec::new(),
+            unconfirmed_draft_misses: Vec::new(),
             extra: Extra::new(),
         });
         review.body = body.into();
@@ -635,7 +648,10 @@ impl Drafts {
     }
 
     pub fn needs_confirmation_read(&self, read_started: SystemTime) -> bool {
-        let read_started = chrono::DateTime::<chrono::Utc>::from(read_started);
+        self.next_confirmation_deadline(read_started).is_some()
+    }
+
+    pub fn next_confirmation_deadline(&self, after: SystemTime) -> Option<SystemTime> {
         self.document
             .drafts
             .iter()
@@ -646,13 +662,13 @@ impl Drafts {
                     .iter()
                     .map(|review| review.unconfirmed.as_deref()),
             )
-            .any(|time| {
-                time.and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
-                    .is_some_and(|started| {
-                        read_started.signed_duration_since(started.to_utc())
-                            < chrono::TimeDelta::minutes(2)
-                    })
+            .filter_map(|time| {
+                let started = chrono::DateTime::parse_from_rfc3339(time?).ok()?;
+                let deadline = started.checked_add_signed(chrono::TimeDelta::minutes(2))?;
+                Some(SystemTime::from(deadline.to_utc()))
             })
+            .filter(|deadline| *deadline > after)
+            .min()
     }
 
     pub fn mark_unconfirmed(&mut self, ids: &[String], started: SystemTime) -> Result<()> {
@@ -718,6 +734,7 @@ impl Drafts {
         let mut sent_groups = std::collections::HashSet::new();
         let mut review_grace_elapsed = false;
         let mut review_group = None;
+        let mut linked = &[][..];
         if let Some(review) = &mut self.document.review
             && let Some(time) = &review.unconfirmed
         {
@@ -730,6 +747,7 @@ impl Drafts {
                         .unconfirmed_group
                         .clone()
                         .or_else(|| confirmation_group(time, &review.unconfirmed_drafts));
+                    linked = &review.unconfirmed_drafts;
                 }
                 Err(_) => {
                     review.clear_confirmation();
@@ -759,6 +777,7 @@ impl Drafts {
                 })
             })
             .collect();
+        let mut review_draft_misses = Vec::new();
         self.document.drafts.retain_mut(|entry| {
             if entry
                 .unconfirmed_group
@@ -785,7 +804,7 @@ impl Drafts {
             let matching = comments
                 .iter()
                 .position(|(anchor, comment, created, body)| {
-                    since.is_none_or(|since| *created > since)
+                    since.is_none_or(|since| *created >= since)
                         && *body == draft_body
                         && match &entry.draft {
                             Draft::Comment {
@@ -827,6 +846,15 @@ impl Drafts {
                     }),
                 })
             {
+                if review_group.as_ref().is_some_and(|group| {
+                    linked.iter().any(|id| id == entry.draft.id())
+                        && entry
+                            .unconfirmed_group
+                            .as_ref()
+                            .is_none_or(|active| active == group)
+                }) {
+                    review_draft_misses.push(entry.draft.id().to_owned());
+                }
                 entry.unconfirmed = None;
                 changed = true;
             }
@@ -862,7 +890,20 @@ impl Drafts {
                             .is_none_or(|active| active == &group)
                 })
             });
-            if review_grace_elapsed && review.unconfirmed_drafts.is_empty() {
+            let previous_misses = review.unconfirmed_draft_misses.len();
+            review.unconfirmed_draft_misses.retain(|id| {
+                self.document
+                    .drafts
+                    .iter()
+                    .any(|entry| entry.draft.id() == id)
+            });
+            changed |= review.unconfirmed_draft_misses.len() != previous_misses
+                || !review_draft_misses.is_empty();
+            review.unconfirmed_draft_misses.extend(review_draft_misses);
+            if review_grace_elapsed
+                && !review.unconfirmed_draft_misses.is_empty()
+                && review.unconfirmed_drafts.is_empty()
+            {
                 review.clear_confirmation();
                 changed = true;
             } else if review.unconfirmed_drafts.len() != before {
@@ -998,6 +1039,15 @@ mod tests {
         drafts.save().unwrap();
         drop(drafts);
         let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+        let mut missed = drafts.clone();
+        assert!(missed.remove(&ids[1]) && missed.remove(&ids[2]));
+        let mut all_deleted = missed.clone();
+        assert!(all_deleted.remove(&ids[0]));
+        assert!(all_deleted.reconcile_at(&threads, retry));
+        assert!(all_deleted.review_is_unconfirmed());
+        assert!(missed.reconcile_at(&threads, retry));
+        assert!(!missed.review_is_unconfirmed());
+        assert_eq!(missed.review_event(), Some(ReviewEvent::Approve));
         let mut original_only = drafts.clone();
         threads.threads[0].comments.push(posted(2, started));
         assert!(original_only.reconcile_at(&threads, retry));

@@ -1816,14 +1816,16 @@ fn uncertain_reply_is_saved_and_excluded_from_the_next_send_plan() {
 fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() {
     let fixture = Fixture::new();
     let review = fixture.review(&fixture.head);
-    for with_comment in [false, true] {
+    for comment_count in 0..=2 {
         let fake = FakeGh::new();
         let dirs = dirs(fake.temp.path());
         let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
-        if with_comment {
+        if comment_count > 0 {
             drafts
                 .add(draft_comment("linked", &fixture.head, 2))
                 .unwrap();
+        }
+        if comment_count > 1 {
             drafts
                 .add(draft_comment("linked-not-visible", &fixture.head, 3))
                 .unwrap();
@@ -1868,7 +1870,7 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
         .unwrap();
         assert!(plan.steps.is_empty());
         let mut posted = threads(Vec::new());
-        if with_comment {
+        if comment_count > 0 {
             let started =
                 chrono::DateTime::parse_from_rfc3339(drafts.unconfirmed("linked").unwrap())
                     .unwrap()
@@ -1884,14 +1886,14 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
             assert!(!missing.has_unconfirmed());
             assert_eq!(missing.review_body(), Some("Summary"));
             assert_eq!(missing.review_event(), Some(ReviewEvent::Approve));
-            assert_eq!(missing.count(), 2);
+            assert_eq!(missing.count(), comment_count);
             let mut deleted = drafts.clone();
             assert!(deleted.remove("linked"));
-            assert!(deleted.remove("linked-not-visible"));
+            assert_eq!(deleted.remove("linked-not-visible"), comment_count > 1);
             assert!(
                 deleted.reconcile_at(&posted, (started + chrono::TimeDelta::minutes(2)).into())
             );
-            assert!(!deleted.review_is_unconfirmed());
+            assert!(deleted.review_is_unconfirmed());
             assert_eq!(deleted.review_body(), Some("Summary"));
             assert_eq!(deleted.review_event(), Some(ReviewEvent::Approve));
             let draft = drafts.iter().next().unwrap();
