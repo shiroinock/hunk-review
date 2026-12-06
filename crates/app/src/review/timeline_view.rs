@@ -1,5 +1,7 @@
 //! The PR timeline at the top left (Your idea 5): commits on the left, an axis with a marker
 //! per row, and what you viewed and the comment threads on the right. Oldest at the top.
+use std::collections::HashSet;
+
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, Context, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
@@ -129,6 +131,34 @@ fn sha_label(sha: &str, color: Hsla, bold: bool) -> Div {
         .child(short_sha(sha).to_owned())
 }
 
+/// Whether each row is at or before the shown version T on the line (its line is the accent
+/// colour). With T a PR commit, the PR commits up to T. With T a Gone version, T and the PR
+/// commits among its ancestors. The base is always reached; with no T, every row is.
+fn reached_rows(
+    entries: &[TimelineEntry],
+    viewing: Option<usize>,
+    gone_ancestors: Option<&HashSet<&str>>,
+) -> Vec<bool> {
+    let Some(viewing) = viewing else {
+        return vec![true; entries.len()];
+    };
+    let viewing_gone = matches!(&entries[viewing], TimelineEntry::Commit(commit)
+        if commit.state == CommitState::Gone);
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| match entry {
+            TimelineEntry::Base { .. } => true,
+            _ if index == viewing => true,
+            TimelineEntry::Commit(commit) if commit.state == CommitState::Gone => false,
+            TimelineEntry::Commit(commit) if viewing_gone => {
+                gone_ancestors.is_some_and(|ancestors| ancestors.contains(commit.sha.as_str()))
+            }
+            TimelineEntry::Commit(_) => index < viewing,
+        })
+        .collect()
+}
+
 impl Review {
     pub(super) fn timeline_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let entries = self.timeline_entries()?;
@@ -145,17 +175,18 @@ impl Review {
                 TimelineEntry::Commit(commit) => commit.sha == shown,
             })
         });
-        // "After T" follows the order of `,` and `.` (step_version): the base, the PR commits
-        // without head, the Gone versions, then head. Gone rows are drawn after head, so the
-        // display order alone would put them after head.
-        let head = ready.map(|ready| ready.opened.info.head_ref_oid.as_str());
-        let rank = |index: usize| match &entries[index] {
-            TimelineEntry::Commit(commit) if Some(commit.sha.as_str()) == head => entries.len(),
-            _ => index,
-        };
-        let after = |index: usize| viewing_index.is_some_and(|viewing| rank(index) > rank(viewing));
+        let gone_ancestors = viewing_index
+            .filter(|&viewing| {
+                matches!(&entries[viewing], TimelineEntry::Commit(commit)
+                    if commit.state == CommitState::Gone)
+            })
+            .zip(self.timeline.as_ref())
+            .zip(shown.as_deref())
+            .map(|((_, timeline), shown)| timeline.ancestors_of(shown));
+        let reached = reached_rows(entries, viewing_index, gone_ancestors.as_ref());
+        let after = |index: usize| !reached[index];
         let line_color = |index: usize| hsla(if after(index) { p.border } else { p.accent });
-        // Rows below a row (its threads) sit between T and the next version once T is reached.
+        // The threads below T sit past T on the line.
         let below_color = |index: usize| {
             hsla(if after(index) || viewing_index == Some(index) {
                 p.border
@@ -407,20 +438,18 @@ impl Review {
         for (index, row) in self.extra_timeline_rows().into_iter().enumerate() {
             let (left, kept) = match &row {
                 TimelineRow::Kept(sha) => (sha_label(sha, hsla(p.muted), false), true),
-                _ => (
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(hsla(p.muted))
-                        .child(t("comments.version_unavailable")),
-                    false,
-                ),
+                _ => (div(), false),
             };
             let right = div()
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(space::S2))
+                .children((!kept).then(|| {
+                    div()
+                        .text_color(hsla(p.muted))
+                        .child(t("comments.version_unavailable"))
+                }))
                 .children(kept.then(|| Badge::new(t("review.version_kept"))))
                 .children(self.timeline_comment_count(&row, cx));
             rows.push(
@@ -448,5 +477,55 @@ impl Review {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hunk_review_core::timeline::Commit;
+
+    fn commit(sha: &str, state: CommitState) -> TimelineEntry {
+        TimelineEntry::Commit(Commit {
+            sha: sha.into(),
+            subject: String::new(),
+            state,
+            viewed: 0,
+            available: true,
+            rebased_onto_main: false,
+        })
+    }
+
+    #[test]
+    fn rows_before_t_follow_the_line_not_the_display_order() {
+        let entries = [
+            TimelineEntry::Base {
+                merge_base: "base".into(),
+            },
+            commit("c1", CommitState::Current),
+            commit("head", CommitState::Current),
+            commit("g1", CommitState::Gone),
+            commit("g2", CommitState::Gone),
+        ];
+        assert_eq!(reached_rows(&entries, None, None), [true; 5]);
+        // At head the Gone rows drawn below head are off the line.
+        assert_eq!(
+            reached_rows(&entries, Some(2), None),
+            [true, true, true, false, false]
+        );
+        assert_eq!(
+            reached_rows(&entries, Some(1), None),
+            [true, true, false, false, false]
+        );
+        // At a Gone version only its ancestors among the PR commits are reached.
+        let ancestors = HashSet::from(["g1", "c1"]);
+        assert_eq!(
+            reached_rows(&entries, Some(3), Some(&ancestors)),
+            [true, true, false, true, false]
+        );
+        assert_eq!(
+            reached_rows(&entries, Some(3), None),
+            [true, false, false, true, false]
+        );
     }
 }

@@ -1228,6 +1228,8 @@ impl Review {
                     .child(
                         div()
                             .flex_none()
+                            .max_w(px(80.0))
+                            .truncate()
                             .font_weight(gpui::FontWeight::BOLD)
                             .child(author(thread).to_owned()),
                     )
