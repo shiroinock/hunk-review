@@ -123,6 +123,9 @@ fn draft_lock_is_nonblocking_and_shared_by_writer_clones() {
     writer.save().unwrap();
     let mut reader = Drafts::load(&dirs, &pr).unwrap();
     assert!(writer.writable());
+    assert!(reader.writable());
+    assert!(!reader.owns_lock());
+    reader.begin_write().unwrap();
     assert!(!reader.writable());
     assert!(reader.lock_error().is_none());
     assert_eq!(reader.review_event(), Some(ReviewEvent::RequestChanges));
@@ -130,7 +133,8 @@ fn draft_lock_is_nonblocking_and_shared_by_writer_clones() {
     assert!(reader.save().is_err());
     let clone = writer.clone();
     drop(writer);
-    assert!(!Drafts::load(&dirs, &pr).unwrap().writable());
+    reader.begin_write().unwrap();
+    assert!(!reader.writable());
     drop(clone);
     let mut reopened = Drafts::load(&dirs, &pr).unwrap();
     assert!(reopened.writable());
@@ -154,6 +158,10 @@ fn an_empty_read_creates_nothing_and_the_first_writer_claims_the_lock() {
     first.set_review("latest", ReviewEvent::Comment);
     first.save().unwrap();
     drop(first);
+    assert!(second.begin_write().unwrap());
+    assert!(second.owns_lock());
+    assert_eq!(second.review_body(), Some("latest"));
+    drop(second);
     let reopened = Drafts::load(&dirs, &pr).unwrap();
     assert!(!reopened.owns_lock());
     let mut next = Drafts::load(&dirs, &pr).unwrap();
@@ -186,11 +194,93 @@ fn a_lock_open_error_still_loads_readable_drafts() {
     let lock = dirs.state.join("drafts/github.com/o/r/pr-58.json.lock");
     fs::remove_file(&lock).unwrap();
     fs::create_dir(lock).unwrap();
-    let reader = Drafts::load(&dirs, &pr).unwrap();
+    let mut reader = Drafts::load(&dirs, &pr).unwrap();
     assert_eq!(reader.review_body(), Some("saved"));
+    assert!(reader.writable());
+    assert!(reader.lock_error().is_none());
+    assert!(reader.begin_write().is_err());
     assert!(!reader.writable());
     assert!(reader.lock_error().is_some());
     assert!(reader.save().is_err());
+}
+
+#[test]
+fn a_replaced_writer_lock_does_not_let_a_stale_window_save() {
+    let (_temp, dirs, pr) = fixture();
+    let mut first = Drafts::load(&dirs, &pr).unwrap();
+    first.set_review_body("first");
+    first.save().unwrap();
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json.lock");
+    fs::remove_file(path).unwrap();
+    assert!(!first.owns_lock());
+
+    let mut next = Drafts::load(&dirs, &pr).unwrap();
+    next.set_review_body("next");
+    next.save().unwrap();
+    assert!(first.save().is_err());
+    assert!(!first.writable());
+    assert!(first.lock_error().is_some());
+    drop(next);
+
+    assert!(first.begin_write().unwrap());
+    assert!(first.owns_lock());
+    assert_eq!(first.review_body(), Some("next"));
+}
+
+#[test]
+fn writer_reload_validates_the_stored_pr_against_the_canonical_pr() {
+    let (_temp, dirs, pr) = fixture();
+    let mut writer = Drafts::load(&dirs, &pr).unwrap();
+    writer.set_review_body("first version");
+    writer.save().unwrap();
+    drop(writer);
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["pr"]["owner"] = json!("O");
+    fs::write(&path, document.to_string()).unwrap();
+    let mut reader = Drafts::load(&dirs, &pr).unwrap();
+    document["review"]["body"] = json!("second version");
+    fs::write(&path, document.to_string()).unwrap();
+
+    assert!(reader.begin_write().unwrap());
+    assert!(reader.owns_lock());
+    assert_eq!(reader.pr(), &pr);
+    assert_eq!(reader.review_body(), Some("second version"));
+}
+
+#[test]
+fn a_waiting_summary_requests_a_read_even_after_its_draft_was_deleted() {
+    let (_temp, dirs, pr) = fixture();
+    let started = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    let draft = Draft::reply(42, "reply".into()).unwrap();
+    let id = draft.id().to_owned();
+    drafts.add(draft).unwrap();
+    drafts.set_review("summary", ReviewEvent::Approve);
+    drafts.save().unwrap();
+    drop(drafts);
+    let path = dirs.state.join("drafts/github.com/o/r/pr-58.json");
+    let mut document: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["review"]["unconfirmed"] =
+        json!(chrono::DateTime::<chrono::Utc>::from(started).to_rfc3339());
+    document["review"]["unconfirmedDrafts"] = json!([id]);
+    fs::write(path, document.to_string()).unwrap();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    assert!(drafts.remove(&id));
+    assert!(drafts.needs_confirmation_read(started + Duration::from_secs(119)));
+    assert!(!drafts.needs_confirmation_read(started + Duration::from_secs(120)));
+    assert!(drafts.reconcile_at(
+        &Threads {
+            viewer: "viewer".into(),
+            author: None,
+            pending_review: false,
+            complete: true,
+            threads: Vec::new(),
+        },
+        started + Duration::from_secs(120),
+    ));
+    assert!(!drafts.review_is_unconfirmed());
+    assert_eq!(drafts.review_event(), Some(ReviewEvent::Approve));
 }
 
 #[test]

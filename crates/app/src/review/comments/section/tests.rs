@@ -585,6 +585,12 @@ fn an_unknown_reply_is_reconciled_by_the_post_send_read(cx: &mut TestAppContext)
     }
     wait_for_review(cx, &review);
     assert_eq!(cx.update(|_, cx| review.read(cx).drafts().count()), 0);
+    let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    assert_eq!(persisted.count(), 1);
+    assert!(persisted.has_unconfirmed());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| assert!(review.begin_drafts_write(cx)));
+    });
     assert_eq!(
         Drafts::load(&fixture.session.dirs, &fixture.opened.pr)
             .unwrap()
@@ -881,9 +887,9 @@ fn a_second_draft_window_is_read_only_until_it_retries_the_lock(cx: &mut TestApp
             thread.comments[0].database_id = Some(42);
             thread.can_reply = true;
             review.update_comment_threads(threads, cx);
-            assert!(!review.drafts_writable());
-            assert!(!review.send_available());
+            assert!(review.drafts_writable());
             review.start_line_comment(Some(0), cx);
+            assert!(!review.drafts_writable());
             review.start_reply("visible", cx);
             assert!(review.comments.writing.compose.is_none());
             review.delete_draft(&id, cx);
@@ -898,9 +904,8 @@ fn a_second_draft_window_is_read_only_until_it_retries_the_lock(cx: &mut TestApp
     drop(first);
     cx.update(|_, cx| {
         review.update(cx, |review, cx| {
-            review.load_drafts();
             assert!(review.send_available());
-            review.start_reply("visible", cx);
+            review.start_line_comment(Some(0), cx);
             assert!(review.comments.writing.compose.is_some());
         });
     });
@@ -924,9 +929,14 @@ fn a_draft_lock_open_error_uses_the_draft_error_notice(cx: &mut TestAppContext) 
     fs::create_dir(lock).unwrap();
     let (review, cx) = writing_window(cx, &fixture);
     wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("drafts-lock-error").is_none());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| assert!(!review.begin_drafts_write(cx)));
+    });
+    draw(cx);
     assert!(cx.debug_bounds("drafts-lock-error").is_some());
     assert!(cx.debug_bounds("drafts-locked").is_none());
-    assert!(!cx.update(|_, cx| review.read(cx).send_available()));
+    assert!(cx.update(|_, cx| review.read(cx).send_available()));
 }
 
 #[gpui::test]
@@ -955,17 +965,16 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
             r#""event": "APPROVE", "unconfirmed": "2026-12-04T10:00:00Z""#,
         );
         fs::write(&path, json).unwrap();
+        let comments = fixture.temp.0.join("comments.json");
+        let response = fs::read_to_string(&comments).unwrap();
+        let (before, after) = response.rsplit_once(r#""databaseId":1"#).unwrap();
+        fs::write(comments, format!(r#"{before}"fullDatabaseId":"42"{after}"#)).unwrap();
         let (review, cx) = writing_window(cx, &fixture);
         wait_for_review(cx, &review);
-        cx.update(|_, cx| {
-            review.update(cx, |review, cx| {
-                let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
-                threads.threads[3].comments[0].database_id = Some(42);
-                review.update_comment_threads(threads, cx);
-            });
-        });
-        wait_for_review(cx, &review);
+        let prior_read = cx.update(|_, cx| review.read(cx).comments.read_generation);
         click(cx, &review, "send-review-control");
+        assert!(cx.update(|_, cx| review.read(cx).comments.read_generation) > prior_read);
+        wait_for_review(cx, &review);
         let deadline = Instant::now() + Duration::from_secs(10);
         while !cx.update(|_, cx| review.read(cx).sendable(cx).is_some()) {
             assert!(Instant::now() < deadline);
@@ -985,8 +994,10 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
         });
         if rewrite {
             cx.update(|_, cx| {
-                review.update(cx, |review, _| {
+                review.update(cx, |review, cx| {
                     review.comments.writing.unconfirmed_save_failed = true;
+                    review.comments.writing.notice = Some(("comments.draft_error", None));
+                    cx.notify();
                 });
             });
             let backup = path.with_extension("backup");

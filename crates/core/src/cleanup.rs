@@ -509,7 +509,8 @@ pub fn run(
             }
         }
     }
-    if let Err(failure) = cleaner.orphan_draft_locks(&mut report)
+    if settings.closed
+        && let Err(failure) = cleaner.orphan_draft_locks(&mut report)
         && error.is_none()
     {
         error = Some(failure);
@@ -555,13 +556,13 @@ enum CleanupLock {
     Busy,
 }
 
-struct DraftSweepLock {
+struct SweepLock {
     lock: CleanupLock,
     existing: bool,
     temporary_path: Option<PathBuf>,
 }
 
-impl DraftSweepLock {
+impl SweepLock {
     fn absent() -> Self {
         Self {
             lock: CleanupLock::Absent,
@@ -571,7 +572,7 @@ impl DraftSweepLock {
     }
 }
 
-impl Drop for DraftSweepLock {
+impl Drop for SweepLock {
     fn drop(&mut self) {
         if let (
             Some(path),
@@ -586,7 +587,7 @@ impl Drop for DraftSweepLock {
     }
 }
 
-fn existing_lock(path: &Path) -> Result<CleanupLock> {
+fn try_existing_lock(path: &Path) -> Result<CleanupLock> {
     match lock_file(path, false) {
         Ok(file) if try_lock(&file)? && lock_matches(&file, path)? => Ok(CleanupLock::Held {
             _file: HeldLock(file),
@@ -647,18 +648,19 @@ impl Cleaner<'_> {
             }
         };
         let lock_name = lock_path(&path);
-        let (lock, created) = match lock_file(&lock_name, false) {
-            Ok(file) => (Some(file), false),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // 印だけの PR は問い合わせで対象と分かってから lock を作る。
-                if self.dry_run || worktree.is_none() {
-                    (None, false)
-                } else {
+        let (lock, created) = if self.dry_run {
+            (None, false)
+        } else {
+            match lock_file(&lock_name, false) {
+                Ok(file) => (Some(file), false),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && worktree.is_some() => {
                     let (file, created) = open_lock(&lock_name)?;
                     (Some(file), created)
                 }
+                // 印だけの PR は問い合わせで対象と分かってから lock を作る。
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (None, false),
+                Err(e) => return Err(e.into()),
             }
-            Err(e) => return Err(e.into()),
         };
         if let Some(file) = &lock
             && (!try_lock(file)? || !lock_matches(file, &lock_name)?)
@@ -669,10 +671,13 @@ impl Cleaner<'_> {
         if created {
             lock.as_ref().unwrap().0.set_modified(self.now)?;
         }
-        let lock_stamp = lock
-            .as_ref()
-            .map(|HeldLock(file)| file.metadata()?.modified())
-            .transpose()?;
+        let lock_stamp = if self.dry_run {
+            modified(&lock_name)?
+        } else {
+            lock.as_ref()
+                .map(|HeldLock(file)| file.metadata()?.modified())
+                .transpose()?
+        };
         let age = lock_stamp
             .and_then(|stamp| self.now.duration_since(stamp).ok())
             .unwrap_or_default();
@@ -722,30 +727,23 @@ impl Cleaner<'_> {
         if reason_key.is_none() && !expired {
             return Ok(());
         }
-        let draft_lock = expired.then(|| self.expiry_draft_lock(pr));
-        if reason_key.is_none()
-            && draft_lock.as_ref().is_some_and(|lock| {
-                lock.as_ref()
-                    .is_ok_and(|lock| matches!(lock.lock, CleanupLock::Busy))
-            })
-        {
-            return Ok(());
-        }
-        let new_lock = if lock.is_some() {
-            CleanupLock::Absent
-        } else if self.dry_run {
-            existing_lock(&lock_name)?
+        let _new_lock = if lock.is_some() || self.dry_run {
+            SweepLock::absent()
         } else {
             fs::create_dir_all(lock_name.parent().unwrap())?;
             let (file, created) = open_lock(&lock_name)?;
             if !created || !try_lock(&file)? || !lock_matches(&file, &lock_name)? {
                 return Ok(());
             }
-            CleanupLock::Held {
-                _file: HeldLock(file),
+            SweepLock {
+                lock: CleanupLock::Held {
+                    _file: HeldLock(file),
+                },
+                existing: false,
+                temporary_path: Some(lock_name.clone()),
             }
         };
-        if matches!(new_lock, CleanupLock::Busy) || (worktree.is_none() && present(&path)?) {
+        if worktree.is_none() && present(&path)? {
             return Ok(());
         }
         let git_dir = Repo::path(self.dirs, pr);
@@ -802,11 +800,10 @@ impl Cleaner<'_> {
                 self.remove_head_ref(pr, &git_dir, report)?;
             }
         }
-        if let Some(draft_lock) = draft_lock {
+        if expired {
             self.expired(
                 candidate,
-                (&lock_name, lock.is_some()),
-                &draft_lock?,
+                (&lock_name, lock_stamp.is_some()),
                 &git_dir,
                 has_clone,
                 report,
@@ -815,34 +812,38 @@ impl Cleaner<'_> {
         Ok(())
     }
 
-    fn expiry_draft_lock(&self, pr: &PrRef) -> Result<DraftSweepLock> {
+    fn expiry_draft_lock(
+        &self,
+        pr: &PrRef,
+        expected_stamp: Option<SystemTime>,
+    ) -> Result<SweepLock> {
         let draft = Drafts::path(self.dirs, pr);
         if !matches!(
             directory_state(&Drafts::root(self.dirs), draft.parent().unwrap())?,
             DirectoryState::Present
-        ) || modified(&draft)?.is_none()
-        {
-            return Ok(DraftSweepLock::absent());
+        ) || !modified(&draft)?.is_some_and(|stamp| {
+            expected_stamp == Some(stamp)
+                && self.now.duration_since(stamp).unwrap_or_default() >= DAY
+        }) {
+            return Ok(SweepLock::absent());
         }
         let path = draft.with_extension("json.lock");
         if self.dry_run {
-            let lock = existing_lock(&path)?;
-            let existed = !matches!(lock, CleanupLock::Absent);
-            return Ok(DraftSweepLock {
-                lock,
-                existing: existed,
+            return Ok(SweepLock {
+                lock: CleanupLock::Absent,
+                existing: modified(&path)?.is_some(),
                 temporary_path: None,
             });
         }
         let (file, created) = open_lock(&path)?;
         if !try_lock(&file)? || !lock_matches(&file, &path)? {
-            return Ok(DraftSweepLock {
+            return Ok(SweepLock {
                 lock: CleanupLock::Busy,
                 existing: !created,
                 temporary_path: None,
             });
         }
-        Ok(DraftSweepLock {
+        Ok(SweepLock {
             lock: CleanupLock::Held {
                 _file: HeldLock(file),
             },
@@ -868,11 +869,13 @@ impl Cleaner<'_> {
                 if present(&draft_path)? {
                     continue;
                 }
-                let lock = existing_lock(&lock_path)?;
+                if self.dry_run {
+                    report(&lock_path, t("cleanup.expired"));
+                    continue;
+                }
+                let lock = try_existing_lock(&lock_path)?;
                 if matches!(lock, CleanupLock::Held { .. }) && !present(&draft_path)? {
-                    if !self.dry_run {
-                        fs::remove_file(&lock_path)?;
-                    }
+                    fs::remove_file(&lock_path)?;
                     report(&lock_path, t("cleanup.expired"));
                 }
             }
@@ -882,7 +885,7 @@ impl Cleaner<'_> {
 
     fn cache_lock(&self, git_dir: &Path) -> Result<CleanupLock> {
         if self.dry_run {
-            return existing_lock(&Repo::cache_lock_path(git_dir)?);
+            return Ok(CleanupLock::Absent);
         }
         Ok(match Repo::try_cache_lock(git_dir)? {
             Some(file) => CleanupLock::Held {
@@ -965,7 +968,6 @@ impl Cleaner<'_> {
         &mut self,
         candidate: &Candidate,
         (worktree_lock, had_worktree_lock): (&Path, bool),
-        draft_lock: &DraftSweepLock,
         git_dir: &Path,
         has_clone: bool,
         report: &mut impl FnMut(&Path, &str),
@@ -981,12 +983,6 @@ impl Cleaner<'_> {
         } else {
             None
         };
-        if draft_stamp.is_some()
-            && (matches!(draft_lock.lock, CleanupLock::Busy)
-                || !self.dry_run && !matches!(draft_lock.lock, CleanupLock::Held { .. }))
-        {
-            return Ok(());
-        }
         if draft_stamp.is_some_and(|stamp| {
             self.now.duration_since(stamp).unwrap_or_default() < DAY
                 || candidate.draft != Some(stamp)
@@ -999,7 +995,9 @@ impl Cleaner<'_> {
         }
         // worktree の lock とは置き場所が違う。
         let mark_lock = lock_path(&mark);
-        let marks_lock = if !self.dry_run && modified(&mark)?.is_some() {
+        let marks_lock = if self.dry_run {
+            CleanupLock::Absent
+        } else if modified(&mark)?.is_some() {
             let (file, _) = open_lock(&mark_lock)?;
             if !try_lock(&file)? || !lock_matches(&file, &mark_lock)? {
                 return Ok(());
@@ -1008,7 +1006,7 @@ impl Cleaner<'_> {
                 _file: HeldLock(file),
             }
         } else {
-            existing_lock(&mark_lock)?
+            try_existing_lock(&mark_lock)?
         };
         // cache の lock を取れなかった印付けも、印の lock を取ってから書く。
         if matches!(marks_lock, CleanupLock::Busy)
@@ -1018,6 +1016,13 @@ impl Cleaner<'_> {
             return Ok(());
         }
         let draft_lock_path = draft.with_extension("json.lock");
+        let draft_lock = self.expiry_draft_lock(pr, draft_stamp)?;
+        if draft_stamp.is_some()
+            && ((!self.dry_run && !matches!(draft_lock.lock, CleanupLock::Held { .. }))
+                || modified(&draft)? != draft_stamp)
+        {
+            return Ok(());
+        }
         if has_clone && Repo::cache_exists(self.dirs, git_dir)? {
             for namespace in [MARK_REFS, COMMENT_REFS] {
                 let prefix = format!("{namespace}pr-{}/", pr.number);
@@ -1129,7 +1134,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("repo.git.lock");
         drop(lock_file(&path, true).unwrap());
-        let held = existing_lock(&path).unwrap();
+        let held = try_existing_lock(&path).unwrap();
         let CleanupLock::Held {
             _file: HeldLock(file),
         } = &held
@@ -1137,10 +1142,13 @@ mod tests {
             panic!("expected an acquired lock");
         };
         let inherited = file.try_clone().unwrap();
-        assert!(matches!(existing_lock(&path).unwrap(), CleanupLock::Busy));
+        assert!(matches!(
+            try_existing_lock(&path).unwrap(),
+            CleanupLock::Busy
+        ));
         drop(held);
         assert!(matches!(
-            existing_lock(&path).unwrap(),
+            try_existing_lock(&path).unwrap(),
             CleanupLock::Held { .. }
         ));
         drop(inherited);
@@ -1153,10 +1161,13 @@ mod tests {
         let lease = WorktreeLease::open(&worktree).unwrap();
         let inherited = lease.file.try_clone().unwrap();
         let path = lock_path(&worktree);
-        assert!(matches!(existing_lock(&path).unwrap(), CleanupLock::Busy));
+        assert!(matches!(
+            try_existing_lock(&path).unwrap(),
+            CleanupLock::Busy
+        ));
         drop(lease);
         assert!(matches!(
-            existing_lock(&path).unwrap(),
+            try_existing_lock(&path).unwrap(),
             CleanupLock::Held { .. }
         ));
         drop(inherited);

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
@@ -235,8 +235,9 @@ struct Document {
 #[derive(Clone, Debug)]
 pub struct Drafts {
     path: PathBuf,
+    pr: PrRef,
     document: Document,
-    lock: OnceLock<Arc<DraftLock>>,
+    lock: Option<Arc<DraftLock>>,
     may_claim: bool,
     snapshot: Option<Vec<u8>>,
     lock_error: Option<Arc<anyhow::Error>>,
@@ -253,24 +254,17 @@ impl Drop for DraftLock {
 }
 
 enum LockAttempt {
-    Missing,
     Busy,
     Held(Arc<DraftLock>),
 }
 
-fn try_draft_lock(path: &Path, create: bool) -> Result<LockAttempt> {
-    if create {
-        fs::create_dir_all(path.parent().unwrap())?;
-    }
+fn try_draft_lock(path: &Path) -> Result<LockAttempt> {
+    fs::create_dir_all(path.parent().unwrap())?;
     // Cleanup can replace the inode between opening and locking it.
     for _ in 0..3 {
-        let open = if create {
-            match lock_file(path, true) {
-                Err(error) if error.kind() == ErrorKind::AlreadyExists => lock_file(path, false),
-                result => result,
-            }
-        } else {
-            lock_file(path, false)
+        let open = match lock_file(path, true) {
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => lock_file(path, false),
+            result => result,
         };
         match open {
             Ok(file) => match file.try_lock() {
@@ -283,9 +277,6 @@ fn try_draft_lock(path: &Path, create: bool) -> Result<LockAttempt> {
                 Err(TryLockError::WouldBlock) => return Ok(LockAttempt::Busy),
                 Err(TryLockError::Error(error)) => return Err(error.into()),
             },
-            Err(error) if error.kind() == ErrorKind::NotFound && !create => {
-                return Ok(LockAttempt::Missing);
-            }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
@@ -317,23 +308,23 @@ impl Drafts {
     pub fn load(dirs: &Dirs, pr: &PrRef) -> Result<Self> {
         let pr = pr.canonical()?;
         let path = Self::path(dirs, &pr);
-        Self::load_at(path, pr, false)
+        let snapshot = draft_bytes(&path)
+            .with_context(|| t_args("drafts.load", &[("path", &path.display())]))?;
+        let document = Self::read_document(&path, &pr, &snapshot)?;
+        Ok(Self {
+            path,
+            pr,
+            document,
+            lock: None,
+            may_claim: true,
+            snapshot,
+            lock_error: None,
+        })
     }
 
-    fn load_at(path: PathBuf, pr: PrRef, create: bool) -> Result<Self> {
-        let lock_path = path.with_extension("json.lock");
-        let (lock, may_claim, lock_error) = match try_draft_lock(&lock_path, create)
-            .with_context(|| t_args("drafts.lock", &[("path", &lock_path.display())]))
-        {
-            Ok(LockAttempt::Held(lock)) if create => (OnceLock::from(lock), false, None),
-            Ok(LockAttempt::Held(_)) => (OnceLock::new(), true, None),
-            Ok(LockAttempt::Missing) => (OnceLock::new(), true, None),
-            Ok(LockAttempt::Busy) => (OnceLock::new(), false, None),
-            Err(error) => (OnceLock::new(), false, Some(Arc::new(error))),
-        };
+    fn read_document(path: &Path, pr: &PrRef, bytes: &Option<Vec<u8>>) -> Result<Document> {
         let read = || t_args("drafts.load", &[("path", &path.display())]);
-        let bytes = draft_bytes(&path).with_context(read)?;
-        let mut document: Document = match &bytes {
+        let mut document: Document = match bytes {
             Some(bytes) => serde_json::from_slice(bytes).with_context(read)?,
             None => Document {
                 version: VERSION,
@@ -347,7 +338,7 @@ impl Drafts {
             },
         };
         ensure!(document.version == VERSION, t("drafts.version"));
-        ensure!(document.pr.pr.canonical()? == pr, t("drafts.wrong_pr"));
+        ensure!(document.pr.pr.canonical()? == *pr, t("drafts.wrong_pr"));
         let mut ids = std::collections::HashSet::new();
         ensure!(
             document
@@ -359,14 +350,7 @@ impl Drafts {
         for entry in &mut document.drafts {
             entry.keep_unknown_fields();
         }
-        Ok(Self {
-            path,
-            document,
-            lock,
-            may_claim,
-            snapshot: if may_claim { bytes } else { None },
-            lock_error,
-        })
+        Ok(document)
     }
 
     pub fn writable(&self) -> bool {
@@ -374,44 +358,69 @@ impl Drafts {
     }
 
     pub fn owns_lock(&self) -> bool {
-        self.lock.get().is_some()
+        self.lock.as_ref().is_some_and(|lock| {
+            lock_matches(&lock.0, &self.path.with_extension("json.lock")).unwrap_or(false)
+        })
     }
 
-    /// Acquire the first writer lock and load the latest disk state under it.
-    pub fn begin_write(&mut self) -> Result<()> {
-        if !self.owns_lock() && self.may_claim {
-            *self = Self::load_at(self.path.clone(), self.pr().clone(), true)?;
-        }
-        Ok(())
+    /// Try to acquire the writer lock. Returns whether the document was reloaded.
+    /// Use `owns_lock` to distinguish an unchanged document from a busy lock.
+    pub fn begin_write(&mut self) -> Result<bool> {
+        self.acquire_writer(true)
     }
 
     pub fn lock_error(&self) -> Option<&anyhow::Error> {
         self.lock_error.as_deref()
     }
 
-    pub(crate) fn ensure_writable(&self) -> Result<()> {
-        let path = self.path.with_extension("json.lock");
-        if !self.owns_lock()
-            && self.may_claim
-            && let LockAttempt::Held(lock) = try_draft_lock(&path, true)?
-        {
-            ensure!(
-                draft_bytes(&self.path)? == self.snapshot,
-                t("drafts.changed")
-            );
-            let _ = self.lock.set(lock);
+    fn acquire_writer(&mut self, refresh: bool) -> Result<bool> {
+        if self.owns_lock() {
+            return Ok(false);
         }
-        ensure!(
-            self.lock
-                .get()
-                .is_some_and(|lock| { lock_matches(&lock.0, &path).unwrap_or(false) }),
-            t("comments.drafts_locked")
-        );
+        let replaced = self.lock.take().is_some() || self.lock_error.is_some();
+        self.may_claim = false;
+        self.lock_error = None;
+        let path = self.path.with_extension("json.lock");
+        let result = (|| -> Result<bool> {
+            let LockAttempt::Held(lock) = try_draft_lock(&path)? else {
+                ensure!(!replaced, t("drafts.lock_changed"));
+                return Ok(false);
+            };
+            let bytes = draft_bytes(&self.path)?;
+            let changed = bytes != self.snapshot;
+            if changed {
+                ensure!(refresh, t("drafts.changed"));
+                self.document = Self::read_document(&self.path, &self.pr, &bytes)?;
+            }
+            self.lock = Some(lock);
+            self.snapshot = bytes;
+            Ok(changed)
+        })();
+        match result.with_context(|| t_args("drafts.lock", &[("path", &path.display())])) {
+            Ok(changed) => Ok(changed),
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.lock_error = Some(Arc::new(error));
+                Err(anyhow::anyhow!(message))
+            }
+        }
+    }
+
+    pub(crate) fn ensure_writable(&mut self) -> Result<()> {
+        self.acquire_writer(false)?;
+        ensure!(self.owns_lock(), t("comments.drafts_locked"));
         Ok(())
     }
 
     pub fn pr(&self) -> &PrRef {
-        &self.document.pr.pr
+        &self.pr
+    }
+
+    /// Carry a failed write's lock status back without replacing the open draft contents.
+    pub fn update_writer_from(&mut self, attempt: &Self) {
+        self.lock.clone_from(&attempt.lock);
+        self.lock_error.clone_from(&attempt.lock_error);
+        self.may_claim = attempt.may_claim;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Draft> {
@@ -526,16 +535,23 @@ impl Drafts {
 
     pub fn needs_confirmation_read(&self, read_started: SystemTime) -> bool {
         let read_started = chrono::DateTime::<chrono::Utc>::from(read_started);
-        self.document.drafts.iter().any(|entry| {
-            entry
-                .unconfirmed
-                .as_deref()
-                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
-                .is_some_and(|started| {
-                    read_started.signed_duration_since(started.to_utc())
-                        < chrono::TimeDelta::minutes(2)
-                })
-        })
+        self.document
+            .drafts
+            .iter()
+            .map(|entry| entry.unconfirmed.as_deref())
+            .chain(
+                self.document
+                    .review
+                    .iter()
+                    .map(|review| review.unconfirmed.as_deref()),
+            )
+            .any(|time| {
+                time.and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                    .is_some_and(|started| {
+                        read_started.signed_duration_since(started.to_utc())
+                            < chrono::TimeDelta::minutes(2)
+                    })
+            })
     }
 
     pub fn mark_unconfirmed(&mut self, ids: &[String], started: SystemTime) -> Result<()> {
@@ -763,16 +779,18 @@ impl Drafts {
         grouped
     }
 
-    pub fn save(&self) -> Result<()> {
+    pub fn save(&mut self) -> Result<()> {
         self.ensure_writable()?;
-        let write = || -> Result<()> {
+        let mut write = || -> Result<()> {
             let parent = self.path.parent().unwrap();
             fs::create_dir_all(parent)?;
             let mut file = tempfile::NamedTempFile::new_in(parent)?;
-            serde_json::to_writer_pretty(&mut file, &self.document)?;
-            file.write_all(b"\n")?;
+            let mut bytes = serde_json::to_vec_pretty(&self.document)?;
+            bytes.push(b'\n');
+            file.write_all(&bytes)?;
             file.as_file().sync_all()?;
             file.persist(&self.path)?;
+            self.snapshot = Some(bytes);
             Ok(())
         };
         write().with_context(|| t_args("drafts.save", &[("path", &self.path.display())]))

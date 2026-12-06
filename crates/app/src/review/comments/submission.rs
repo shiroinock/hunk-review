@@ -24,6 +24,7 @@ pub(super) struct Confirmation {
     pub input: Entity<Textarea>,
     pub original: String,
     pub(super) restoring_summary: bool,
+    summary_save_failed: bool,
     _events: Subscription,
     validation: Option<Task<()>>,
     scope: Option<SendScope>,
@@ -189,7 +190,7 @@ impl Review {
         self.comments.threads.is_some()
             && !self.comments.read_failed
             && !self.pending_review()
-            && self.drafts_writable()
+            && self.comments.writing.drafts.is_some()
             && self.comments.writing.send_task.is_none()
             && !self.reloading
             && self.pending_version.is_none()
@@ -232,7 +233,6 @@ impl Review {
         }
         self.clear_hint();
         self.comments.writing.notice = None;
-        self.reconcile_drafts(cx);
         self.refresh_unconfirmed_drafts(cx);
         let drafts = self.comments.writing.drafts.clone().unwrap();
         let event = if self.own_pull_request() || drafts.review_is_unconfirmed() {
@@ -254,6 +254,9 @@ impl Review {
         let events = cx.subscribe(&input, |this, _, event, cx| match event {
             TextareaEvent::Changed => {
                 this.comments.writing.discard = None;
+                if let Some(send) = &mut this.comments.writing.send {
+                    send.summary_save_failed = false;
+                }
                 cx.notify();
             }
             TextareaEvent::Submit => this.submit_review(cx),
@@ -280,6 +283,7 @@ impl Review {
             input,
             original,
             restoring_summary: true,
+            summary_save_failed: false,
             _events: events,
             validation: Some(validation),
             scope: None,
@@ -312,10 +316,10 @@ impl Review {
     }
 
     fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
-        if let Some(drafts) = &self.comments.writing.drafts
-            && drafts.writable()
+        if self.comments.writing.send_task.is_none()
+            && self.begin_drafts_write(cx)
+            && let Some(drafts) = &self.comments.writing.drafts
             && drafts.review_is_unconfirmed()
-            && self.comments.writing.send_task.is_none()
         {
             let mut drafts = drafts.clone();
             drafts.clear_review();
@@ -375,6 +379,9 @@ impl Review {
         if self.comments.writing.discard.is_some() {
             return;
         }
+        if self.comments.writing.send.is_none() || !self.begin_drafts_write(cx) {
+            return;
+        }
         let Some((count, _)) = self.sendable(cx) else {
             return;
         };
@@ -419,6 +426,12 @@ impl Review {
         if waiting && !summary.is_empty() {
             drafts.set_review(&summary, event);
             if !self.persist_drafts(drafts.clone(), Ok(()), cx) {
+                self.comments
+                    .writing
+                    .send
+                    .as_mut()
+                    .unwrap()
+                    .summary_save_failed = true;
                 return;
             }
         }
@@ -568,14 +581,7 @@ impl Review {
         let (count, mut unsendable) = self.sendable(cx).unwrap_or_default();
         let drafts = self.comments.writing.drafts.as_ref()?;
         let waiting = drafts.review_is_unconfirmed();
-        let waiting_with_input = waiting
-            && !summary.trim().is_empty()
-            && self
-                .comments
-                .writing
-                .notice
-                .as_ref()
-                .is_some_and(|notice| notice.0 == "comments.draft_error");
+        let waiting_with_input = waiting && !summary.trim().is_empty() && send.summary_save_failed;
         unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
         let own = self.own_pull_request();
@@ -705,7 +711,7 @@ impl Review {
                                                 t("comments.delete"),
                                             )
                                             .size(Size::Sm)
-                                            .disabled(busy || !self.drafts_writable())
+                                            .disabled(busy)
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.clear_unconfirmed_review(cx)
