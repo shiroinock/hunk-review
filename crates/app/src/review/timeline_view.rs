@@ -18,7 +18,7 @@ use super::{Review, State};
 /// Width of the commit column, right aligned against the axis.
 const COMMIT_WIDTH: f32 = 152.0;
 /// Width of the axis column. The line runs through its middle.
-const AXIS_WIDTH: f32 = 56.0;
+const AXIS_WIDTH: f32 = 72.0;
 const LINE_WIDTH: f32 = 2.0;
 
 /// One row of the three column grid. The axis line is drawn first so the marker paints over it.
@@ -145,8 +145,19 @@ impl Review {
                 TimelineEntry::Commit(commit) => commit.sha == shown,
             })
         });
-        let line_color = |index: usize| {
-            hsla(if viewing_index.is_some_and(|viewing| index > viewing) {
+        // "After T" follows the order of `,` and `.` (step_version): the base, the PR commits
+        // without head, the Gone versions, then head. Gone rows are drawn after head, so the
+        // display order alone would put them after head.
+        let head = ready.map(|ready| ready.opened.info.head_ref_oid.as_str());
+        let rank = |index: usize| match &entries[index] {
+            TimelineEntry::Commit(commit) if Some(commit.sha.as_str()) == head => entries.len(),
+            _ => index,
+        };
+        let after = |index: usize| viewing_index.is_some_and(|viewing| rank(index) > rank(viewing));
+        let line_color = |index: usize| hsla(if after(index) { p.border } else { p.accent });
+        // Rows below a row (its threads) sit between T and the next version once T is reached.
+        let below_color = |index: usize| {
+            hsla(if after(index) || viewing_index == Some(index) {
                 p.border
             } else {
                 p.accent
@@ -203,7 +214,8 @@ impl Review {
         let mut rows: Vec<AnyElement> = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             let line = line_color(index);
-            let after = viewing_index.is_some_and(|viewing| index > viewing);
+            let below = below_color(index);
+            let after = after(index);
             let viewing = viewing_index == Some(index);
             let viewing_pill = || {
                 div()
@@ -279,7 +291,7 @@ impl Review {
                         }))
                         .into_any_element(),
                 );
-                rows.extend(comment_rows(&comment_row, line, cx));
+                rows.extend(comment_rows(&comment_row, below, cx));
                 continue;
             };
             let sha = commit.sha.clone();
@@ -389,7 +401,7 @@ impl Review {
                     }))
                     .into_any_element(),
             );
-            rows.extend(comment_rows(&comment_row, line, cx));
+            rows.extend(comment_rows(&comment_row, below, cx));
         }
         let after_all = hsla(p.border);
         for (index, row) in self.extra_timeline_rows().into_iter().enumerate() {
@@ -397,6 +409,9 @@ impl Review {
                 TimelineRow::Kept(sha) => (sha_label(sha, hsla(p.muted), false), true),
                 _ => (
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
                         .text_color(hsla(p.muted))
                         .child(t("comments.version_unavailable")),
                     false,
