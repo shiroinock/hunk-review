@@ -1245,6 +1245,53 @@ fn save_lock_contention_reports_partial_sends(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn acquiring_a_changed_draft_file_waits_for_a_fresh_send_baseline(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::Drafts;
+
+    let fixture = Fixture::new();
+    write_send_sink(&fixture, &fixture.head, false, "ok");
+    let root = &fixture.temp.0;
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    let mut writer = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    writer.set_review_body("Saved in another window");
+    writer.save().unwrap();
+    drop(writer);
+    cx.update(|window, cx| {
+        review.update(cx, |review, cx| {
+            let previous = review.comments.read_generation;
+            review.open_send(cx);
+            assert!(review.waiting_for_send_baseline());
+            assert!(review.comments.read_generation > previous);
+            assert!(review.comments.read_task.is_some());
+            review.submit_review(cx);
+            assert!(review.comments.writing.send_task.is_none());
+        });
+        window.draw(cx).clear(cx);
+    });
+    assert!(cx.debug_bounds("send-fresh-read").is_some());
+    assert!(!root.join("posts").exists());
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("send-fresh-read").is_none());
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.waiting_for_send_baseline());
+        assert_eq!(
+            review
+                .comments
+                .writing
+                .send
+                .as_ref()
+                .unwrap()
+                .input
+                .read(cx)
+                .text(),
+            "Saved in another window"
+        );
+    });
+}
+
+#[gpui::test]
 fn a_draft_lock_open_error_uses_the_draft_error_notice(cx: &mut TestAppContext) {
     use hunk_review_core::drafts::Drafts;
 

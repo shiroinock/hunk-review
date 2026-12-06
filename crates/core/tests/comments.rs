@@ -2206,6 +2206,32 @@ fn an_unknown_comment_only_review_confirms_its_entire_group() {
             }],
             ..Thread::default()
         }]);
+        if commit == &fixture.base {
+            assert_eq!(fake.input(2)["event"], "COMMENT");
+            assert_eq!(fake.input(2)["body"], "");
+            let started =
+                chrono::DateTime::parse_from_rfc3339(drafts.unconfirmed("visible").unwrap())
+                    .unwrap()
+                    .to_utc();
+            let late = (started + chrono::TimeDelta::minutes(3)).into();
+            let mut returned = drafts.clone();
+            assert!(returned.reconcile_at(&threads(Vec::new()), late));
+            assert!(!returned.has_unconfirmed());
+            assert_eq!(returned.count(), 2);
+            returned.save().unwrap();
+            drop(returned);
+            let mut returned = Drafts::load(&dirs, &pr()).unwrap();
+            let mut edited = returned.clone();
+            assert!(edited.edit("also-sent", "Edited after the grace period"));
+            assert!(returned.reconcile_at(&after, late));
+            assert_eq!(returned.count(), 0);
+            assert!(edited.reconcile_at(&after, late));
+            assert_eq!(edited.count(), 1);
+            assert!(matches!(
+                edited.iter().next(),
+                Some(Draft::Comment { id, body, .. }) if id == "also-sent" && body == "Edited after the grace period",
+            ));
+        }
         assert!(drafts.reconcile_at(&after, std::time::SystemTime::UNIX_EPOCH));
         assert_eq!(drafts.count(), 0);
         assert_eq!(

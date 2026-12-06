@@ -628,7 +628,7 @@ fn reconciliation_waits_for_full_threads_and_the_two_minute_grace_period() {
     assert!(drafts.unconfirmed(&ids[3]).is_none());
     let grace_elapsed = started + Duration::from_secs(120);
     assert!(drafts.reconcile_at(&threads, grace_elapsed));
-    assert!(drafts.unconfirmed(&ids[0]).is_some());
+    assert!(drafts.unconfirmed(&ids[0]).is_none());
     assert!(drafts.unconfirmed(&ids[1]).is_some());
     assert!(drafts.unconfirmed(&ids[2]).is_none());
     assert!(drafts.needs_confirmation_read(started + Duration::from_secs(119)));
@@ -643,9 +643,6 @@ fn reconciliation_waits_for_full_threads_and_the_two_minute_grace_period() {
     });
     assert!(drafts.reconcile_at(&threads, grace_elapsed));
     assert!(!drafts.iter().any(|draft| draft.id() == ids[1]));
-    assert!(drafts.unconfirmed(&ids[0]).is_some());
-    threads.threads[0].truncated = false;
-    assert!(drafts.reconcile_at(&threads, grace_elapsed));
     assert!(!drafts.has_unconfirmed());
     assert_eq!(drafts.count(), 3);
 }

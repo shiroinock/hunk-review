@@ -295,6 +295,20 @@ struct Entry {
         skip_serializing_if = "Option::is_none"
     )]
     unconfirmed_group: Option<String>,
+    #[serde(
+        default,
+        rename = "unconfirmedMissedAt",
+        deserialize_with = "read_optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unconfirmed_missed_at: Option<String>,
+    #[serde(
+        default,
+        rename = "unconfirmedSentBody",
+        deserialize_with = "read_optional_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unconfirmed_sent_body: Option<String>,
     #[serde(flatten)]
     draft: Draft,
     #[serde(flatten)]
@@ -318,6 +332,8 @@ impl Entry {
             "unconfirmedPriorPostIds",
             "unconfirmedMatchedIds",
             "unconfirmedGroup",
+            "unconfirmedMissedAt",
+            "unconfirmedSentBody",
         ] {
             self.extra.remove(key);
         }
@@ -328,6 +344,18 @@ impl Entry {
         for field in fields {
             self.extra.remove(*field);
         }
+    }
+
+    fn missed_confirmation(&self) -> Option<&str> {
+        self.unconfirmed_missed_at
+            .as_deref()
+            .filter(|_| self.unconfirmed_sent_body.as_deref() == Some(self.draft.body()))
+    }
+
+    fn confirmation_time(&self) -> Option<&str> {
+        self.unconfirmed
+            .as_deref()
+            .or_else(|| self.missed_confirmation())
     }
 
     fn matches_comment(
@@ -796,6 +824,8 @@ impl Drafts {
             unconfirmed_prior_post_ids: PriorPostIds::default(),
             unconfirmed_matched_ids: Vec::new(),
             unconfirmed_group: None,
+            unconfirmed_missed_at: None,
+            unconfirmed_sent_body: None,
             draft,
             extra: Extra::new(),
         });
@@ -814,6 +844,7 @@ impl Drafts {
         let body = body.into();
         if entry.draft.body() != body {
             *entry.draft.body_mut() = body;
+            entry.unconfirmed_missed_at = None;
             if let Some(review) = &mut self.document.review {
                 review
                     .unconfirmed_draft_misses
@@ -905,6 +936,15 @@ impl Drafts {
             .drafts
             .iter()
             .any(|entry| entry.unconfirmed.is_some() && entry.unconfirmed_baseline_incomplete)
+    }
+
+    pub fn has_confirmation_to_revisit(&self) -> bool {
+        self.has_incomplete_confirmation()
+            || self
+                .document
+                .drafts
+                .iter()
+                .any(|entry| entry.missed_confirmation().is_some())
     }
 
     pub fn review_is_unconfirmed(&self) -> bool {
@@ -1002,6 +1042,8 @@ impl Drafts {
                 entry.unconfirmed_prior_post_ids = acknowledged.ids.clone();
                 entry.unconfirmed_matched_ids.clear();
                 entry.unconfirmed_group = group.clone();
+                entry.unconfirmed_missed_at = None;
+                entry.unconfirmed_sent_body = grouped.then(|| entry.draft.body().to_owned());
             }
         }
         Ok(())
@@ -1036,7 +1078,10 @@ impl Drafts {
 
     /// Match distinct returned comments using the time this read began.
     pub fn reconcile_at(&mut self, threads: &Threads, now: SystemTime) -> bool {
-        if !threads.complete || threads.pending_review || !self.has_unconfirmed() {
+        if !threads.complete
+            || threads.pending_review
+            || !(self.has_unconfirmed() || self.has_confirmation_to_revisit())
+        {
             return false;
         }
         let now = chrono::DateTime::<chrono::Utc>::from(now);
@@ -1077,6 +1122,14 @@ impl Drafts {
         changed |= recorded_matches;
         let mut review_draft_misses = Vec::new();
         self.document.drafts.retain_mut(|entry| {
+            if matched.contains(entry.draft.id()) {
+                if let Some(group) = &entry.unconfirmed_group {
+                    review_sent |= review_group.as_ref() == Some(group);
+                    sent_groups.insert(group.clone());
+                }
+                changed = true;
+                return false;
+            }
             let Some(time) = entry.unconfirmed.as_deref() else {
                 return true;
             };
@@ -1087,29 +1140,13 @@ impl Drafts {
                 }
                 return true;
             };
-            if matched.contains(entry.draft.id()) {
-                if let Some(group) = &entry.unconfirmed_group {
-                    review_sent |= review_group.as_ref() == Some(group);
-                    sent_groups.insert(group.clone());
-                }
-                changed = true;
-                return false;
-            }
             if !entry.unconfirmed_baseline_incomplete
                 && now.signed_duration_since(started.to_utc()) >= chrono::TimeDelta::minutes(2)
-                && !truncated.iter().any(|thread| match &entry.draft {
-                    Draft::Comment { anchor, .. } => {
-                        thread.path == anchor.path
-                            || thread
-                                .anchor
-                                .as_ref()
-                                .is_some_and(|a| a.path == anchor.path)
-                    }
-                    Draft::Reply { reply_to, .. } => thread.comments.iter().any(|comment| {
-                        comment.database_id == Some(*reply_to)
-                            || comment.reply_to == Some(*reply_to)
-                    }),
-                })
+                && !matches!(&entry.draft, Draft::Reply { reply_to, .. } if
+                truncated.iter().any(|thread| thread.comments.iter().any(|comment| {
+                    comment.database_id == Some(*reply_to)
+                        || comment.reply_to == Some(*reply_to)
+                })))
             {
                 if review_group.as_ref().is_some_and(|group| {
                     linked.iter().any(|id| id == entry.draft.id())
@@ -1120,7 +1157,11 @@ impl Drafts {
                 }) {
                     review_draft_misses.push(entry.draft.id().to_owned());
                 }
-                entry.unconfirmed = None;
+                if entry.unconfirmed_group.is_some() && entry.unconfirmed_sent_body.is_some() {
+                    entry.unconfirmed_missed_at = entry.unconfirmed.take();
+                } else {
+                    entry.unconfirmed = None;
+                }
                 changed = true;
             }
             true
@@ -1130,6 +1171,7 @@ impl Drafts {
                 .unconfirmed_group
                 .as_ref()
                 .is_some_and(|group| sent_groups.contains(group))
+                && (entry.unconfirmed.is_some() || entry.missed_confirmation().is_some())
                 && !(review_sent
                     && review_draft_misses
                         .iter()
@@ -1137,7 +1179,7 @@ impl Drafts {
             {
                 return false;
             }
-            if entry.unconfirmed.is_none() {
+            if entry.confirmation_time().is_none() {
                 changed |= std::mem::take(&mut entry.unconfirmed_baseline_incomplete);
                 changed |= entry.unconfirmed_group.take().is_some();
                 changed |= entry.unconfirmed_after.take().is_some();
@@ -1146,6 +1188,8 @@ impl Drafts {
                 changed |= !std::mem::take(&mut entry.unconfirmed_prior_post_ids).is_empty();
                 changed |= !entry.unconfirmed_matched_ids.is_empty();
                 entry.unconfirmed_matched_ids.clear();
+                changed |= entry.unconfirmed_missed_at.take().is_some();
+                changed |= entry.unconfirmed_sent_body.take().is_some();
             }
             true
         });
@@ -1279,15 +1323,14 @@ fn match_unconfirmed(entries: &mut [Entry], threads: &Threads) -> (HashSet<Strin
     });
     let consumed: HashSet<_> = entries
         .iter()
-        .filter(|entry| entry.unconfirmed.is_some())
+        .filter(|entry| entry.confirmation_time().is_some())
         .flat_map(|entry| entry.unconfirmed_matched_ids.iter().map(String::as_str))
         .collect();
     let mut reserved = HashSet::new();
     let mut candidates = Vec::new();
     for (index, entry) in entries.iter().enumerate() {
         let Some(started) = entry
-            .unconfirmed
-            .as_deref()
+            .confirmation_time()
             .and_then(|time| CommentTime::parse_from_rfc3339(time).ok())
         else {
             continue;
@@ -1519,6 +1562,8 @@ mod tests {
             .unwrap()
             .unconfirmed_draft_bodies
             .clear();
+        legacy.document.drafts[0].unconfirmed_missed_at = None;
+        legacy.document.drafts[0].unconfirmed_sent_body = None;
         threads.threads[0].comments.push(posted(2, started));
         assert!(original_only.reconcile_at(&threads, retry));
         assert!(original_only.review_body().is_none());

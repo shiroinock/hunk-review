@@ -37,6 +37,7 @@ pub(super) struct Writing {
     draft_reconcile_observer_registered: bool,
     last_confirmation_threads: Weak<Threads>,
     comment_read_started: Option<(u64, SystemTime)>,
+    send_read_after: Option<u64>,
     read_only_release_registered: bool,
     pub compose: Option<Composer>,
     pub(super) discard: Option<(String, DiscardAction)>,
@@ -215,7 +216,7 @@ impl Review {
                             current.update_writer_from(&drafts);
                         }
                         this.finish_drafts_write(
-                            result.map(|_| reloaded),
+                            result.map(|was_reloaded| was_reloaded || reloaded),
                             was_read_only,
                             was_waiting,
                             cx,
@@ -267,8 +268,12 @@ impl Review {
         if reloaded {
             writing.reconciled_dirty = false;
             writing.check_loaded_drafts = drafts.has_unconfirmed();
+            writing.send_read_after = Some(self.comments.read_generation);
         }
         self.write_changed(cx);
+        if reloaded && !self.reloading && self.pending_version.is_none() {
+            self.read_comments_for_drafts(cx);
+        }
         if restored {
             self.restore_reconciled_review(cx);
         }
@@ -307,6 +312,35 @@ impl Review {
         if self.comments.read_generation != previous && self.comments.read_task.is_some() {
             self.comments.writing.comment_read_started =
                 Some((self.comments.read_generation, started));
+        }
+    }
+
+    pub(super) fn waiting_for_send_baseline(&self) -> bool {
+        self.comments.writing.send_read_after.is_some()
+    }
+
+    fn refresh_send_baseline(&mut self, cx: &mut Context<Self>) {
+        let Some(after) = self.comments.writing.send_read_after else {
+            return;
+        };
+        let generation = self.comments.read_generation;
+        let fresh_read = self
+            .comments
+            .writing
+            .comment_read_started
+            .is_some_and(|(read, _)| read == generation && read > after);
+        if fresh_read {
+            if self.comments.read_task.is_none() && !self.comments.read_failed {
+                self.comments.writing.send_read_after = None;
+                cx.notify();
+            }
+        } else if !self.reloading
+            && self.pending_version.is_none()
+            && self.comments.read_task.is_none()
+            && !self.comments.resolve_read_pending
+            && self.comments.resolving.is_empty()
+        {
+            self.read_comments_for_drafts(cx);
         }
     }
 
@@ -376,7 +410,7 @@ impl Review {
     }
 
     fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
-        if self.comments.writing.send_task.is_some() {
+        if self.comments.writing.send_task.is_some() || self.waiting_for_send_baseline() {
             return;
         }
         if self.comments.writing.confirmation_read_queued
@@ -402,7 +436,7 @@ impl Review {
         self.comments.writing.check_loaded_drafts = false;
         self.comments.writing.last_confirmation_threads = Arc::downgrade(threads);
         if let Some(drafts) = self.comments.writing.drafts.as_mut()
-            && drafts.has_unconfirmed()
+            && (drafts.has_unconfirmed() || drafts.has_confirmation_to_revisit())
         {
             let was_waiting = drafts.review_is_unconfirmed();
             if drafts.reconcile_at(threads, read_at) {
@@ -421,7 +455,7 @@ impl Review {
             || (writing
                 .drafts
                 .as_ref()
-                .is_some_and(Drafts::has_incomplete_confirmation)
+                .is_some_and(Drafts::has_confirmation_to_revisit)
                 && self.comments.threads.as_ref().is_some_and(|threads| {
                     threads.complete
                         && !writing
@@ -841,6 +875,7 @@ impl Review {
         if !self.comments.writing.draft_reconcile_observer_registered {
             self.comments.writing.draft_reconcile_observer_registered = true;
             cx.observe_self(|this, cx| {
+                this.refresh_send_baseline(cx);
                 if this.should_reconcile_drafts() {
                     this.reconcile_drafts(cx);
                 }
@@ -850,6 +885,7 @@ impl Review {
             let review = cx.weak_entity();
             cx.defer(move |cx| {
                 let _ = review.update(cx, |this, cx| {
+                    this.refresh_send_baseline(cx);
                     if this.should_reconcile_drafts() {
                         this.reconcile_drafts(cx);
                     }

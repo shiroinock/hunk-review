@@ -192,7 +192,8 @@ GitHub の Web 画面や既存のエディタの PR レビュー機能では、�
 - 差分の行を選んで溝の `+` か `a` で書く。入力欄の Add to draft（macOS は `⌘Enter`、Linux は `Ctrl+Enter`）で手元に保存する。スレッドの Reply からも返信を下書きに追加できる。書いた版で Edit・Delete を使える。
 - ヘッダーの Draft に全版の下書き数が出る。Send を開いて Comment・Approve・Request changes を選び、必要なまとめを書いて Send を押す。送れない下書きは確かめの段から削除できる。GitHub に自分の未送信レビューがある間は、先に GitHub で送るか削除する。
 - GitHub への読み書きは `gh` コマンドに任せる
-- 送れたか分からない失敗（`Unknown`）では下書きが残る。GitHub で届いたかを確かめてから送り直す。すでに届いていた場合は二重に届く。
+- 送れたか分からない失敗（`Unknown`）の下書きは確認待ちになり、Send の対象から外れる。再読み込み時に GitHub のコメントと自動で照合する。確認待ちの間は Approve と Request changes を止め、まとめとレビューの種類を保持する。
+- 下書きは PR ごとのロックで保護する。別の窓が使っている場合は Drafts open in another window が出る。Retry でロックの取得を再試行できる。
 - 送れたあとに下書きの保存だけが失敗したときは、もう 1 回保存を試す。それでも失敗すると、その窓は更新後の下書きを使うが、窓を閉じて開き直して送ると、送った下書きが二重に届く。
 - GitHub Enterprise Server では、GraphQL のレビューコメントに `fullDatabaseId` がある版が必要。
 - `gh` の呼び出しを、任意のコマンドで包めるようにする（例: `ghtkn exec -e GH_TOKEN:<app> -- gh ...`）

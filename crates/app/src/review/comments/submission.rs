@@ -403,7 +403,7 @@ impl Review {
         Some((drafts.count() - plan.unsendable.len(), plan.unsendable))
     }
 
-    fn submit_review(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn submit_review(&mut self, cx: &mut Context<Self>) {
         if !self.send_available() {
             if self.writes_wait() {
                 self.transient_notice("comments.busy", cx);
@@ -416,6 +416,9 @@ impl Review {
         if self.comments.writing.send.is_none()
             || !self.begin_drafts_write_or_retry(cx, Self::submit_review)
         {
+            return;
+        }
+        if self.waiting_for_send_baseline() {
             return;
         }
         let confirmation = self.comments.writing.send.as_ref().unwrap();
@@ -693,6 +696,7 @@ impl Review {
         let unconfirmed_drafts = drafts.has_unconfirmed_drafts();
         let refreshing_comments = self.comments_refresh_in_progress();
         let disabled = !self.send_available()
+            || self.waiting_for_send_baseline()
             || refreshing_comments
             || send.scope.is_none()
             || (send.event != ReviewEvent::Comment && (own || unconfirmed_drafts))
@@ -720,13 +724,22 @@ impl Review {
                 .gap(px(space::S2))
                 .p(px(space::S3))
                 .bg(hsla(p.surface))
-                .children(refreshing_comments.then(|| {
-                    div().text_color(hsla(p.muted)).child(t(if waiting {
-                        "comments.checking_sent"
-                    } else {
-                        "comments.busy"
-                    }))
+                .children(self.waiting_for_send_baseline().then(|| {
+                    div()
+                        .id("send-fresh-read")
+                        .debug_selector(|| "send-fresh-read".into())
+                        .text_color(hsla(p.muted))
+                        .child(t("comments.send_fresh_read"))
                 }))
+                .children(
+                    (refreshing_comments && !self.waiting_for_send_baseline()).then(|| {
+                        div().text_color(hsla(p.muted)).child(t(if waiting {
+                            "comments.checking_sent"
+                        } else {
+                            "comments.busy"
+                        }))
+                    }),
+                )
                 .child(
                     div().flex().gap(px(space::S2)).children(
                         [
