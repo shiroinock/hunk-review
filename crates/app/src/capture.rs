@@ -246,8 +246,13 @@ pub fn run(
                     wait_for_view(cx, |review| review.capture_thread_ready() != Some(false)).await;
                     // A thread opened in a diff may start loading the file's comparison; the
                     // Compare from bar names that version, so wait for the diff under it too.
-                    if !wait_for_view_within(cx, Review::capture_file_settled, comparison_limit)
-                        .await
+                    if !wait_for_view_within(
+                        cx,
+                        Review::capture_file_settled,
+                        Duration::from_secs(15),
+                    )
+                    .await
+                        && !warned_timeout
                     {
                         eprintln!("{}", t("capture.comments_timeout"));
                     }

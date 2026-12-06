@@ -694,10 +694,6 @@ pub struct Review {
 }
 
 const LIST_WIDTH: f32 = 440.0;
-/// Height of the file list under Hunks at T.
-const FILES_HEIGHT: f32 = 200.0;
-/// Height of the file list when there is no Hunks at T (no marks).
-const FILES_HEIGHT_ALONE: f32 = 480.0;
 
 type SyntaxSpans = (Vec<Vec<Span>>, Vec<Vec<Span>>);
 
@@ -1784,7 +1780,7 @@ impl Review {
             .active_tab()
             .and_then(|active| order.iter().position(|t| *t == active));
         let hunks = self.hunks_panel(ready, cx);
-        let has_hunks = hunks.is_some();
+        let file_rows = rows.len();
         div()
             .flex_none()
             .w(px(LIST_WIDTH))
@@ -1803,7 +1799,7 @@ impl Review {
                     .child("hunk-review"),
             )
             // Below the title the column scrolls as a whole, so no part is squeezed away in
-            // a short window. The timeline keeps its own scroll for a long history.
+            // a short window. Nothing inside scrolls on its own.
             .child(
                 div()
                     .id("left-column")
@@ -1838,13 +1834,10 @@ impl Review {
                             })),
                     )
                     .children((!self.files_folded).then(|| {
-                        // The list scrolls itself, so it needs a height of its own.
+                        // FileList scrolls inside its own height. Give it the height of all its
+                        // rows so only the column scrolls (a wheel over nested scrolls moves both).
                         div()
-                            .h(px(if has_hunks {
-                                FILES_HEIGHT
-                            } else {
-                                FILES_HEIGHT_ALONE
-                            }))
+                            .h(px(file_rows as f32 * cx.theme().density.control_height))
                             .child(FileList::new("pr-files", rows, selected).on_select(
                                 move |i, _, cx| {
                                     view.update(cx, |this, cx| {

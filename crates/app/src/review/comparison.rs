@@ -99,8 +99,9 @@ impl Review {
     }
 
     /// The PR file and hunk the diff is on, for the Hunks at T list.
-    /// The hunk under the caret, or none above the first hunk. While a comment input is open
-    /// the comparison is held, so only its hunk (if any) is the current one.
+    /// The hunk the caret is in, or the one before it between hunks; none above the first hunk
+    /// (the same hunk comments use). While a comment input is open the comparison is held, so
+    /// only its hunk (if any) is the current one.
     pub(super) fn selected_hunk_position(&self, cx: &App) -> Option<(usize, usize)> {
         if self.writing_is_open() {
             return self
