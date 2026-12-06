@@ -1396,9 +1396,9 @@ fn inline_thread_height_follows_wrapping_in_each_diff_view(cx: &mut TestAppConte
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
 
     for (mode, section, narrow_width) in [
-        (DiffMode::Unified, false, 810.0),
-        (DiffMode::Split, false, 1000.0),
-        (DiffMode::Unified, true, 1320.0),
+        (DiffMode::Unified, false, 950.0),
+        (DiffMode::Split, false, 1140.0),
+        (DiffMode::Unified, true, 1460.0),
     ] {
         crate::diff_mode::save(&fixture.session.dirs.state.join("diff-mode"), mode).unwrap();
         let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
@@ -1425,7 +1425,7 @@ fn inline_thread_height_follows_wrapping_in_each_diff_view(cx: &mut TestAppConte
         advance_resize_clock(cx, 150);
         let narrow = assert_thread_fits(cx, panel, last_entry, body, action);
 
-        cx.simulate_resize(size(px(1600.0), px(900.0)));
+        cx.simulate_resize(size(px(1740.0), px(900.0)));
         draw(cx);
         advance_resize_clock(cx, 150);
         let wide = assert_thread_fits(cx, panel, last_entry, body, action);
@@ -1471,7 +1471,7 @@ fn capped_inline_thread_scrolls_without_moving_resolve(cx: &mut TestAppContext) 
     fixture.set_comment_body(&[paragraph.as_str(); 40].join("\n\n"));
     cx.update(|cx| cx.set_global(LievreTheme(Theme::new(SCHEMES[0].clone(), Mode::Paper))));
     let (review, cx) = cx.add_window_view(|_, cx| fixture.review(cx));
-    cx.simulate_resize(size(px(900.0), px(900.0)));
+    cx.simulate_resize(size(px(1040.0), px(900.0)));
     wait_for_review(cx, &review);
     cx.update(|_, cx| review.update(cx, |review, cx| review.open_thread(3, cx)));
     wait_for_review(cx, &review);
