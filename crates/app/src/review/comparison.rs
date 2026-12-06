@@ -245,8 +245,14 @@ impl Review {
     }
 
     /// The two versions the diff of `file` is drawn from, and whether `from` is the one that
-    /// `Compare from` names (not the merge-base it falls back to).
-    fn compare_versions<'a>(&'a self, ready: &'a Ready, file: usize) -> (&'a str, &'a str, bool) {
+    /// `Compare from` names (not the merge-base it falls back to). The bar also names a version
+    /// that is still loading (`loading`); the column header only one that is drawn.
+    fn compare_versions<'a>(
+        &'a self,
+        ready: &'a Ready,
+        file: usize,
+        loading: bool,
+    ) -> (&'a str, &'a str, bool) {
         // The diff is built from the merge-base of the shown version, not the timeline's.
         // Last viewed and Pinned name their version only while it is drawn for this file or
         // being loaded for it; otherwise the diff is the PR diff from the merge-base.
@@ -255,7 +261,7 @@ impl Review {
             .filter(|(compared, _)| *compared == file)
             .map(|(_, head)| head)
             .or_else(|| {
-                let request = self.comparison.request.as_ref()?;
+                let request = self.comparison.request.as_ref().filter(|_| loading)?;
                 if request.at.file != file
                     || request.at.generation != self.generation
                     || request.at.view_generation != self.view_generation
@@ -290,7 +296,7 @@ impl Review {
         else {
             return;
         };
-        let (from, to, named) = self.compare_versions(ready, file);
+        let (from, to, named) = self.compare_versions(ready, file, false);
         // The left column is the merge-base where no comparison is drawn, so it says `main`.
         let mode = if named {
             &self.compare_from
@@ -326,7 +332,7 @@ impl Review {
             return bar.into_any_element();
         };
         let p = cx.palette();
-        let (from, to, _) = self.compare_versions(ready, file);
+        let (from, to, _) = self.compare_versions(ready, file, true);
         bar.debug_selector(|| "compare-bar".into())
             .bg(hsla(p.info_soft))
             .child(self.compare_control(cx))
