@@ -210,7 +210,7 @@ pub fn run(
                 comparison_limit = Duration::from_secs(15);
             } else {
                 if !warned_timeout {
-                    eprintln!("{}", t("capture.comments_timeout"));
+                    eprintln!("{}", t("capture.comparison_timeout"));
                     warned_timeout = true;
                 }
                 comparison_limit = Duration::from_secs(2);
@@ -244,6 +244,17 @@ pub fn run(
             let result = match opened {
                 Ok(()) => {
                     wait_for_view(cx, |review| review.capture_thread_ready() != Some(false)).await;
+                    // A thread opened in a diff may start loading the file's comparison; the
+                    // Compare from bar names that version, so wait for the diff under it too.
+                    if !wait_for_view_within(
+                        cx,
+                        Review::capture_file_settled,
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    {
+                        eprintln!("{}", t("capture.comparison_timeout"));
+                    }
                     cx.update(|cx| {
                         handle
                             .entity(cx)

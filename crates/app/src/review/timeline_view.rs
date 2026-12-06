@@ -477,8 +477,6 @@ impl Review {
                 .child(
                     div()
                         .id("timeline-rows")
-                        .max_h(px(320.0))
-                        .overflow_y_scroll()
                         .px(px(space::S4))
                         .py(px(space::S1))
                         .children(rows),

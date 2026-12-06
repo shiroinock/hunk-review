@@ -1561,6 +1561,16 @@ mod tests {
         let badge = bounds(cx, "timeline-viewing").center();
         assert!(bounds(cx, "timeline-version-3").contains(&badge));
         assert!(cx.debug_bounds("catchup-never").is_some());
+        // Compare from sits in its own bar under the Viewing line, with the compared versions.
+        assert!(bounds(cx, "viewing-line").center().y < bounds(cx, "compare-bar").center().y);
+        assert!(bounds(cx, "compare-bar").contains(&bounds(cx, "compare-range").center()));
+        let toggle = bounds(cx, "files-toggle").center();
+        cx.simulate_click(toggle, Default::default());
+        cx.read(|cx| assert!(review.read(cx).files_folded));
+        draw(cx);
+        let toggle = bounds(cx, "files-toggle").center();
+        cx.simulate_click(toggle, Default::default());
+        cx.read(|cx| assert!(!review.read(cx).files_folded));
         cx.read(|cx| {
             let rows = &review.read(cx).timeline.as_ref().unwrap().entries;
             assert!(matches!(&rows[4], TimelineEntry::Commit(commit)
@@ -1598,6 +1608,7 @@ mod tests {
         cx.run_until_parked();
         draw(cx);
         assert!(cx.debug_bounds("catchup-changed").is_none());
+        assert!(cx.debug_bounds("catchup-viewed-hidden").is_some());
         cx.read(|cx| {
             let review = review.read(cx);
             let marks = Marks::load(&review.session.dirs, &review.pr).unwrap();
