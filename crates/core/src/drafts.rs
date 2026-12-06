@@ -149,6 +149,12 @@ struct Entry {
         skip_serializing_if = "Option::is_none"
     )]
     unconfirmed: Option<String>,
+    #[serde(
+        default,
+        rename = "unconfirmedGroup",
+        skip_serializing_if = "Option::is_none"
+    )]
+    unconfirmed_group: Option<String>,
     #[serde(flatten)]
     draft: Draft,
     #[serde(flatten)]
@@ -159,7 +165,14 @@ impl Entry {
     fn keep_unknown_fields(&mut self) {
         // Deserializing a flattened, internally tagged enum leaves its keys in the
         // same map as the unknown fields. Drop its keys before writing the map back.
-        for key in ["kind", "id", "body", "createdAt", "unconfirmed"] {
+        for key in [
+            "kind",
+            "id",
+            "body",
+            "createdAt",
+            "unconfirmed",
+            "unconfirmedGroup",
+        ] {
             self.extra.remove(key);
         }
         let fields: &[&str] = match self.draft {
@@ -249,31 +262,35 @@ fn try_draft_lock(path: &Path, create: bool) -> Result<LockAttempt> {
     if create {
         fs::create_dir_all(path.parent().unwrap())?;
     }
-    let open = if create {
-        match lock_file(path, true) {
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => lock_file(path, false),
-            result => result,
-        }
-    } else {
-        lock_file(path, false)
-    };
-    match open {
-        Ok(file) => match file.try_lock() {
-            Ok(()) => {
-                let lock = DraftLock(file);
-                if lock_matches(&lock.0, path)? {
-                    Ok(LockAttempt::Held(Arc::new(lock)))
-                } else {
-                    Ok(LockAttempt::Busy)
-                }
+    // Cleanup can replace the inode between opening and locking it.
+    for _ in 0..3 {
+        let open = if create {
+            match lock_file(path, true) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => lock_file(path, false),
+                result => result,
             }
-            Err(TryLockError::WouldBlock) => Ok(LockAttempt::Busy),
-            Err(TryLockError::Error(error)) => Err(error.into()),
-        },
-        Err(error) if error.kind() == ErrorKind::NotFound && !create => Ok(LockAttempt::Missing),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(LockAttempt::Busy),
-        Err(error) => Err(error.into()),
+        } else {
+            lock_file(path, false)
+        };
+        match open {
+            Ok(file) => match file.try_lock() {
+                Ok(()) => {
+                    let lock = DraftLock(file);
+                    if lock_matches(&lock.0, path)? {
+                        return Ok(LockAttempt::Held(Arc::new(lock)));
+                    }
+                }
+                Err(TryLockError::WouldBlock) => return Ok(LockAttempt::Busy),
+                Err(TryLockError::Error(error)) => return Err(error.into()),
+            },
+            Err(error) if error.kind() == ErrorKind::NotFound && !create => {
+                return Ok(LockAttempt::Missing);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
+    Err(std::io::Error::other(t("drafts.lock_changed")).into())
 }
 
 fn draft_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -308,7 +325,8 @@ impl Drafts {
         let (lock, may_claim, lock_error) = match try_draft_lock(&lock_path, create)
             .with_context(|| t_args("drafts.lock", &[("path", &lock_path.display())]))
         {
-            Ok(LockAttempt::Held(lock)) => (OnceLock::from(lock), false, None),
+            Ok(LockAttempt::Held(lock)) if create => (OnceLock::from(lock), false, None),
+            Ok(LockAttempt::Held(_)) => (OnceLock::new(), true, None),
             Ok(LockAttempt::Missing) => (OnceLock::new(), true, None),
             Ok(LockAttempt::Busy) => (OnceLock::new(), false, None),
             Err(error) => (OnceLock::new(), false, Some(Arc::new(error))),
@@ -407,6 +425,7 @@ impl Drafts {
         );
         self.document.drafts.push(Entry {
             unconfirmed: None,
+            unconfirmed_group: None,
             draft,
             extra: Extra::new(),
         });
@@ -520,10 +539,24 @@ impl Drafts {
     }
 
     pub fn mark_unconfirmed(&mut self, ids: &[String], started: SystemTime) -> Result<()> {
+        self.mark_send_unconfirmed(ids, started, false)
+    }
+
+    pub(crate) fn mark_send_unconfirmed(
+        &mut self,
+        ids: &[String],
+        started: SystemTime,
+        grouped: bool,
+    ) -> Result<()> {
         let timestamp = crate::marks::timestamp(started)?;
+        let group = ids
+            .first()
+            .filter(|_| grouped)
+            .map(|id| format!("{timestamp}/{id}"));
         for entry in &mut self.document.drafts {
             if ids.iter().any(|id| id == entry.draft.id()) {
                 entry.unconfirmed = Some(timestamp.clone());
+                entry.unconfirmed_group = group.clone();
             }
         }
         Ok(())
@@ -560,6 +593,7 @@ impl Drafts {
             .collect();
         let mut changed = false;
         let mut review_sent = false;
+        let mut sent_groups = std::collections::HashSet::new();
         let mut review_grace_elapsed = false;
         let mut linked = &[][..];
         if let Some(review) = &mut self.document.review
@@ -602,7 +636,12 @@ impl Drafts {
             .collect();
         self.document.drafts.retain_mut(|entry| {
             let linked_draft = linked.iter().any(|id| id == entry.draft.id());
-            if review_sent && linked_draft {
+            if review_sent && linked_draft
+                || entry
+                    .unconfirmed_group
+                    .as_ref()
+                    .is_some_and(|group| sent_groups.contains(group))
+            {
                 return false;
             }
             let Some(time) = entry.unconfirmed.as_deref() else {
@@ -648,6 +687,9 @@ impl Drafts {
             if let Some(index) = matching {
                 comments.swap_remove(index);
                 review_sent |= linked_draft;
+                if let Some(group) = &entry.unconfirmed_group {
+                    sent_groups.insert(group.clone());
+                }
                 changed = true;
                 return false;
             }
@@ -671,17 +713,26 @@ impl Drafts {
             }
             true
         });
+        self.document.drafts.retain_mut(|entry| {
+            if entry
+                .unconfirmed_group
+                .as_ref()
+                .is_some_and(|group| sent_groups.contains(group))
+            {
+                return false;
+            }
+            if entry.unconfirmed.is_none() {
+                changed |= entry.unconfirmed_group.take().is_some();
+            }
+            true
+        });
         if review_sent {
             self.document
                 .drafts
                 .retain(|entry| !linked.iter().any(|id| id == entry.draft.id()));
             self.clear_review();
         } else if review_grace_elapsed
-            && self
-                .document
-                .drafts
-                .iter()
-                .any(|entry| linked.iter().any(|id| id == entry.draft.id()))
+            && !linked.is_empty()
             && !self.document.drafts.iter().any(|entry| {
                 entry.unconfirmed.is_some() && linked.iter().any(|id| id == entry.draft.id())
             })

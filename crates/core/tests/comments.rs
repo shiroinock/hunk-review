@@ -1879,6 +1879,15 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
             assert_eq!(missing.review_body(), Some("Summary"));
             assert_eq!(missing.review_event(), Some(ReviewEvent::Approve));
             assert_eq!(missing.count(), 2);
+            let mut deleted = drafts.clone();
+            assert!(deleted.remove("linked"));
+            assert!(deleted.remove("linked-not-visible"));
+            assert!(
+                deleted.reconcile_at(&posted, (started + chrono::TimeDelta::minutes(2)).into())
+            );
+            assert!(!deleted.review_is_unconfirmed());
+            assert_eq!(deleted.review_body(), Some("Summary"));
+            assert_eq!(deleted.review_event(), Some(ReviewEvent::Approve));
             let draft = drafts.iter().next().unwrap();
             let Draft::Comment {
                 commit,
@@ -1914,6 +1923,69 @@ fn uncertain_review_blocks_the_summary_and_event_until_rewritten_or_confirmed() 
             assert!(!drafts.review_is_unconfirmed());
             assert_eq!(drafts.review_body(), Some("Rewritten"));
         }
+    }
+}
+
+#[test]
+fn an_unknown_comment_only_review_confirms_its_entire_group() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    for commit in [&fixture.head, &fixture.base] {
+        let fake = FakeGh::new();
+        let dirs = dirs(fake.temp.path());
+        let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+        drafts.add(draft_comment("visible", commit, 2)).unwrap();
+        drafts.add(draft_comment("also-sent", commit, 3)).unwrap();
+        fake.preflight(1, &fixture.head, false);
+        fake.response(2, 1, json!({}), "gh: lost connection");
+        let selection = SendSelection {
+            event: if commit == &fixture.head {
+                ReviewEvent::Comment
+            } else {
+                ReviewEvent::Approve
+            },
+            summary: "",
+            loaded_head: &fixture.head,
+            versions: std::slice::from_ref(commit),
+            reply_roots: &HashSet::new(),
+            in_hunk: &|_, _| true,
+            empty_comment_fallback: false,
+        };
+        let result = send(
+            &fake.sink(),
+            &mut drafts,
+            &selection,
+            &review,
+            &mut HashSet::new(),
+        );
+        assert!(matches!(
+            result.stopped,
+            Some(Stopped::Send(SendError::Unknown { .. }))
+        ));
+        drop(drafts);
+        let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+        assert!(!drafts.review_is_unconfirmed());
+        let Draft::Comment { anchor, body, .. } = drafts.iter().next().unwrap() else {
+            panic!("expected a line comment");
+        };
+        let after = threads(vec![Thread {
+            path: anchor.path.clone(),
+            anchor: Some(anchor.clone()),
+            comments: vec![Comment {
+                author: Some("viewer".into()),
+                original_commit: Some(commit.clone()),
+                body: body.clone(),
+                created_at: drafts.unconfirmed("visible").unwrap().into(),
+                ..Comment::default()
+            }],
+            ..Thread::default()
+        }]);
+        assert!(drafts.reconcile(&after));
+        assert_eq!(drafts.count(), 0);
+        assert_eq!(
+            drafts.review_event(),
+            (commit == &fixture.base).then_some(ReviewEvent::Approve)
+        );
     }
 }
 

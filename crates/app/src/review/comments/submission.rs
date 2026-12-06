@@ -23,6 +23,7 @@ pub(super) struct Confirmation {
     pub(super) event: ReviewEvent,
     pub input: Entity<Textarea>,
     pub original: String,
+    pub(super) restoring_summary: bool,
     _events: Subscription,
     validation: Option<Task<()>>,
     scope: Option<SendScope>,
@@ -250,12 +251,9 @@ impl Review {
                 .max_lines(5)
                 .placeholder(t("comments.summary"))
         });
-        let events = cx.subscribe(&input, |this, input, event, cx| match event {
+        let events = cx.subscribe(&input, |this, _, event, cx| match event {
             TextareaEvent::Changed => {
                 this.comments.writing.discard = None;
-                if !input.read(cx).text().trim().is_empty() {
-                    this.clear_unconfirmed_review(cx);
-                }
                 cx.notify();
             }
             TextareaEvent::Submit => this.submit_review(cx),
@@ -281,11 +279,36 @@ impl Review {
             event,
             input,
             original,
+            restoring_summary: true,
             _events: events,
             validation: Some(validation),
             scope: None,
         });
         cx.notify();
+    }
+
+    pub(super) fn restore_reconciled_review(&mut self, cx: &mut Context<Self>) {
+        let Some(drafts) = &self.comments.writing.drafts else {
+            return;
+        };
+        let Some(body) = drafts.review_body() else {
+            return;
+        };
+        let event = if self.own_pull_request() {
+            ReviewEvent::Comment
+        } else {
+            drafts.review_event().unwrap_or(ReviewEvent::Comment)
+        };
+        if let Some(send) = &mut self.comments.writing.send
+            && (send.input.read(cx).text().trim().is_empty()
+                || send.input.read(cx).text() == send.original)
+        {
+            send.event = event;
+            send.original = body.to_owned();
+            send.restoring_summary = true;
+            self.comments.writing.pending_focus = Some((send.input.clone(), body.to_owned()));
+            cx.notify();
+        }
     }
 
     fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
@@ -363,7 +386,7 @@ impl Review {
             .drafts
             .as_ref()
             .is_some_and(Drafts::review_is_unconfirmed);
-        if waiting && !summary.trim().is_empty() {
+        if confirmation.restoring_summary || (waiting && self.comments.read_task.is_some()) {
             return;
         }
         let summary = if summary.trim().is_empty() {
@@ -393,6 +416,12 @@ impl Review {
             anchors: scope.anchors.clone(),
         };
         let mut drafts = self.comments.writing.drafts.clone().unwrap();
+        if waiting && !summary.is_empty() {
+            drafts.set_review(&summary, event);
+            if !self.persist_drafts(drafts.clone(), Ok(()), cx) {
+                return;
+            }
+        }
         let roots = self.reply_roots();
         let session = self.session.clone();
         let task = cx.background_executor().spawn(async move {
@@ -480,6 +509,11 @@ impl Review {
                 }
             });
         let unconfirmed_save_failed = self.comments.writing.unconfirmed_save_failed;
+        let lock_error = lock_notice.is_some_and(|(_, key)| key == "comments.draft_error");
+        let notice = notice.filter(|notice| !lock_error || notice.0 != "comments.draft_error");
+        let unconfirmed_save_failed = unconfirmed_save_failed
+            && !lock_error
+            && !notice.is_some_and(|notice| notice.0 == "comments.draft_error");
         // A hint holds only while its reason does; it is not cleared when it stops
         // holding, so work that starts later clears it (see `clear_hint`).
         let hint = self.comments.writing.hint.filter(|hint| match *hint {
@@ -534,15 +568,23 @@ impl Review {
         let (count, mut unsendable) = self.sendable(cx).unwrap_or_default();
         let drafts = self.comments.writing.drafts.as_ref()?;
         let waiting = drafts.review_is_unconfirmed();
-        let waiting_with_input = waiting && !summary.trim().is_empty();
+        let waiting_with_input = waiting
+            && !summary.trim().is_empty()
+            && self
+                .comments
+                .writing
+                .notice
+                .as_ref()
+                .is_some_and(|notice| notice.0 == "comments.draft_error");
         unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
         let own = self.own_pull_request();
         let disabled = !self.send_available()
             || send.scope.is_none()
             || (send.event != ReviewEvent::Comment && own)
-            || waiting_with_input
-            || !can_submit(send.event, count, if waiting { "" } else { summary });
+            || send.restoring_summary
+            || (waiting && self.comments.read_task.is_some())
+            || !can_submit(send.event, count, summary);
         let latest = match (&self.state, &self.head) {
             (State::Ready(ready), Some(head))
                 if send.event != ReviewEvent::Comment

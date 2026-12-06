@@ -33,6 +33,7 @@
   "drafts.invalid_anchor": "Incomplete draft line range",
   "drafts.load": "Could not load drafts from {path}",
   "drafts.lock": "Could not lock drafts at {path}",
+  "drafts.lock_changed": "Draft lock changed while opening",
   "drafts.changed": "Drafts changed in another window. Reload the pull request.",
   "drafts.make_id": "Could not create a draft ID",
   "drafts.save": "Could not save drafts to {path}",

@@ -1379,7 +1379,8 @@ esac
     let draft_lock = path(1).with_extension("json.lock");
     let recent_draft_lock = path(4).with_extension("json.lock");
     fs::remove_file(&recent_draft_lock).unwrap();
-    let open_drafts = Drafts::load(&f.dirs, &review_pr(1)).unwrap();
+    let mut open_drafts = Drafts::load(&f.dirs, &review_pr(1)).unwrap();
+    open_drafts.begin_write().unwrap();
     assert!(open_drafts.writable());
     assert!(clean(false).is_empty());
     assert!(path(1).exists() && draft_lock.exists());
@@ -1395,6 +1396,54 @@ esac
     for number in 2..=5 {
         assert!(path(number).exists());
     }
+}
+
+#[test]
+fn cleanup_removes_an_idle_worktree_while_preserving_a_locked_draft() {
+    use hunk_review_core::drafts::Drafts;
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let pr = review_pr(1);
+    let worktree = Repo::worktree_path(&f.dirs, &pr);
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    let old = now - Duration::from_secs(2 * 86_400);
+    fs::create_dir_all(&worktree).unwrap();
+    File::create(worktree.with_extension("lock"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let mut drafts = Drafts::load(&f.dirs, &pr).unwrap();
+    drafts.set_review_body("Keep this summary");
+    drafts.save().unwrap();
+    let draft = f.dirs.state.join("drafts/example.com/o/r/pr-1.json");
+    File::open(&draft).unwrap().set_modified(old).unwrap();
+    let gh = cleanup_gh(
+        &f,
+        r#"echo '{"state":"CLOSED","closedAt":"2025-11-01T00:00:00Z"}'"#,
+    );
+    run(
+        &f.dirs,
+        &Cleanup {
+            unused_days: 0,
+            closed: true,
+        },
+        &runner,
+        &git,
+        Some(&gh),
+        RunOptions {
+            now,
+            dry_run: false,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(!worktree.exists());
+    assert!(draft.is_file());
+    assert!(!Drafts::load(&f.dirs, &pr).unwrap().writable());
 }
 
 #[test]

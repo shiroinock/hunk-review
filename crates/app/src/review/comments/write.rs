@@ -237,9 +237,13 @@ impl Review {
         self.comments.writing.check_loaded_drafts = false;
         let drafts = self.comments.writing.drafts.as_ref().unwrap();
         if drafts.owns_lock() && drafts.has_unconfirmed() {
+            let was_waiting = drafts.review_is_unconfirmed();
             let mut drafts = drafts.clone();
             if drafts.reconcile_at(self.comments.threads.as_ref().unwrap(), read_at) {
-                self.persist_drafts(drafts, Ok(()), cx);
+                let restored = was_waiting && !drafts.review_is_unconfirmed();
+                if self.persist_drafts(drafts, Ok(()), cx) && restored {
+                    self.restore_reconciled_review(cx);
+                }
             }
         }
     }
@@ -352,9 +356,19 @@ impl Review {
                     }
                 }
             }
+            let review = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 input.update(cx, |input, cx| input.set_text(initial, window, cx));
                 window.focus(&input.read(cx).focus_handle(cx), cx);
+                let _ = review.update(cx, |review, cx| {
+                    if let Some(send) = &mut review.comments.writing.send
+                        && send.input == input
+                        && send.restoring_summary
+                    {
+                        send.restoring_summary = false;
+                        cx.notify();
+                    }
+                });
             });
         }
     }

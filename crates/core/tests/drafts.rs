@@ -155,7 +155,10 @@ fn an_empty_read_creates_nothing_and_the_first_writer_claims_the_lock() {
     first.save().unwrap();
     drop(first);
     let reopened = Drafts::load(&dirs, &pr).unwrap();
-    assert!(reopened.owns_lock());
+    assert!(!reopened.owns_lock());
+    let mut next = Drafts::load(&dirs, &pr).unwrap();
+    next.begin_write().unwrap();
+    assert!(next.owns_lock());
     assert_eq!(reopened.review_body(), Some("latest"));
 }
 

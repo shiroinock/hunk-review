@@ -722,12 +722,13 @@ impl Cleaner<'_> {
         if reason_key.is_none() && !expired {
             return Ok(());
         }
-        let draft_lock = if expired {
-            self.expiry_draft_lock(pr)?
-        } else {
-            DraftSweepLock::absent()
-        };
-        if matches!(draft_lock.lock, CleanupLock::Busy) {
+        let draft_lock = expired.then(|| self.expiry_draft_lock(pr));
+        if reason_key.is_none()
+            && draft_lock.as_ref().is_some_and(|lock| {
+                lock.as_ref()
+                    .is_ok_and(|lock| matches!(lock.lock, CleanupLock::Busy))
+            })
+        {
             return Ok(());
         }
         let new_lock = if lock.is_some() {
@@ -801,11 +802,11 @@ impl Cleaner<'_> {
                 self.remove_head_ref(pr, &git_dir, report)?;
             }
         }
-        if expired {
+        if let Some(draft_lock) = draft_lock {
             self.expired(
                 candidate,
                 (&lock_name, lock.is_some()),
-                &draft_lock,
+                &draft_lock?,
                 &git_dir,
                 has_clone,
                 report,
@@ -981,8 +982,8 @@ impl Cleaner<'_> {
             None
         };
         if draft_stamp.is_some()
-            && !self.dry_run
-            && !matches!(draft_lock.lock, CleanupLock::Held { .. })
+            && (matches!(draft_lock.lock, CleanupLock::Busy)
+                || !self.dry_run && !matches!(draft_lock.lock, CleanupLock::Held { .. }))
         {
             return Ok(());
         }

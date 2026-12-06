@@ -994,8 +994,10 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
             fs::create_dir(&path).unwrap();
             cx.simulate_input("New summary");
             draw(cx);
-            assert!(cx.debug_bounds("unconfirmed-summary-input").is_some());
+            assert!(cx.debug_bounds("unconfirmed-summary-input").is_none());
+            assert!(cx.debug_bounds("unconfirmed-review").is_some());
             submit_textarea(cx);
+            assert!(cx.debug_bounds("unconfirmed-summary-input").is_some());
             assert!(cx.debug_bounds("unconfirmed-review").is_some());
             cx.update(|_, cx| {
                 let writing = &review.read(cx).comments.writing;
@@ -1009,6 +1011,10 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
             fs::remove_dir(&path).unwrap();
             fs::rename(backup, &path).unwrap();
             cx.simulate_input(" revised");
+            let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+            assert!(persisted.review_is_unconfirmed());
+            assert_eq!(persisted.review_body(), Some("Maybe sent"));
+            submit_textarea(cx);
         } else {
             click(cx, &review, "delete-unconfirmed-review-control");
         }
@@ -1016,9 +1022,78 @@ fn unconfirmed_review_does_not_restore_its_event_and_can_be_removed_or_rewritten
         assert!(cx.debug_bounds("unconfirmed-review").is_none());
         assert!(!cx.update(|_, cx| review.read(cx).comments.writing.unconfirmed_save_failed));
         let persisted = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
-        assert_eq!(persisted.review_event(), None);
+        assert_eq!(
+            persisted.review_event(),
+            rewrite.then_some(ReviewEvent::Comment)
+        );
         assert!(!persisted.review_is_unconfirmed());
     }
+}
+
+#[gpui::test]
+fn a_reconciled_review_restores_its_summary_and_event_in_the_open_send_panel(
+    cx: &mut TestAppContext,
+) {
+    use hunk_review_core::comments::ReviewEvent;
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let pr = &fixture.opened.pr;
+    let draft = Draft::reply(42, "No posted reply".into()).unwrap();
+    let id = draft.id().to_owned();
+    let mut drafts = Drafts::load(&fixture.session.dirs, pr).unwrap();
+    drafts.add(draft).unwrap();
+    drafts
+        .mark_unconfirmed(
+            std::slice::from_ref(&id),
+            std::time::SystemTime::now() - Duration::from_secs(180),
+        )
+        .unwrap();
+    drafts.set_review("Saved approval summary", ReviewEvent::Approve);
+    drafts.save().unwrap();
+    drop(drafts);
+    let path = fixture.session.dirs.state.join(format!(
+        "drafts/{}/{}/{}/pr-{}.json",
+        pr.host, pr.owner, pr.repo, pr.number
+    ));
+    let json = fs::read_to_string(&path).unwrap().replace(
+        r#""event": "APPROVE""#,
+        &format!(r#""event": "APPROVE", "unconfirmed": "2026-12-04T10:00:00Z", "unconfirmedDrafts": ["{id}"]"#),
+    );
+    fs::write(path, json).unwrap();
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    assert!(cx.update(|_, cx| {
+        review
+            .read(cx)
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .unwrap()
+            .review_is_unconfirmed()
+    }));
+    click(cx, &review, "send-review-control");
+    wait_for_review(cx, &review);
+    draw(cx);
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let send = review.comments.writing.send.as_ref().unwrap();
+        assert!(
+            !review
+                .comments
+                .writing
+                .drafts
+                .as_ref()
+                .unwrap()
+                .review_is_unconfirmed()
+        );
+        assert_eq!(send.event, ReviewEvent::Approve);
+        assert_eq!(send.original, "Saved approval summary");
+        assert_eq!(send.input.read(cx).text(), send.original);
+    });
 }
 
 #[gpui::test]

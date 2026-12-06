@@ -210,19 +210,30 @@ fn other(error: anyhow::Error) -> Stopped {
     )))
 }
 
+enum PostKind {
+    Reply,
+    Review { carries_summary: bool },
+}
+
 fn record_send_error(
     error: SendError,
     drafts: &mut Drafts,
     ids: &[String],
     started: SystemTime,
-    review: bool,
+    kind: PostKind,
     result: &mut SendResult,
 ) -> Stopped {
-    if matches!(error, SendError::Unknown { .. }) && (!ids.is_empty() || review) {
+    let carries_summary = matches!(
+        kind,
+        PostKind::Review {
+            carries_summary: true
+        }
+    );
+    if matches!(error, SendError::Unknown { .. }) && (!ids.is_empty() || carries_summary) {
         match drafts
-            .mark_unconfirmed(ids, started)
+            .mark_send_unconfirmed(ids, started, matches!(kind, PostKind::Review { .. }))
             .and_then(|()| {
-                if review {
+                if carries_summary {
                     drafts.mark_review_unconfirmed(ids, started)
                 } else {
                     Ok(())
@@ -327,7 +338,7 @@ fn execute(
                         drafts,
                         std::slice::from_ref(&id),
                         started,
-                        false,
+                        PostKind::Reply,
                         result,
                     )
                 })?;
@@ -354,7 +365,9 @@ fn execute(
                         drafts,
                         &ids,
                         started,
-                        carries_summary && !keep_unconfirmed_review,
+                        PostKind::Review {
+                            carries_summary: carries_summary && !keep_unconfirmed_review,
+                        },
                         result,
                     ));
                 }
@@ -414,7 +427,9 @@ mod tests {
             &mut drafts,
             &[],
             SystemTime::now(),
-            true,
+            PostKind::Review {
+                carries_summary: true,
+            },
             &mut result,
         );
         assert!(matches!(stopped, Stopped::Send(SendError::Unknown { .. })));
