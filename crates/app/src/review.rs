@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, AppContext, Context, Entity, InteractiveElement, IntoElement, ParentElement,
-    Pixels, Render, SharedString, Styled, Subscription, Task, UniformListScrollHandle, Window,
-    canvas, div, px,
+    Pixels, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    UniformListScrollHandle, Window, canvas, div, px,
 };
 use hunk_review_core::catchup::HunkState;
 use hunk_review_core::hunk::{Block, HunkSpan, Layout, Text};
@@ -25,7 +25,7 @@ use hunk_review_core::timeline::Timeline;
 use lievre_gpui::core::code::Position;
 use lievre_gpui::core::diff::{FileDiff, Hunk, Kind, Row, SplitRow};
 use lievre_gpui::core::syntax::{Language, Span, Syntax};
-use lievre_gpui::tokens::{space, text, weight};
+use lievre_gpui::tokens::{radius, space, text, weight};
 use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::ROW;
 use lievre_gpui::ui::diff::{Block as DiffBlock, DIVIDER, GUTTER};
@@ -659,6 +659,7 @@ pub struct Review {
     timeline_task: Option<Task<()>>,
     timeline_generation: u64,
     timeline_failed: bool,
+    files_folded: bool,
     pending_version: Option<String>,
     version_task: Option<Task<()>>,
     /// Keep the failed position so the next version key can continue past it.
@@ -693,6 +694,8 @@ pub struct Review {
 }
 
 const LIST_WIDTH: f32 = 440.0;
+/// Height of the file list under Hunks at T.
+const FILES_HEIGHT: f32 = 200.0;
 
 type SyntaxSpans = (Vec<Vec<Span>>, Vec<Vec<Span>>);
 
@@ -821,6 +824,7 @@ impl Review {
             timeline_task: None,
             timeline_generation: 0,
             timeline_failed: false,
+            files_folded: false,
             pending_version: None,
             version_task: None,
             version_error: None,
@@ -1644,9 +1648,6 @@ impl Review {
                             .gap(px(space::S2))
                             .child(div().text_size(px(text::SM)).child(self.draft_count()))
                             .child(self.send_button(cx))
-                            .children(
-                                (!self.in_comment_section()).then(|| self.compare_control(cx)),
-                            )
                             .children((!self.in_comment_section()).then(|| {
                                 SegmentedControl::new(
                                     "diff-mode",
@@ -1689,14 +1690,48 @@ impl Review {
                     .text_size(px(text::MONO_MIN))
                     .text_color(hsla(p.muted))
                     .child(format!(
-                        "{}/{} · {} → {} · {}",
-                        self.pr.owner,
-                        self.pr.repo,
-                        info.head_ref_name,
-                        info.base_ref_name,
-                        versions::short_sha(ready.opened.shown_head())
+                        "{}/{} · {} → {}",
+                        self.pr.owner, self.pr.repo, info.head_ref_name, info.base_ref_name,
                     )),
             )
+            .child(self.viewing_line(ready, cx))
+            .children(self.compare_bar(ready, cx))
+            .into_any_element()
+    }
+
+    /// `Viewing <sha>` under the title, with how many hunks are viewed at that version and
+    /// how many threads are resolved.
+    fn viewing_line(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
+        let p = cx.palette();
+        let total = ready.total();
+        div()
+            .id("viewing-line")
+            .debug_selector(|| "viewing-line".into())
+            .flex()
+            .overflow_hidden()
+            .items_center()
+            .gap(px(space::S2))
+            .text_size(px(text::SM))
+            .text_color(hsla(p.muted))
+            .child(t("review.version_viewing"))
+            .child(
+                div()
+                    .px(px(space::S2))
+                    .rounded(px(radius::SM))
+                    .border_1()
+                    .border_color(hsla(p.accent))
+                    .bg(hsla(p.accent_soft))
+                    .text_color(hsla(p.text))
+                    .font(mono(weight::REGULAR))
+                    .text_size(px(text::MONO_MIN))
+                    .child(versions::short_sha(ready.opened.shown_head()).to_owned()),
+            )
+            .children(ready.opened.is_head().then(|| t("review.viewing_head")))
+            .child(t_args(
+                "review.viewed_here",
+                &[("viewed", &total.viewed), ("total", &total.total)],
+            ))
+            .children(self.comment_progress())
             .into_any_element()
     }
 
@@ -1746,6 +1781,8 @@ impl Review {
         let selected = ready
             .active_tab()
             .and_then(|active| order.iter().position(|t| *t == active));
+        let hunks = self.hunks_panel(ready, cx);
+        let has_hunks = hunks.is_some();
         div()
             .flex_none()
             .w(px(LIST_WIDTH))
@@ -1764,30 +1801,56 @@ impl Review {
                     .child("hunk-review"),
             )
             .children(self.timeline_panel(cx))
-            .children(self.hunks_panel(ready, cx))
-            .child(div().flex_1().min_h_0().child(
-                FileList::new("pr-files", rows, selected).on_select(move |i, _, cx| {
-                    view.update(cx, |this, cx| {
-                        if this.generation == generation
-                            && let Some(tab) = order.get(i)
-                        {
-                            this.select_tab(tab.clone(), cx);
-                        }
-                    })
-                }),
-            ))
+            .children(hunks)
             .child(
                 div()
+                    .id("files-toggle")
+                    .debug_selector(|| "files-toggle".into())
                     .flex_none()
-                    .flex()
-                    .flex_col()
+                    .role(gpui::Role::Button)
+                    .cursor_pointer()
                     .px(px(space::S4))
-                    .py(px(space::S3))
-                    .font(mono(weight::REGULAR))
-                    .text_size(px(text::MONO_MIN))
-                    .child(total_label(ready.total()))
-                    .children(self.comment_progress()),
+                    .py(px(space::S2))
+                    .text_size(px(text::SM))
+                    .text_color(hsla(p.muted))
+                    .border_t_1()
+                    .border_color(hsla(p.border))
+                    .child(t_args(
+                        if self.files_folded {
+                            "review.files_closed"
+                        } else {
+                            "review.files_open"
+                        },
+                        &[("count", &(files.len() + ready.outside.len()))],
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.files_folded = !this.files_folded;
+                        cx.notify();
+                    })),
             )
+            .children((!self.files_folded).then(|| {
+                let list =
+                    div()
+                        .min_h_0()
+                        .child(FileList::new("pr-files", rows, selected).on_select(
+                            move |i, _, cx| {
+                                view.update(cx, |this, cx| {
+                                    if this.generation == generation
+                                        && let Some(tab) = order.get(i)
+                                    {
+                                        this.select_tab(tab.clone(), cx);
+                                    }
+                                })
+                            },
+                        ));
+                // With Hunks at T the list keeps a fixed share; without it, the list fills.
+                if has_hunks {
+                    list.flex_none().h(px(FILES_HEIGHT))
+                } else {
+                    list.flex_1()
+                }
+            }))
+            .children((self.files_folded && !has_hunks).then(|| div().flex_1()))
             .into_any_element()
     }
 
