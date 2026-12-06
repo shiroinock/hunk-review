@@ -1520,6 +1520,12 @@ fn cleanup_removes_only_unlocked_draft_locks_without_drafts() {
     assert!(clean(true, false).is_empty());
     assert!(clean(false, false).is_empty());
     assert_eq!(clean(true, true), [path(1), path(2)]);
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert_eq!(
+        log.matches(hunk_review_core::i18n::t("cleanup.dry_run"))
+            .count(),
+        2
+    );
     assert!(path(1).exists());
     assert_eq!(clean(false, true), [path(1)]);
     assert!(!path(1).exists());

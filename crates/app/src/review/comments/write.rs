@@ -120,14 +120,18 @@ impl Review {
 
     pub(in crate::review) fn load_drafts(&mut self) {
         let writing = &mut self.comments.writing;
-        if let Some(drafts) = &writing.drafts
-            && drafts.owns_lock()
-        {
-            writing.check_loaded_drafts = drafts.has_unconfirmed();
-            return;
+        if let Some(drafts) = &mut writing.drafts {
+            drafts.check_writer_lock();
+            if drafts.owns_lock() {
+                writing.check_loaded_drafts = drafts.has_unconfirmed();
+                return;
+            }
         }
         match Drafts::load(&self.session.dirs, &self.pr) {
-            Ok(drafts) => {
+            Ok(mut drafts) => {
+                if let Some(previous) = &writing.drafts {
+                    drafts.update_writer_from(previous);
+                }
                 writing.check_loaded_drafts = drafts.has_unconfirmed();
                 writing.reconciled_dirty = false;
                 writing.drafts = Some(drafts);
@@ -163,6 +167,9 @@ impl Review {
                 return false;
             }
         };
+        if had_lock_error && writing.notice == Some(("comments.draft_error", None)) {
+            writing.notice = None;
+        }
         if !drafts.owns_lock() {
             self.write_changed(cx);
             return false;
@@ -171,9 +178,6 @@ impl Review {
         if reloaded {
             writing.reconciled_dirty = false;
             writing.check_loaded_drafts = drafts.has_unconfirmed();
-        }
-        if had_lock_error && writing.notice == Some(("comments.draft_error", None)) {
-            writing.notice = None;
         }
         self.write_changed(cx);
         if restored {
@@ -483,6 +487,9 @@ impl Review {
         edit: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
+        if !self.drafts_writable() {
+            return;
+        }
         if self.writes_wait() {
             self.transient_notice("comments.busy", cx);
             return;
@@ -532,6 +539,9 @@ impl Review {
     }
 
     fn save_composer(&mut self, cx: &mut Context<Self>) {
+        if !self.drafts_writable() {
+            return;
+        }
         let writing = &self.comments.writing;
         let (Some(compose), Some(mut drafts)) = (&writing.compose, writing.drafts.clone()) else {
             return;
@@ -559,6 +569,9 @@ impl Review {
     }
 
     pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.drafts_writable() {
+            return;
+        }
         let writing = &self.comments.writing;
         if writing.send_task.is_some() {
             self.transient_notice("comments.busy", cx);
@@ -678,7 +691,7 @@ impl Review {
         let compared = self.comment_comparison_hunk(file);
         let raw = &ready.opened.files[file].raw;
         let renamed = raw.has_old() && raw.old_path != raw.path();
-        let enabled = self.comments.writing.drafts.is_some()
+        let enabled = writable
             && !self.gone(ready.opened.shown_head())
             && std::str::from_utf8(raw.path()).is_ok_and(|path| {
                 (0..shown.hunks.len()).any(|hunk| {
@@ -708,6 +721,9 @@ impl Review {
         gutter: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if !self.drafts_writable() {
+            return;
+        }
         let destination = if self.in_comment_section() {
             self.section_line_destination(cx)
         } else {
@@ -885,6 +901,9 @@ impl Review {
     }
 
     fn edit_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.drafts_writable() {
+            return;
+        }
         if self.writes_wait() {
             self.transient_notice("comments.busy", cx);
             return;
@@ -943,7 +962,7 @@ impl Review {
         let id: SharedString = draft.id().to_owned().into();
         let edit_id = id.clone();
         let delete_id = id.clone();
-        let busy = self.comments.writing.send_task.is_some();
+        let busy = self.comments.writing.send_task.is_some() || !self.drafts_writable();
         let unconfirmed = self
             .comments
             .writing
@@ -1008,7 +1027,10 @@ impl Review {
                         .child(
                             Button::new("add-draft", t("comments.add_draft"))
                                 .size(Size::Sm)
-                                .disabled(compose.input.read(cx).text().trim().is_empty())
+                                .disabled(
+                                    !self.drafts_writable()
+                                        || compose.input.read(cx).text().trim().is_empty(),
+                                )
                                 .on_click(cx.listener(|this, _, _, cx| this.save_composer(cx))),
                         )
                         .child(

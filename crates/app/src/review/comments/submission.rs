@@ -190,7 +190,7 @@ impl Review {
         self.comments.threads.is_some()
             && !self.comments.read_failed
             && !self.pending_review()
-            && self.comments.writing.drafts.is_some()
+            && self.drafts_writable()
             && self.comments.writing.send_task.is_none()
             && !self.reloading
             && self.pending_version.is_none()
@@ -316,7 +316,8 @@ impl Review {
     }
 
     fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
-        if self.comments.writing.send_task.is_none()
+        if self.drafts_writable()
+            && self.comments.writing.send_task.is_none()
             && self.begin_drafts_write(cx)
             && let Some(drafts) = &self.comments.writing.drafts
             && drafts.review_is_unconfirmed()
@@ -555,11 +556,30 @@ impl Review {
                 .bg(hsla(p.warning_soft))
                 .text_color(hsla(p.warning))
                 .children(pending.then(|| t("comments.pending")))
-                .children(
-                    lock_notice.map(|(id, key)| {
-                        div().id(id).debug_selector(move || id.into()).child(t(key))
-                    }),
-                )
+                .children(lock_notice.map(|(id, key)| {
+                    div()
+                        .id(id)
+                        .debug_selector(move || id.into())
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2))
+                        .child(t(key))
+                        .child(
+                            div()
+                                .id("retry-draft-lock-control")
+                                .debug_selector(|| "retry-draft-lock-control".into())
+                                .child(
+                                    Button::new("retry-draft-lock", t("comments.drafts_retry"))
+                                        .size(Size::Sm)
+                                        .disabled(self.writes_wait())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if !this.drafts_writable() && !this.writes_wait() {
+                                                this.begin_drafts_write(cx);
+                                            }
+                                        })),
+                                ),
+                        )
+                }))
                 .children(unconfirmed_save_failed.then(|| t("comments.draft_error")))
                 .children(hint.map(t))
                 .children(notice.map(|notice| {
@@ -711,7 +731,7 @@ impl Review {
                                                 t("comments.delete"),
                                             )
                                             .size(Size::Sm)
-                                            .disabled(busy)
+                                            .disabled(busy || !self.drafts_writable())
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.clear_unconfirmed_review(cx)

@@ -267,21 +267,29 @@ fn try_draft_lock(path: &Path) -> Result<LockAttempt> {
             result => result,
         };
         match open {
-            Ok(file) => match file.try_lock() {
-                Ok(()) => {
-                    let lock = DraftLock(file);
-                    if lock_matches(&lock.0, path)? {
-                        return Ok(LockAttempt::Held(Arc::new(lock)));
-                    }
+            Ok(file) => {
+                if let Some(attempt) = try_opened_draft_lock(file, path)? {
+                    return Ok(attempt);
                 }
-                Err(TryLockError::WouldBlock) => return Ok(LockAttempt::Busy),
-                Err(TryLockError::Error(error)) => return Err(error.into()),
-            },
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
     Err(std::io::Error::other(t("drafts.lock_changed")).into())
+}
+
+fn try_opened_draft_lock(file: File, path: &Path) -> Result<Option<LockAttempt>> {
+    match file.try_lock() {
+        Ok(()) => {
+            let lock = DraftLock(file);
+            Ok(lock_matches(&lock.0, path)?.then(|| LockAttempt::Held(Arc::new(lock))))
+        }
+        Err(TryLockError::WouldBlock) => {
+            Ok(lock_matches(&file, path)?.then_some(LockAttempt::Busy))
+        }
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 fn draft_bytes(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -358,9 +366,20 @@ impl Drafts {
     }
 
     pub fn owns_lock(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    fn writer_lock_matches(&self) -> bool {
         self.lock.as_ref().is_some_and(|lock| {
             lock_matches(&lock.0, &self.path.with_extension("json.lock")).unwrap_or(false)
         })
+    }
+
+    pub fn check_writer_lock(&mut self) {
+        if self.owns_lock() && !self.writer_lock_matches() {
+            self.lock = None;
+            self.lock_error = Some(Arc::new(anyhow::anyhow!(t("drafts.lock_changed"))));
+        }
     }
 
     /// Try to acquire the writer lock. Returns whether the document was reloaded.
@@ -374,10 +393,10 @@ impl Drafts {
     }
 
     fn acquire_writer(&mut self, refresh: bool) -> Result<bool> {
-        if self.owns_lock() {
+        if self.writer_lock_matches() {
             return Ok(false);
         }
-        let replaced = self.lock.take().is_some() || self.lock_error.is_some();
+        let replaced = self.lock.take().is_some();
         self.may_claim = false;
         self.lock_error = None;
         let path = self.path.with_extension("json.lock");
@@ -793,7 +812,10 @@ impl Drafts {
             self.snapshot = Some(bytes);
             Ok(())
         };
-        write().with_context(|| t_args("drafts.save", &[("path", &self.path.display())]))
+        let result =
+            write().with_context(|| t_args("drafts.save", &[("path", &self.path.display())]));
+        self.check_writer_lock();
+        result
     }
 }
 
@@ -807,6 +829,28 @@ fn normalized_body(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_busy_lock_on_a_replaced_inode_requires_reopening() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("draft.lock");
+        let file = lock_file(&path, true).unwrap();
+        file.try_lock().unwrap();
+        let _writer = DraftLock(file);
+        let open = lock_file(&path, false).unwrap();
+        assert!(matches!(
+            try_opened_draft_lock(open, &path).unwrap(),
+            Some(LockAttempt::Busy)
+        ));
+        let stale = lock_file(&path, false).unwrap();
+        fs::remove_file(&path).unwrap();
+        drop(lock_file(&path, true).unwrap());
+        assert!(try_opened_draft_lock(stale, &path).unwrap().is_none());
+        assert!(matches!(
+            try_draft_lock(&path).unwrap(),
+            LockAttempt::Held(_)
+        ));
+    }
 
     #[test]
     fn last_writer_releases_the_lock_even_with_an_inherited_descriptor() {

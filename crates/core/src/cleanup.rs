@@ -473,6 +473,9 @@ pub fn run(
     options: RunOptions,
     mut report: impl FnMut(&Path, &str),
 ) -> Result<()> {
+    if options.dry_run {
+        runner.warn(t("cleanup.dry_run"));
+    }
     let root = dirs.worktrees();
     let root = if real_directory(&root)? {
         root.canonicalize()?

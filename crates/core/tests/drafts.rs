@@ -193,7 +193,7 @@ fn a_lock_open_error_still_loads_readable_drafts() {
     drop(writer);
     let lock = dirs.state.join("drafts/github.com/o/r/pr-58.json.lock");
     fs::remove_file(&lock).unwrap();
-    fs::create_dir(lock).unwrap();
+    fs::create_dir(&lock).unwrap();
     let mut reader = Drafts::load(&dirs, &pr).unwrap();
     assert_eq!(reader.review_body(), Some("saved"));
     assert!(reader.writable());
@@ -202,6 +202,12 @@ fn a_lock_open_error_still_loads_readable_drafts() {
     assert!(!reader.writable());
     assert!(reader.lock_error().is_some());
     assert!(reader.save().is_err());
+    fs::remove_dir(lock).unwrap();
+    let mut writer = Drafts::load(&dirs, &pr).unwrap();
+    writer.begin_write().unwrap();
+    assert!(!reader.begin_write().unwrap());
+    assert!(!reader.writable());
+    assert!(reader.lock_error().is_none());
 }
 
 #[test]
@@ -212,7 +218,7 @@ fn a_replaced_writer_lock_does_not_let_a_stale_window_save() {
     first.save().unwrap();
     let path = dirs.state.join("drafts/github.com/o/r/pr-58.json.lock");
     fs::remove_file(path).unwrap();
-    assert!(!first.owns_lock());
+    assert!(first.owns_lock());
 
     let mut next = Drafts::load(&dirs, &pr).unwrap();
     next.set_review_body("next");

@@ -900,10 +900,43 @@ fn a_second_draft_window_is_read_only_until_it_retries_the_lock(cx: &mut TestApp
     assert!(cx.debug_bounds("drafts-locked").is_some());
     assert!(cx.debug_bounds("draft-panel").is_some());
     assert!(cx.debug_bounds("comment-reply-control").is_none());
+    click(cx, &review, "retry-draft-lock-control");
+    assert!(cx.debug_bounds("drafts-locked").is_some());
 
     drop(first);
     cx.update(|_, cx| {
         review.update(cx, |review, cx| {
+            review.load_drafts();
+            assert!(!review.drafts_writable());
+            assert!(!review.send_available());
+            review.start_line_comment(Some(0), cx);
+            review.start_reply("visible", cx);
+            review.delete_draft(&id, cx);
+            assert_eq!(review.drafts().count(), 1);
+            assert!(review.comments.writing.compose.is_none());
+        });
+    });
+    draw(cx);
+    assert_eq!(
+        cx.update(|_, cx| review
+            .read(cx)
+            .shown()
+            .unwrap()
+            .blocks()
+            .borrow()
+            .comment_gutter),
+        Some(false)
+    );
+    cx.simulate_keystrokes("a");
+    click(cx, &review, "send-review-control");
+    cx.update(|_, cx| {
+        let writing = &review.read(cx).comments.writing;
+        assert!(writing.send.is_none() && writing.compose.is_none());
+    });
+    click(cx, &review, "retry-draft-lock-control");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            assert!(review.drafts_writable());
             assert!(review.send_available());
             review.start_line_comment(Some(0), cx);
             assert!(review.comments.writing.compose.is_some());
@@ -926,7 +959,7 @@ fn a_draft_lock_open_error_uses_the_draft_error_notice(cx: &mut TestAppContext) 
         pr.host, pr.owner, pr.repo, pr.number,
     ));
     fs::create_dir_all(lock.parent().unwrap()).unwrap();
-    fs::create_dir(lock).unwrap();
+    fs::create_dir(&lock).unwrap();
     let (review, cx) = writing_window(cx, &fixture);
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("drafts-lock-error").is_none());
@@ -936,6 +969,18 @@ fn a_draft_lock_open_error_uses_the_draft_error_notice(cx: &mut TestAppContext) 
     draw(cx);
     assert!(cx.debug_bounds("drafts-lock-error").is_some());
     assert!(cx.debug_bounds("drafts-locked").is_none());
+    fs::remove_dir(lock).unwrap();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.load_drafts();
+            assert!(!review.send_available());
+            cx.notify();
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("drafts-lock-error").is_some());
+    click(cx, &review, "retry-draft-lock-control");
+    assert!(cx.debug_bounds("drafts-lock-error").is_none());
     assert!(cx.update(|_, cx| review.read(cx).send_available()));
 }
 
