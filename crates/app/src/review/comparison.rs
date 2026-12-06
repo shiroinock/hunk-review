@@ -99,9 +99,18 @@ impl Review {
     }
 
     /// The PR file and hunk the diff is on, for the Hunks at T list.
+    /// While the comparison is held (a comment input is open), its hunk, not the caret's.
     pub(super) fn selected_hunk_position(&self, cx: &App) -> Option<(usize, usize)> {
-        self.comparison_selection(cx)
-            .map(|selection| (selection.file, selection.hunk))
+        let held = self.comparison.request.as_ref().filter(|request| {
+            request.at.generation == self.generation
+                && request.at.view_generation == self.view_generation
+                && self.writing_is_open()
+        });
+        held.map(|request| (request.at.file, request.at.hunk))
+            .or_else(|| {
+                self.comparison_selection(cx)
+                    .map(|selection| (selection.file, selection.hunk))
+            })
     }
 
     pub(super) fn comment_comparison(&self) -> Option<(usize, &str)> {

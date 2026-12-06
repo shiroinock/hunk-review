@@ -22,6 +22,8 @@ const COMMIT_WIDTH: f32 = 152.0;
 /// Width of the axis column. The line runs through its middle.
 const AXIS_WIDTH: f32 = 72.0;
 const LINE_WIDTH: f32 = 2.0;
+/// The least height the timeline keeps when the left column is short.
+const TIMELINE_MIN_HEIGHT: f32 = 120.0;
 
 /// One row of the three column grid. The axis line is drawn first so the marker paints over it.
 fn grid_row(
@@ -469,14 +471,19 @@ impl Review {
             rows.extend(comment_rows(&row, after_all, cx));
         }
         Some(
+            // In a short window the timeline gives up height (down to a few rows) before
+            // Hunks at T does.
             div()
-                .flex_none()
+                .flex()
+                .flex_col()
+                .min_h(px(TIMELINE_MIN_HEIGHT))
                 .border_b_1()
                 .border_color(hsla(p.border))
                 .child(header)
                 .child(
                     div()
                         .id("timeline-rows")
+                        .min_h_0()
                         .max_h(px(320.0))
                         .overflow_y_scroll()
                         .px(px(space::S4))

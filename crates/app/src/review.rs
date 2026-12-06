@@ -1845,7 +1845,7 @@ impl Review {
                         ));
                 // With Hunks at T the list keeps a fixed share; without it, the list fills.
                 if has_hunks {
-                    list.flex_none().h(px(FILES_HEIGHT))
+                    list.flex_1().max_h(px(FILES_HEIGHT))
                 } else {
                     list.flex_1()
                 }

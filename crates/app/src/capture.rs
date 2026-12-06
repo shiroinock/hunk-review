@@ -244,6 +244,9 @@ pub fn run(
             let result = match opened {
                 Ok(()) => {
                     wait_for_view(cx, |review| review.capture_thread_ready() != Some(false)).await;
+                    // A thread opened in a diff may start loading the file's comparison; the
+                    // Compare from bar names that version, so wait for the diff under it too.
+                    wait_for_view(cx, Review::capture_file_settled).await;
                     cx.update(|cx| {
                         handle
                             .entity(cx)
