@@ -51,16 +51,14 @@ pub enum Blocked {
     PendingReview,
     HeadMoved,
     /// Request changes without a summary; GitHub rejects it with a 422 after
-    /// earlier comment reviews were already posted.
+    /// earlier comment reviews were already posted. Only `send` reports it, so
+    /// planning (the panel's counts) still works while the summary is empty.
     EmptySummary,
 }
 
 fn check(preflight: &Preflight, selection: &SendSelection<'_>) -> Result<(), Blocked> {
     if preflight.pending_review {
         Err(Blocked::PendingReview)
-    } else if selection.event == ReviewEvent::RequestChanges && selection.summary.trim().is_empty()
-    {
-        Err(Blocked::EmptySummary)
     } else if selection.event != ReviewEvent::Comment && preflight.head != selection.loaded_head {
         Err(Blocked::HeadMoved)
     } else {
@@ -224,6 +222,9 @@ fn execute(
             // A failed lookup says nothing about the history; do not claim a push.
             Err(error) => return Err(other(error)),
         }
+    }
+    if selection.event == ReviewEvent::RequestChanges && selection.summary.trim().is_empty() {
+        return Err(Stopped::Blocked(Blocked::EmptySummary));
     }
     retain_versions(
         plan.steps.iter().filter_map(|step| match step {

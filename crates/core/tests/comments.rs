@@ -828,10 +828,7 @@ fn plans_replies_then_oldest_reviews_and_places_summary_last() {
             .all(|step| matches!(step, Step::Reply { .. }))
     );
     selection.event = ReviewEvent::RequestChanges;
-    assert_eq!(
-        plan_send(&drafts, &selection, &preflight),
-        Err(Blocked::EmptySummary)
-    );
+    assert!(plan_send(&drafts, &selection, &preflight).is_ok());
     selection.summary = "summary";
     let plan = plan_send(&drafts, &selection, &preflight).unwrap();
     assert!(matches!(plan.steps.last(), Some(Step::Review {
