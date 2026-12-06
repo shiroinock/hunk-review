@@ -59,7 +59,6 @@
   "comments.invalid_blobs": "コメントの blob を調べる応答が不正",
   "comments.invalid_commit": "書いた版のコミットが不正",
   "comments.invalid_cursor": "コメントのページ位置が不正",
-  "comments.invalid_etag": "GitHub の ETag が不正",
   "comments.invalid_history": "コメントの履歴を読む応答が不正",
   "comments.invalid_reply": "GitHub のコメントの応答が不正",
   "comments.invalid_rest_reply": "GitHub REST の応答が不正",

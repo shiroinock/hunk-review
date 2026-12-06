@@ -130,8 +130,8 @@ pub struct Preflight {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Etags {
     pub head: Option<String>,
-    /// Number of previously nonempty pages. `None` bootstraps by reading through the first
-    /// empty page. Keep the count when clearing comment validators to force a GraphQL read.
+    /// Number of previously nonempty pages. `None` bootstraps through the first short page,
+    /// up to the REST page limit. Keep the count when clearing comment validators.
     pub known_comment_pages: Option<usize>,
     /// Validators by one-based page number, including the probe page when available.
     pub comment_pages: BTreeMap<usize, String>,
@@ -151,7 +151,8 @@ pub enum HeadCheck {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommentsCheck {
-    /// All requested pages, including the terminal probe. The caller owns validator adoption.
+    /// Pages requested through the first short response, the probe, or the page limit.
+    /// The caller owns validator adoption.
     pub pages: Vec<CommentPageCheck>,
     /// Whether this poll calls for a GraphQL read.
     pub needs_threads: bool,
@@ -579,37 +580,43 @@ impl GhSink<'_> {
         let mut pages = Vec::new();
         let known = etags.known_comment_pages;
         let mut needs_threads = known.is_none() || etags.comment_pages.is_empty();
-        for number in 1.. {
+        for number in 1..=MAX_COMMENT_PAGES {
             let endpoint = format!(
-                "repos/{}/{}/pulls/{}/comments?per_page=100&page={number}",
+                "repos/{}/{}/pulls/{}/comments?per_page={COMMENTS_PER_PAGE}&page={number}",
                 pr.owner, pr.repo, pr.number
             );
             let cached = known.and_then(|_| etags.comment_pages.get(&number));
             let was_known = known.is_some_and(|count| number <= count);
-            let page = match self.get(pr, &endpoint, cached.map(String::as_str))? {
-                ConditionalGet::NotModified => CommentPageCheck {
-                    number,
-                    etag: cached.cloned(),
-                    has_comments: was_known,
-                    not_modified: true,
-                },
-                ConditionalGet::Updated { body, etag } => {
-                    let has_comments = !body
-                        .as_array()
-                        .context(t("comments.invalid_rest_reply"))?
-                        .is_empty();
-                    needs_threads |= was_known || has_comments;
+            let (page, short) = match self.get(pr, &endpoint, cached.map(String::as_str))? {
+                ConditionalGet::NotModified => (
                     CommentPageCheck {
                         number,
-                        etag,
-                        has_comments,
-                        not_modified: false,
-                    }
+                        etag: cached.cloned(),
+                        has_comments: was_known,
+                        not_modified: true,
+                    },
+                    false,
+                ),
+                ConditionalGet::Updated { body, etag } => {
+                    let len = body
+                        .as_array()
+                        .context(t("comments.invalid_rest_reply"))?
+                        .len();
+                    let has_comments = len > 0;
+                    needs_threads |= was_known || has_comments;
+                    (
+                        CommentPageCheck {
+                            number,
+                            etag,
+                            has_comments,
+                            not_modified: false,
+                        },
+                        len < COMMENTS_PER_PAGE,
+                    )
                 }
             };
-            let done = known.map_or(!page.has_comments, |_| !was_known);
             pages.push(page);
-            if done {
+            if short || (known.is_some() && !was_known) {
                 break;
             }
         }
@@ -665,10 +672,9 @@ impl GhSink<'_> {
             }
             if let Some((name, value)) = line.split_once(':')
                 && name.eq_ignore_ascii_case("etag")
+                && !value.trim().is_empty()
             {
-                let value = value.trim();
-                ensure!(!value.is_empty(), t("comments.invalid_etag"));
-                etag = Some(value.to_owned());
+                etag = Some(value.trim().to_owned());
             }
         }
         anyhow::bail!(t("comments.invalid_rest_reply"))
@@ -709,6 +715,8 @@ impl GhSink<'_> {
 
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 const REST_TIMEOUT: Duration = Duration::from_secs(15);
+const COMMENTS_PER_PAGE: usize = 100;
+const MAX_COMMENT_PAGES: usize = 100;
 
 enum ConditionalGet {
     NotModified,
@@ -1030,7 +1038,11 @@ pub fn compare_threads(before: &Threads, after: &Threads) -> ThreadChanges {
                     || old.minimized != comment.minimized
                     || old.minimized_reason != comment.minimized_reason;
             }
-            None if !is_truncated(thread, &old_threads) => changes.new_comments += 1,
+            None if (before.complete || old_threads.contains_key(thread.id.as_str()))
+                && !is_truncated(thread, &old_threads) =>
+            {
+                changes.new_comments += 1;
+            }
             None => {}
         }
     }

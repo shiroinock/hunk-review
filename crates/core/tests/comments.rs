@@ -369,7 +369,6 @@ fn gh_checks_head_and_each_comment_page_with_its_own_etag() {
         "",
     );
     fake.raw_response(8, 0, "HTTP/2.0 200 OK\nEtag: \"shrank\"\n\n[]", "");
-    fake.raw_response(9, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
 
     let sink = fake.sink();
     let mut etags = Etags {
@@ -414,17 +413,54 @@ fn gh_checks_head_and_each_comment_page_with_its_own_etag() {
     );
     let shrank = shrank.comments.unwrap();
     assert!(shrank.needs_threads && !shrank.pages[0].has_comments);
-    assert!(shrank.pages[1].not_modified && !shrank.pages[1].has_comments);
-    assert_eq!(fake.get("count"), "9\n");
+    assert_eq!(shrank.pages.len(), 1);
+    assert_eq!(fake.get("count"), "8\n");
+}
+
+#[test]
+fn gh_preserves_comment_pages_when_an_etag_is_blank() {
+    let fake = FakeGh::new();
+    fake.raw_response(1, 1, "HTTP/2.0 304\n\n", "gh: HTTP 304");
+    let full_page = json!(vec![json!({}); 100]);
+    fake.raw_response(
+        2,
+        0,
+        &format!("HTTP/2.0 200 OK\r\nETag: \t\r\n\r\n{full_page}"),
+        "",
+    );
+    fake.raw_response(3, 0, "HTTP/2.0 200 OK\nETag: \"next\"\n\n[{}]", "");
+    let etags = Etags {
+        head: Some("\"head\"".into()),
+        known_comment_pages: Some(1),
+        comment_pages: [(1, "\"previous\"".into())].into(),
+    };
+    let check = fake.sink().changed(&pr(), &etags);
+    assert_eq!(check.head.unwrap(), HeadCheck::NotModified);
+    let pages = check.comments.unwrap().pages;
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages[0].etag, None);
+    assert!(pages[0].has_comments && !pages[0].not_modified);
+    assert_eq!(pages[1].etag.as_deref(), Some("\"next\""));
 }
 
 #[test]
 fn gh_bootstraps_and_rechecks_comment_pages_after_clearing_etags() {
     let fake = FakeGh::new();
     fake.raw_response(1, 1, "HTTP/2.0 503\n\n", "gh: HTTP 304");
-    fake.raw_response(2, 0, "HTTP/2.0 200 OK\nETag: \"first\"\n\n[{}]", "");
-    fake.raw_response(3, 0, "HTTP/2.0 200 OK\nETag: \"second\"\n\n[{}]", "");
-    fake.raw_response(4, 0, "HTTP/2.0 200 OK\nETag: \"empty\"\n\n[]", "");
+    let full_page = json!(vec![json!({}); 100]);
+    fake.raw_response(
+        2,
+        0,
+        &format!("HTTP/2.0 200 OK\nETag: \"first\"\n\n{full_page}"),
+        "",
+    );
+    fake.raw_response(
+        3,
+        0,
+        &format!("HTTP/2.0 200 OK\nETag: \"second\"\n\n{full_page}"),
+        "",
+    );
+    fake.raw_response(4, 0, "HTTP/2.0 200 OK\nETag: \"short\"\n\n[{}]", "");
     let head_reply = format!("HTTP/2.0 200 OK\n\n{{\"head\":{{\"sha\":\"{HEAD}\"}}}}");
     fake.raw_response(5, 0, &head_reply, "");
     fake.raw_response(6, 0, "HTTP/2.0 200 OK\n\n[]", "");
@@ -443,7 +479,7 @@ fn gh_bootstraps_and_rechecks_comment_pages_after_clearing_etags() {
             .iter()
             .map(|page| (page.number, page.has_comments))
             .collect::<Vec<_>>(),
-        [(1, true), (2, true), (3, false)]
+        [(1, true), (2, true), (3, true)]
     );
     for number in 1..=3 {
         let args = fake.get(&format!("{}.args", number + 1));
@@ -474,6 +510,62 @@ fn gh_bootstraps_and_rechecks_comment_pages_after_clearing_etags() {
         "api\n--hostname\nexample.test\n-i\nrepos/owner/repo/pulls/24\n"
     );
     assert_eq!(fake.get("count"), "9\n");
+}
+
+#[test]
+fn gh_caps_full_comment_pages_and_returns_the_pages_it_read() {
+    let fake = FakeGh::new();
+    fake.raw_response(
+        1,
+        0,
+        &format!("HTTP/2.0 200 OK\n\n{{\"head\":{{\"sha\":\"{HEAD}\"}}}}"),
+        "",
+    );
+    let full_page = json!(vec![json!({}); 100]);
+    let reply = format!("HTTP/2.0 200 OK\nETag: \"full\"\n\n{full_page}");
+    for at in 2..=101 {
+        fake.raw_response(at, 0, &reply, "");
+    }
+    let check = fake.sink().changed(&pr(), &Etags::default());
+    let comments = check.comments.unwrap();
+    assert!(comments.needs_threads);
+    assert_eq!(comments.pages.len(), 100);
+    assert!(comments.pages.iter().all(|page| page.has_comments));
+    assert_eq!(comments.pages[99].number, 100);
+    assert_eq!(comments.pages[99].etag.as_deref(), Some("\"full\""));
+    assert_eq!(fake.get("count"), "101\n");
+    assert!(
+        fake.get("101.args")
+            .ends_with("comments?per_page=100&page=100\n")
+    );
+}
+
+#[test]
+fn comparison_ignores_restored_threads_after_an_incomplete_read() {
+    let known = wire_comment(HEAD, 1, Value::Null, Value::Null);
+    let restored = wire_comment(HEAD, 2, Value::Null, Value::Null);
+    let mut known_thread = wire_thread("KNOWN", "LINE", json!(1), &[known]);
+    let restored_thread = wire_thread("RESTORED", "LINE", json!(2), &[restored]);
+    let before = response(&[known_thread.clone(), Value::Null], None);
+    let before = parse_page(before.to_string().as_bytes()).unwrap().threads;
+    assert!(!before.complete);
+
+    let after = response(&[known_thread.clone(), restored_thread.clone()], None);
+    let after = parse_page(after.to_string().as_bytes()).unwrap().threads;
+    assert_eq!(compare_threads(&before, &after), ThreadChanges::default());
+
+    known_thread["comments"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(wire_comment(
+            HEAD,
+            3,
+            Value::Null,
+            json!({"fullDatabaseId":"1"}),
+        ));
+    let after = response(&[known_thread, restored_thread], None);
+    let after = parse_page(after.to_string().as_bytes()).unwrap().threads;
+    assert_eq!(compare_threads(&before, &after).new_comments, 1);
 }
 
 #[test]

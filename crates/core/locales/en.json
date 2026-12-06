@@ -60,7 +60,6 @@
   "comments.invalid_blobs": "Unexpected reply while looking up comment blobs",
   "comments.invalid_commit": "Invalid comment version",
   "comments.invalid_cursor": "Invalid comment page cursor",
-  "comments.invalid_etag": "Invalid GitHub ETag",
   "comments.invalid_history": "Unexpected reply while reading comment history",
   "comments.invalid_reply": "Invalid GitHub comment reply",
   "comments.invalid_rest_reply": "Invalid GitHub REST response",
