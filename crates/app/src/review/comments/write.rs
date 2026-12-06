@@ -118,7 +118,7 @@ impl Review {
         if writing
             .notice
             .as_ref()
-            .is_none_or(|notice| matches!(notice.0, "comments.busy" | "comments.head_moved"))
+            .is_none_or(|notice| matches!(notice.0, "comments.busy" | "comments.send_stale"))
         {
             writing.notice = Some((key, None));
             self.write_changed(cx);

@@ -307,7 +307,11 @@ impl Review {
     }
 
     fn submit_review(&mut self, cx: &mut Context<Self>) {
-        if !self.send_available() || self.comments.writing.discard.is_some() {
+        if !self.send_available() {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        if self.comments.writing.discard.is_some() {
             return;
         }
         let Some((count, _)) = self.sendable(cx) else {
@@ -332,13 +336,8 @@ impl Review {
             .clone()
             .filter(|head| head.info.head_ref_oid == scope.head)
         else {
-            // No head yet means it is still loading; a different head means a push.
-            let key = if self.head.is_some() {
-                "comments.head_moved"
-            } else {
-                "comments.busy"
-            };
-            self.transient_notice(key, cx);
+            // The open Send was built for another head; opening it again rebuilds it.
+            self.transient_notice("comments.send_stale", cx);
             return;
         };
         let scope = SendScope {
