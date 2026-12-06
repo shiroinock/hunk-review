@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use gpui::prelude::FluentBuilder;
 use gpui::{
     AnyElement, App, Context, InteractiveElement, IntoElement, ParentElement,
     StatefulInteractiveElement, Styled, Task, div, px,
 };
 use hunk_review_core::catchup::{self, HunkState};
-use hunk_review_core::i18n::{t, t_args};
+use hunk_review_core::i18n::{t, t_args, t_plural};
 use hunk_review_core::proc::redact;
 use hunk_review_core::session::{FileView, Opened};
 use hunk_review_core::timeline::{Timeline, TimelineEntry};
@@ -19,6 +20,9 @@ use super::keys::Direction;
 use super::{FileCatchup, FileState, Ready, Review, State};
 use crate::lsp_worker::Request;
 use crate::review_progress::{FileProgress, pending_order, restore_tabs};
+
+/// Width of the state badge on the left of each Hunks at T row, the same for every row.
+const BADGE_WIDTH: f32 = 88.0;
 
 pub(super) fn short_sha(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
@@ -490,6 +494,7 @@ impl Review {
         let mut never: Vec<gpui::AnyElement> = Vec::new();
         let mut notes: Vec<gpui::AnyElement> = Vec::new();
         let mut viewed = 0;
+        let selected = self.selected_hunk_position(cx);
         for (marks, (file, change)) in marks.into_iter().flat_map(|marks| {
             ready
                 .opened
@@ -510,7 +515,7 @@ impl Review {
                         .py(px(space::S1))
                         .child(
                             div()
-                                .w(px(72.0))
+                                .w(px(BADGE_WIDTH))
                                 .flex_none()
                                 .child(Badge::new(t("review.hunk_note"))),
                         )
@@ -558,6 +563,16 @@ impl Review {
                         Some(t(note.message_key()).into()),
                     ),
                 };
+                let current = selected == Some((file, hunk));
+                let end = span.new_start + span.new_len.saturating_sub(1);
+                let range = if span.new_len > 1 {
+                    t_args(
+                        "review.hunk_range",
+                        &[("start", &span.new_start), ("end", &end)],
+                    )
+                } else {
+                    t_args("review.hunk_line", &[("line", &span.new_start)])
+                };
                 rows.push(
                     div()
                         .id(gpui::SharedString::from(format!(
@@ -572,15 +587,32 @@ impl Review {
                         .px(px(space::S4))
                         .py(px(space::S1))
                         .hover(move |row| row.bg(hsla(palette.frame_hover)))
-                        .child(div().w(px(72.0)).flex_none().child(Badge::new(t(badge))))
+                        .when(current, |row| {
+                            row.bg(hsla(palette.selected))
+                                .border_l_2()
+                                .border_color(hsla(palette.accent))
+                        })
+                        .child(
+                            div()
+                                .w(px(BADGE_WIDTH))
+                                .flex_none()
+                                .child(Badge::new(t(badge))),
+                        )
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .child(
                                     div()
-                                        .truncate()
-                                        .child(format!("{}:{}", path, span.new_start)),
+                                        .flex()
+                                        .gap(px(space::S2))
+                                        .child(div().min_w_0().truncate().child(path.clone()))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_color(hsla(palette.muted))
+                                                .child(range),
+                                        ),
                                 )
                                 .children(detail.map(|detail| {
                                     div().text_color(hsla(palette.muted)).child(detail)
@@ -613,8 +645,6 @@ impl Review {
         Some(
             div()
                 .flex_none()
-                .border_b_1()
-                .border_color(hsla(palette.border))
                 .text_size(px(text::SM))
                 .children(marks.map(|_| {
                     div()
@@ -629,19 +659,22 @@ impl Review {
                             "review.hunks_at",
                             &[("sha", &short_sha(ready.opened.shown_head()))],
                         ))
-                        .child(Badge::new(t_args(
-                            "review.hunks_viewed",
-                            &[("count", &viewed)],
-                        )))
                 }))
                 .child(
                     div()
                         .id(("catchup-rows", generation as usize))
-                        .max_h(px(145.0))
-                        .overflow_y_scroll()
                         .children(group("catchup-changed", "review.hunks_changed", changed))
                         .children(group("catchup-never", "review.hunks_never", never))
                         .children(group("catchup-notes", "review.hunks_notes", notes))
+                        .children(marks.filter(|_| viewed > 0).map(|_| {
+                            div()
+                                .id("catchup-viewed-hidden")
+                                .debug_selector(|| "catchup-viewed-hidden".into())
+                                .px(px(space::S4))
+                                .py(px(space::S1))
+                                .text_color(hsla(palette.muted))
+                                .child(t_plural("review.hunks_viewed_hidden", viewed as u64, &[]))
+                        }))
                         .children(threads),
                 )
                 .into_any_element(),

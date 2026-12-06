@@ -19,7 +19,10 @@ use lievre_gpui::ui::segmented::SegmentedControl;
 use lievre_gpui::ui::{ActiveTheme, hsla, mono};
 
 use super::versions::short_sha;
-use super::{DiffView, FileState, Review, State, SyntaxSpans, TabId};
+use super::{DiffView, FileState, Ready, Review, State, SyntaxSpans, TabId};
+
+/// Height of the Compare from bar, kept when the bar is empty.
+const COMPARE_BAR_HEIGHT: f32 = 40.0;
 
 pub struct NormalDiff {
     pub(super) diff: FileDiff,
@@ -95,6 +98,32 @@ impl Review {
             .map(|selection| selection.hunk)
     }
 
+    /// The PR file and hunk the diff is on, for the Hunks at T list.
+    /// The hunk the caret is in, or the one before it between hunks; none above the first hunk
+    /// (the same hunk comments use). While a comment input is open the comparison is held, so
+    /// only its hunk (if any) is the current one.
+    pub(super) fn selected_hunk_position(&self, cx: &App) -> Option<(usize, usize)> {
+        if self.writing_is_open() {
+            return self
+                .comparison
+                .request
+                .as_ref()
+                .filter(|request| {
+                    request.at.generation == self.generation
+                        && request.at.view_generation == self.view_generation
+                })
+                .map(|request| (request.at.file, request.at.hunk));
+        }
+        let State::Ready(ready) = &self.state else {
+            return None;
+        };
+        let Some(TabId::Pr(file)) = ready.active_tab() else {
+            return None;
+        };
+        self.comment_current_hunk(ready, file, cx)
+            .map(|hunk| (file, hunk))
+    }
+
     pub(super) fn comment_comparison(&self) -> Option<(usize, &str)> {
         let (at, _) = self.comparison.painted.as_ref()?;
         let previous = self.comparison.previous.as_ref()?;
@@ -167,6 +196,87 @@ impl Review {
                         }
                     }),
             )
+    }
+
+    /// The bar under the Viewing line: `Compare from`, the two versions being compared, and
+    /// how to pin. It keeps its height on other tabs and in the comment section, so the header
+    /// does not grow in the frame that scrolls to a hunk.
+    pub(super) fn compare_bar(&self, ready: &Ready, cx: &Context<Self>) -> AnyElement {
+        let bar = div()
+            .id("compare-bar")
+            .flex_none()
+            .h(px(COMPARE_BAR_HEIGHT))
+            .flex()
+            .overflow_hidden()
+            .items_center()
+            .gap(px(space::S3))
+            .px(px(space::S3))
+            .rounded(px(lievre_gpui::tokens::radius::SM))
+            .text_size(px(text::SM));
+        if self.in_comment_section() || !matches!(ready.active_tab(), Some(TabId::Pr(_))) {
+            return bar.into_any_element();
+        }
+        let p = cx.palette();
+        let to = ready.opened.shown_head();
+        // The diff is built from the merge-base of the shown version, not the timeline's.
+        // Last viewed and Pinned name their version only while it is drawn for this file or
+        // being loaded for it; otherwise the diff is the PR diff from the merge-base.
+        let file = match ready.active_tab() {
+            Some(TabId::Pr(file)) => Some(file),
+            _ => None,
+        };
+        let drawn = self
+            .comment_comparison()
+            .filter(|(compared, _)| Some(*compared) == file)
+            .map(|(_, head)| head)
+            .or_else(|| {
+                let request = self.comparison.request.as_ref()?;
+                if Some(request.at.file) != file
+                    || request.at.generation != self.generation
+                    || request.at.view_generation != self.view_generation
+                    || self.comparison.pending.is_none()
+                {
+                    return None;
+                }
+                match &request.source {
+                    Source::Last(sha) | Source::Pinned(sha) => Some(sha.as_str()),
+                    Source::Unavailable => None,
+                }
+            });
+        let from = match &self.compare_from {
+            CompareFrom::Main => ready.opened.merge_base.as_str(),
+            CompareFrom::Pinned(_) | CompareFrom::Last => {
+                drawn.unwrap_or(ready.opened.merge_base.as_str())
+            }
+        };
+        bar.debug_selector(|| "compare-bar".into())
+            .bg(hsla(p.info_soft))
+            .child(self.compare_control(cx))
+            .child(
+                div()
+                    .id("compare-range")
+                    .debug_selector(|| "compare-range".into())
+                    .min_w_0()
+                    .truncate()
+                    .font(mono(weight::REGULAR))
+                    .text_size(px(text::MONO_MIN))
+                    .child(t_args(
+                        "review.compare_range",
+                        &[("from", &short_sha(from)), ("to", &short_sha(to))],
+                    )),
+            )
+            .children(
+                (self.pinned.is_none() && self.timeline_entries().is_some()).then(|| {
+                    div()
+                        .ml_auto()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(text::XS))
+                        .text_color(hsla(p.muted))
+                        .child(t("review.compare_pin_hint"))
+                }),
+            )
+            .into_any_element()
     }
 
     fn set_compare_from(&mut self, mode: CompareFrom, cx: &mut Context<Self>) {

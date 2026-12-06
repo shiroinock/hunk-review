@@ -172,7 +172,7 @@ pub fn run(
                 return Ok(0);
             };
             let current = review.read(cx);
-            if !marks.is_empty()
+            if (!marks.is_empty() || thread.is_some() || compose.is_some())
                 && let State::Failed(error) = &current.state
             {
                 return Err(error.to_string());
@@ -196,6 +196,7 @@ pub fn run(
             eprintln!("{}", t("capture.comments_timeout"));
         }
         let mut comparison_limit = Duration::from_secs(15);
+        let mut warned_timeout = false;
         for i in 0..count {
             cx.update(|cx| {
                 if let Ok(review) = handle.entity(cx) {
@@ -203,9 +204,15 @@ pub fn run(
                 }
             });
             wait(cx).await;
-            // After a comparison timed out once, the later files wait only briefly.
-            if !wait_for_view_within(cx, Review::capture_file_settled, comparison_limit).await {
-                eprintln!("{}", t("capture.comments_timeout"));
+            // After a comparison timed out, the next file waits only briefly; a file
+            // that settles in time restores the full wait. The warning prints once.
+            if wait_for_view_within(cx, Review::capture_file_settled, comparison_limit).await {
+                comparison_limit = Duration::from_secs(15);
+            } else {
+                if !warned_timeout {
+                    eprintln!("{}", t("capture.comparison_timeout"));
+                    warned_timeout = true;
+                }
                 comparison_limit = Duration::from_secs(2);
             }
             cx.update(|cx| shot_both(&format!("{i:02}"), cx));
@@ -237,13 +244,24 @@ pub fn run(
             let result = match opened {
                 Ok(()) => {
                     wait_for_view(cx, |review| review.capture_thread_ready() != Some(false)).await;
+                    // A thread opened in a diff may start loading the file's comparison; the
+                    // Compare from bar names that version, so wait for the diff under it too.
+                    if !wait_for_view_within(
+                        cx,
+                        Review::capture_file_settled,
+                        Duration::from_secs(15),
+                    )
+                    .await
+                    {
+                        eprintln!("{}", t("capture.comparison_timeout"));
+                    }
                     cx.update(|cx| {
                         handle
                             .entity(cx)
                             .ok()
                             .filter(|review| review.read(cx).capture_thread_ready() == Some(true))
                             .ok_or_else(unavailable)
-                            .map(|_| shot_both(&format!("01-thread-{index}"), cx))
+                            .map(|_| shot_both(&format!("thread-{index}"), cx))
                     })
                 }
                 Err(error) => Err(error),
