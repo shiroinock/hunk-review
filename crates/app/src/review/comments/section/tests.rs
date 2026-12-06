@@ -2338,7 +2338,9 @@ fn snippet_aligns_the_last_new_line_before_trailing_deletions() {
             original_commit: None,
             diff_hunk: "@@ -10,2 +10 @@\n same\n-removed".into(),
             reply_to: None,
+            ..Default::default()
         }],
+        ..Default::default()
     };
     let text = Text::new(format!("{}same\nnext\n", "other\n".repeat(9)).into_bytes());
     let fallback = comments::fallback_rows(&thread, &text);
@@ -4184,7 +4186,9 @@ fn kept_versions_follow_their_earliest_root_comment_time() {
                     original_commit: None,
                     diff_hunk: String::new(),
                     reply_to: None,
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             PlacedThread {
                 row,
