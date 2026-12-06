@@ -50,11 +50,17 @@ pub struct SendPlan {
 pub enum Blocked {
     PendingReview,
     HeadMoved,
+    /// Request changes without a summary; GitHub rejects it with a 422 after
+    /// earlier comment reviews were already posted.
+    EmptySummary,
 }
 
 fn check(preflight: &Preflight, selection: &SendSelection<'_>) -> Result<(), Blocked> {
     if preflight.pending_review {
         Err(Blocked::PendingReview)
+    } else if selection.event == ReviewEvent::RequestChanges && selection.summary.trim().is_empty()
+    {
+        Err(Blocked::EmptySummary)
     } else if selection.event != ReviewEvent::Comment && preflight.head != selection.loaded_head {
         Err(Blocked::HeadMoved)
     } else {
@@ -209,13 +215,15 @@ fn execute(
     let preflight = sink.preflight(&pr).map_err(other)?;
     let plan = plan_send(drafts, selection, &preflight).map_err(Stopped::Blocked)?;
     result.unsendable = plan.unsendable;
-    if preflight.head != selection.loaded_head
-        && !matches!(
-            sink.compare(&pr, selection.loaded_head, &preflight.head),
-            Ok(CompareStatus::Descendant)
-        )
-    {
-        return Err(Stopped::Blocked(Blocked::HeadMoved));
+    if preflight.head != selection.loaded_head {
+        match sink.compare(&pr, selection.loaded_head, &preflight.head) {
+            Ok(CompareStatus::Descendant) => {}
+            Ok(CompareStatus::NotDescendant) => {
+                return Err(Stopped::Blocked(Blocked::HeadMoved));
+            }
+            // A failed lookup says nothing about the history; do not claim a push.
+            Err(error) => return Err(other(error)),
+        }
     }
     retain_versions(
         plan.steps.iter().filter_map(|step| match step {

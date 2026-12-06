@@ -828,6 +828,11 @@ fn plans_replies_then_oldest_reviews_and_places_summary_last() {
             .all(|step| matches!(step, Step::Reply { .. }))
     );
     selection.event = ReviewEvent::RequestChanges;
+    assert_eq!(
+        plan_send(&drafts, &selection, &preflight),
+        Err(Blocked::EmptySummary)
+    );
+    selection.summary = "summary";
     let plan = plan_send(&drafts, &selection, &preflight).unwrap();
     assert!(matches!(plan.steps.last(), Some(Step::Review {
         commit, event: ReviewEvent::RequestChanges, comments, ..
@@ -878,11 +883,11 @@ fn send_blocks_pending_moved_approvals_and_unconfirmed_comment_ancestry() {
             Some(Blocked::HeadMoved),
         ),
         (
-            ReviewEvent::Comment,
-            OLD,
+            ReviewEvent::RequestChanges,
+            fixture.head.as_str(),
             false,
-            Some((1, "unavailable")),
-            Some(Blocked::HeadMoved),
+            None,
+            Some(Blocked::EmptySummary),
         ),
         (ReviewEvent::Comment, OLD, false, Some((0, "ahead")), None),
     ] {
@@ -899,6 +904,11 @@ fn send_blocks_pending_moved_approvals_and_unconfirmed_comment_ancestry() {
         }
         fake.ok(3);
         selection.event = event;
+        selection.summary = if expected == Some(Blocked::EmptySummary) {
+            "  "
+        } else {
+            "summary"
+        };
         let result = send(
             &fake.sink(),
             &mut drafts,
@@ -924,6 +934,46 @@ fn send_blocks_pending_moved_approvals_and_unconfirmed_comment_ancestry() {
             assert_eq!(Drafts::load(&dirs, &pr()).unwrap().count(), 0);
         }
     }
+}
+
+#[test]
+fn send_reports_a_failed_ancestry_lookup_as_a_failure_not_a_push() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    let versions = [fixture.head.clone()];
+    let selection = SendSelection {
+        event: ReviewEvent::Comment,
+        summary: "summary",
+        loaded_head: &fixture.head,
+        versions: &versions,
+        reply_roots: &HashSet::from([42]),
+        in_hunk: &|_, _| true,
+        empty_comment_fallback: false,
+    };
+    let fake = FakeGh::new();
+    let dirs = dirs(fake.temp.path());
+    let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+    drafts
+        .add(draft_comment("draft", &fixture.head, 2))
+        .unwrap();
+    drafts.save().unwrap();
+    fake.preflight(1, OLD, false);
+    fake.response(2, 1, json!({"status":"unavailable"}), "");
+    fake.ok(3);
+    let result = send(
+        &fake.sink(),
+        &mut drafts,
+        &selection,
+        &review,
+        &mut HashSet::new(),
+    );
+    assert!(matches!(
+        result.stopped,
+        Some(Stopped::Send(SendError::Other(_)))
+    ));
+    assert_eq!(result.sent, 0);
+    assert_eq!(fake.get("count").trim(), "2");
+    assert_eq!(Drafts::load(&dirs, &pr()).unwrap().count(), 1);
 }
 
 #[test]
