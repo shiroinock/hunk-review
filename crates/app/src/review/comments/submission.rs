@@ -188,7 +188,7 @@ impl Review {
         self.comments.threads.is_some()
             && !self.comments.read_failed
             && !self.pending_review()
-            && self.comments.writing.drafts.is_some()
+            && self.drafts_writable()
             && self.comments.writing.send_task.is_none()
             && !self.reloading
             && self.pending_version.is_none()
@@ -227,7 +227,14 @@ impl Review {
             return;
         };
         self.clear_hint();
+        self.comments.writing.notice = None;
+        self.reconcile_drafts(cx);
         let drafts = self.comments.writing.drafts.clone().unwrap();
+        let event = if self.own_pull_request() {
+            ReviewEvent::Comment
+        } else {
+            drafts.review_event().unwrap_or(ReviewEvent::Comment)
+        };
         let original = drafts.review_body().unwrap_or_default().to_owned();
         let input = cx.new(|cx| {
             Textarea::new(t("comments.summary"), cx)
@@ -258,10 +265,9 @@ impl Review {
                 }
             });
         });
-        self.comments.writing.notice = None;
         self.comments.writing.pending_focus = Some((input.clone(), original.clone()));
         self.comments.writing.send = Some(Confirmation {
-            event: ReviewEvent::Comment,
+            event,
             input,
             original,
             _events: events,
@@ -413,6 +419,12 @@ impl Review {
 
     pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let notice = self.comments.writing.notice.as_ref();
+        let drafts_locked = self
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .is_some_and(|drafts| !drafts.writable());
         // A hint holds only while its reason does; it is not cleared when it stops
         // holding, so work that starts later clears it (see `clear_hint`).
         let hint = self.comments.writing.hint.filter(|hint| match *hint {
@@ -421,7 +433,7 @@ impl Review {
         });
         let pending =
             self.pending_review() && !notice.is_some_and(|notice| notice.0 == "comments.pending");
-        if !pending && notice.is_none() && hint.is_none() {
+        if !pending && !drafts_locked && notice.is_none() && hint.is_none() {
             return None;
         }
         let p = cx.palette();
@@ -436,6 +448,12 @@ impl Review {
                 .bg(hsla(p.warning_soft))
                 .text_color(hsla(p.warning))
                 .children(pending.then(|| t("comments.pending")))
+                .children(drafts_locked.then(|| {
+                    div()
+                        .id("drafts-locked")
+                        .debug_selector(|| "drafts-locked".into())
+                        .child(t("comments.drafts_locked"))
+                }))
                 .children(hint.map(t))
                 .children(notice.map(|notice| {
                     div().flex().gap(px(space::S2)).child(t(notice.0)).children(
@@ -453,7 +471,9 @@ impl Review {
         let send = self.comments.writing.send.as_ref()?;
         let summary = send.input.read(cx).text();
         let needs_summary = send.event == ReviewEvent::RequestChanges && summary.trim().is_empty();
-        let (count, unsendable) = self.sendable(cx).unwrap_or_default();
+        let (count, mut unsendable) = self.sendable(cx).unwrap_or_default();
+        let drafts = self.comments.writing.drafts.as_ref()?;
+        unsendable.retain(|id| drafts.unconfirmed(id).is_none());
         let busy = self.comments.writing.send_task.is_some();
         let own = self.own_pull_request();
         let disabled = !self.send_available()
@@ -536,6 +556,22 @@ impl Review {
                     div()
                         .text_color(hsla(p.warning))
                         .child(t("comments.needs_summary"))
+                }))
+                .children(drafts.has_unconfirmed().then(|| {
+                    div()
+                        .id("unconfirmed-drafts")
+                        .debug_selector(|| "unconfirmed-drafts".into())
+                        .max_h(px(168.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .child(t("comments.checking_sent"))
+                        .children(
+                            drafts
+                                .iter()
+                                .filter(|draft| drafts.unconfirmed(draft.id()).is_some())
+                                .map(|draft| self.draft_element(draft, false, cx)),
+                        )
                 }))
                 .children((!unsendable.is_empty()).then(|| {
                     div()

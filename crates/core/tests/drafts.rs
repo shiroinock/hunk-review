@@ -1,7 +1,8 @@
 use std::fs;
 use std::io::Read;
+use std::time::{Duration, SystemTime};
 
-use hunk_review_core::comments::{CommentAnchor, Side};
+use hunk_review_core::comments::{Comment, CommentAnchor, ReviewEvent, Side, Thread, Threads};
 use hunk_review_core::config::Dirs;
 use hunk_review_core::drafts::{Draft, Drafts};
 use hunk_review_core::pr::PrRef;
@@ -26,6 +27,7 @@ fn edits_both_kinds_and_preserves_unknown_fields_with_an_atomic_replacement() {
     assert_eq!(empty.count(), 0);
     assert_eq!(empty.review_body(), None);
     assert!(!path.exists());
+    drop(empty);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     let mut document = json!({
         "version": 1,
@@ -62,7 +64,7 @@ fn edits_both_kinds_and_preserves_unknown_fields_with_an_atomic_replacement() {
     let mut original_from_handle = String::new();
     old_file.read_to_string(&mut original_from_handle).unwrap();
     assert_eq!(original_from_handle, original);
-    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 2);
     document["drafts"][0]["body"] = json!("変更");
     document["drafts"][1]["body"] = json!("返信を編集");
     document["review"]["body"] = json!("新しいまとめ");
@@ -95,4 +97,169 @@ fn edits_both_kinds_and_preserves_unknown_fields_with_an_atomic_replacement() {
     assert!(persisted["drafts"][1].get("startLine").is_none());
     assert_eq!(persisted["drafts"][2]["kind"], "reply");
     assert_eq!(Drafts::load(&dirs, &pr).unwrap().count(), 3);
+}
+
+fn fixture() -> (tempfile::TempDir, Dirs, PrRef) {
+    let temp = tempfile::tempdir().unwrap();
+    let dirs = Dirs {
+        config: temp.path().join("config"),
+        cache: temp.path().join("cache"),
+        state: temp.path().join("state"),
+    };
+    let pr = PrRef {
+        host: "github.com".into(),
+        owner: "o".into(),
+        repo: "r".into(),
+        number: 58,
+    };
+    (temp, dirs, pr)
+}
+
+#[test]
+fn draft_lock_is_nonblocking_and_shared_by_writer_clones() {
+    let (_temp, dirs, pr) = fixture();
+    let mut writer = Drafts::load(&dirs, &pr).unwrap();
+    writer.set_review("summary", ReviewEvent::RequestChanges);
+    writer.save().unwrap();
+    let mut reader = Drafts::load(&dirs, &pr).unwrap();
+    assert!(writer.writable());
+    assert!(!reader.writable());
+    assert!(reader.lock_error().is_none());
+    assert_eq!(reader.review_event(), Some(ReviewEvent::RequestChanges));
+    reader.set_review("stale", ReviewEvent::Approve);
+    assert!(reader.save().is_err());
+    let clone = writer.clone();
+    drop(writer);
+    assert!(!Drafts::load(&dirs, &pr).unwrap().writable());
+    drop(clone);
+    let mut reopened = Drafts::load(&dirs, &pr).unwrap();
+    assert!(reopened.writable());
+    assert_eq!(reopened.review_body(), Some("summary"));
+    reopened.clear_review();
+    reopened.save().unwrap();
+    assert_eq!(Drafts::load(&dirs, &pr).unwrap().review_event(), None);
+}
+
+#[test]
+fn a_lock_open_error_still_loads_readable_drafts() {
+    let (_temp, dirs, pr) = fixture();
+    let mut writer = Drafts::load(&dirs, &pr).unwrap();
+    writer.set_review_body("saved");
+    writer.save().unwrap();
+    drop(writer);
+    let lock = dirs.state.join("drafts/github.com/o/r/pr-58.json.lock");
+    fs::remove_file(&lock).unwrap();
+    fs::create_dir(lock).unwrap();
+    let reader = Drafts::load(&dirs, &pr).unwrap();
+    assert_eq!(reader.review_body(), Some("saved"));
+    assert!(!reader.writable());
+    assert!(reader.lock_error().is_some());
+    assert!(reader.save().is_err());
+}
+
+#[test]
+fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
+    let (_temp, dirs, pr) = fixture();
+    let mut drafts = Drafts::load(&dirs, &pr).unwrap();
+    let started = chrono::DateTime::parse_from_rfc3339("2026-12-04T10:00:00Z")
+        .unwrap()
+        .timestamp();
+    let started = SystemTime::UNIX_EPOCH + Duration::from_secs(started.try_into().unwrap());
+    let anchor = CommentAnchor {
+        path: "app.rb".into(),
+        side: Side::Right,
+        start: None,
+        end: 22,
+    };
+    let mut ids = Vec::new();
+    for draft in [
+        Draft::comment(
+            "ABC".into(),
+            anchor.clone(),
+            "Line 1\r\nLine 2  \r\n".into(),
+        )
+        .unwrap(),
+        Draft::comment("ABC".into(), anchor.clone(), "Line 1\nLine 2".into()).unwrap(),
+        Draft::reply(42, "reply".into()).unwrap(),
+        Draft::reply(42, "cutoff".into()).unwrap(),
+        Draft::reply(42, "pending".into()).unwrap(),
+        Draft::reply(42, "different author".into()).unwrap(),
+        Draft::reply(99, "different root".into()).unwrap(),
+        Draft::comment("DEF".into(), anchor.clone(), "Line 1\nLine 2".into()).unwrap(),
+        Draft::comment(
+            "ABC".into(),
+            CommentAnchor {
+                side: Side::Left,
+                ..anchor.clone()
+            },
+            "Line 1\nLine 2".into(),
+        )
+        .unwrap(),
+    ] {
+        ids.push(draft.id().to_owned());
+        drafts.add(draft).unwrap();
+    }
+    drafts.mark_unconfirmed(&ids, started).unwrap();
+    drafts.save().unwrap();
+    assert_eq!(
+        Drafts::load(&dirs, &pr).unwrap().unconfirmed(&ids[0]),
+        Some("2026-12-04T10:00:00Z")
+    );
+    let posted = Comment {
+        author: Some("Viewer".into()),
+        created_at: "2026-12-04T09:55:01Z".into(),
+        original_commit: Some("abc".into()),
+        body: "Line 1\nLine 2\n".into(),
+        ..Comment::default()
+    };
+    let reply = |body: &str| Comment {
+        body: body.into(),
+        reply_to: Some(42),
+        is_reply: true,
+        ..posted.clone()
+    };
+    let mut threads = Threads {
+        viewer: "viewer".into(),
+        author: None,
+        complete: false,
+        pending_review: false,
+        threads: vec![Thread {
+            anchor: Some(anchor),
+            comments: vec![
+                posted.clone(),
+                reply("reply"),
+                Comment {
+                    created_at: "2026-12-04T09:55:00Z".into(),
+                    ..reply("cutoff")
+                },
+                Comment {
+                    pending: true,
+                    ..reply("pending")
+                },
+                Comment {
+                    author: Some("other".into()),
+                    ..reply("different author")
+                },
+                reply("different root"),
+            ],
+            ..Thread::default()
+        }],
+    };
+    assert!(!drafts.reconcile(&threads));
+    threads.complete = true;
+    threads.pending_review = true;
+    assert!(!drafts.reconcile(&threads));
+    assert!(drafts.has_unconfirmed());
+    threads.pending_review = false;
+    assert!(drafts.reconcile(&threads));
+    assert_eq!(
+        drafts.iter().map(Draft::id).collect::<Vec<_>>(),
+        ids.iter()
+            .enumerate()
+            .filter(|(index, _)| ![0, 2].contains(index))
+            .map(|(_, id)| id.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(!drafts.has_unconfirmed());
+    assert!(!drafts.reconcile(&threads));
 }

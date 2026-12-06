@@ -25,7 +25,8 @@ type DiscardAction = Box<dyn FnOnce(&mut Review, &mut Context<Review>)>;
 #[derive(Default)]
 pub(super) struct Writing {
     pub drafts: Option<Drafts>,
-    pub load_attempted: bool,
+    lock_error_reported: bool,
+    check_loaded_drafts: bool,
     pub compose: Option<Composer>,
     pub(super) discard: Option<(String, DiscardAction)>,
     pub pending_focus: Option<(Entity<Textarea>, String)>,
@@ -104,14 +105,59 @@ impl Review {
 
     pub(in crate::review) fn load_drafts(&mut self) {
         let writing = &mut self.comments.writing;
-        if !writing.load_attempted {
-            writing.load_attempted = true;
-            match Drafts::load(&self.session.dirs, &self.pr) {
-                Ok(drafts) => writing.drafts = Some(drafts),
-                Err(error) => {
-                    super::warn_comments(&self.session, "comments.draft_error_detail", &error);
-                    writing.notice = Some(("comments.draft_error", None));
+        // A PR reload retries a lost writer lock without releasing one we already own.
+        if writing.drafts.as_ref().is_some_and(Drafts::writable) {
+            return;
+        }
+        match Drafts::load(&self.session.dirs, &self.pr) {
+            Ok(drafts) => {
+                if !writing.lock_error_reported
+                    && let Some(error) = drafts.lock_error()
+                {
+                    super::warn_comments(&self.session, "comments.draft_error_detail", error);
+                    writing.lock_error_reported = true;
                 }
+                writing.check_loaded_drafts = drafts.writable() && drafts.has_unconfirmed();
+                writing.drafts = Some(drafts);
+            }
+            Err(error) => {
+                super::warn_comments(&self.session, "comments.draft_error_detail", &error);
+                writing.notice = Some(("comments.draft_error", None));
+            }
+        }
+    }
+
+    pub(super) fn drafts_writable(&self) -> bool {
+        self.comments
+            .writing
+            .drafts
+            .as_ref()
+            .is_some_and(Drafts::writable)
+    }
+
+    pub(super) fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
+        if !self.drafts_writable()
+            || self.comments.read_task.is_some()
+            || self.comments.read_failed
+            || self.comments.resolve_read_pending
+            || self.comments.writing.send_task.is_some()
+        {
+            return;
+        }
+        let Some(threads) = self
+            .comments
+            .threads
+            .as_ref()
+            .filter(|threads| threads.complete && !threads.pending_review)
+        else {
+            return;
+        };
+        self.comments.writing.check_loaded_drafts = false;
+        let drafts = self.comments.writing.drafts.as_ref().unwrap();
+        if drafts.has_unconfirmed() {
+            let mut drafts = drafts.clone();
+            if drafts.reconcile(threads) {
+                self.persist_drafts(drafts, Ok(()), cx);
             }
         }
     }
@@ -332,7 +378,7 @@ impl Review {
         edit: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        if self.comments.writing.drafts.is_none() {
+        if !self.drafts_writable() {
             return;
         }
         if self.writes_wait() {
@@ -381,6 +427,9 @@ impl Review {
     }
 
     fn save_composer(&mut self, cx: &mut Context<Self>) {
+        if !self.drafts_writable() {
+            return;
+        }
         let writing = &self.comments.writing;
         let (Some(compose), Some(mut drafts)) = (&writing.compose, writing.drafts.clone()) else {
             return;
@@ -408,6 +457,9 @@ impl Review {
     }
 
     pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.drafts_writable() {
+            return;
+        }
         let writing = &self.comments.writing;
         if writing.send_task.is_some() {
             self.transient_notice("comments.busy", cx);
@@ -457,7 +509,11 @@ impl Review {
         })
     }
 
-    pub(in crate::review) fn sync_comment_gutter(&self, cx: &mut Context<Self>) {
+    pub(in crate::review) fn sync_comment_gutter(&mut self, cx: &mut Context<Self>) {
+        // load_drafts runs before the PR starts its asynchronous comment read.
+        if self.comments.writing.check_loaded_drafts {
+            self.reconcile_drafts(cx);
+        }
         let State::Ready(ready) = &self.state else {
             return;
         };
@@ -476,7 +532,8 @@ impl Review {
         let compared = self.comment_comparison_hunk(file);
         let raw = &ready.opened.files[file].raw;
         let renamed = raw.has_old() && raw.old_path != raw.path();
-        let enabled = !self.gone(ready.opened.shown_head())
+        let enabled = self.drafts_writable()
+            && !self.gone(ready.opened.shown_head())
             && std::str::from_utf8(raw.path()).is_ok_and(|path| {
                 (0..shown.hunks.len()).any(|hunk| {
                     range::gutter_rows(&normal.diff, shown, hunk, compared == Some(hunk))
@@ -505,6 +562,9 @@ impl Review {
         gutter: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if !self.drafts_writable() {
+            return;
+        }
         let destination = if self.in_comment_section() {
             self.section_line_destination(cx)
         } else {
@@ -733,7 +793,13 @@ impl Review {
         let id: SharedString = draft.id().to_owned().into();
         let edit_id = id.clone();
         let delete_id = id.clone();
-        let busy = self.comments.writing.send_task.is_some();
+        let busy = self.comments.writing.send_task.is_some() || !self.drafts_writable();
+        let unconfirmed = self
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .is_some_and(|drafts| drafts.unconfirmed(draft.id()).is_some());
         let gone = matches!(draft, Draft::Comment { commit, .. } if self.gone(commit));
         panel(cx)
             .id(id)
@@ -756,7 +822,7 @@ impl Review {
                 div()
                     .flex()
                     .gap(px(space::S2))
-                    .children((editable && !gone).then(|| {
+                    .children((editable && !gone && !unconfirmed).then(|| {
                         Button::new("edit-draft", t("comments.edit"))
                             .size(Size::Sm)
                             .disabled(busy)

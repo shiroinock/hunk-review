@@ -799,6 +799,126 @@ fn reply_drafts_tab_activation_space_and_close_guard(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_second_draft_window_is_read_only_until_it_retries_the_lock(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let mut first = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    let draft = Draft::reply(42, "Saved reply".into()).unwrap();
+    let id = draft.id().to_owned();
+    first.add(draft).unwrap();
+    first.save().unwrap();
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+            let thread = threads
+                .threads
+                .iter_mut()
+                .find(|thread| thread.id == "visible")
+                .unwrap();
+            thread.comments[0].database_id = Some(42);
+            thread.can_reply = true;
+            review.update_comment_threads(threads, cx);
+            assert!(!review.drafts_writable());
+            assert!(!review.send_available());
+            review.start_line_comment(Some(0), cx);
+            review.start_reply("visible", cx);
+            assert!(review.comments.writing.compose.is_none());
+            review.delete_draft(&id, cx);
+            assert_eq!(review.drafts().count(), 1);
+        });
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("drafts-locked").is_some());
+    assert!(cx.debug_bounds("draft-panel").is_some());
+
+    drop(first);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.load_drafts();
+            assert!(review.send_available());
+            review.start_reply("visible", cx);
+            assert!(review.comments.writing.compose.is_some());
+        });
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("drafts-locked").is_none());
+}
+
+#[gpui::test]
+fn send_restores_review_event_and_lists_unconfirmed_drafts_while_the_read_is_partial(
+    cx: &mut TestAppContext,
+) {
+    use hunk_review_core::comments::ReviewEvent;
+    use hunk_review_core::drafts::{Draft, Drafts};
+
+    let fixture = Fixture::new();
+    let comments = fixture.temp.0.join("comments.json");
+    let response = fs::read_to_string(&comments).unwrap();
+    let data = response.strip_prefix('{').unwrap();
+    fs::write(
+        comments,
+        format!(r#"{{"errors":[{{"message":"partial"}}],{data}"#),
+    )
+    .unwrap();
+    let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
+    let draft = Draft::reply(42, "Maybe sent".into()).unwrap();
+    let id = draft.id().to_owned();
+    drafts.add(draft).unwrap();
+    drafts
+        .mark_unconfirmed(std::slice::from_ref(&id), std::time::SystemTime::now())
+        .unwrap();
+    drafts.set_review("Saved review", ReviewEvent::RequestChanges);
+    drafts.save().unwrap();
+    drop(drafts);
+
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "send-review-control");
+    assert!(cx.debug_bounds("unconfirmed-drafts").is_some());
+    cx.update(|_, cx| {
+        let send = review.read(cx).comments.writing.send.as_ref().unwrap();
+        assert_eq!(send.event, ReviewEvent::RequestChanges);
+        assert_eq!(send.input.read(cx).text(), "Saved review");
+    });
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("send-confirmation").is_none());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+            threads.complete = true;
+            threads.author = Some(threads.viewer.clone());
+            let root = &mut threads.threads[3].comments[0];
+            root.database_id = Some(42);
+            threads.threads[3].comments.push(Comment {
+                author: Some(threads.viewer.clone()),
+                body: "Maybe sent".into(),
+                reply_to: Some(42),
+                is_reply: true,
+                created_at: "2099-01-01T00:00:00Z".into(),
+                ..Comment::default()
+            });
+            review.update_comment_threads(threads, cx);
+        });
+    });
+    wait_for_review(cx, &review);
+    click(cx, &review, "send-review-control");
+    assert!(cx.debug_bounds("unconfirmed-drafts").is_none());
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert_eq!(
+            review.comments.writing.send.as_ref().unwrap().event,
+            ReviewEvent::Comment
+        );
+        assert_eq!(review.drafts().count(), 0);
+    });
+}
+
+#[gpui::test]
 fn a_saved_reply_to_a_rootless_thread_is_unplaced_and_unsendable(cx: &mut TestAppContext) {
     use hunk_review_core::drafts::{Draft, Drafts};
 
@@ -808,6 +928,7 @@ fn a_saved_reply_to_a_rootless_thread_is_unplaced_and_unsendable(cx: &mut TestAp
     let mut drafts = Drafts::load(&fixture.session.dirs, &fixture.opened.pr).unwrap();
     drafts.add(draft).unwrap();
     drafts.save().unwrap();
+    drop(drafts);
 
     let (review, cx) = writing_window(cx, &fixture);
     wait_for_review(cx, &review);

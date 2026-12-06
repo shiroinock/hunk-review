@@ -1,18 +1,20 @@
-//! Drafts for one PR. The caller holds the PR worktree lease while writing.
+//! Drafts for one PR, with a writer lock independent of the PR worktree.
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::{ErrorKind, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::comments::{CommentAnchor, Side};
+use crate::comments::{CommentAnchor, ReviewEvent, Side, Threads};
 use crate::config::Dirs;
 use crate::i18n::{t, t_args};
 use crate::pr::PrRef;
+use crate::repo::{lock_file, lock_matches};
 
 const VERSION: u32 = 1;
 type Extra = BTreeMap<String, Value>;
@@ -141,6 +143,8 @@ mod flat_anchor {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Entry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unconfirmed: Option<String>,
     #[serde(flatten)]
     draft: Draft,
     #[serde(flatten)]
@@ -151,7 +155,7 @@ impl Entry {
     fn keep_unknown_fields(&mut self) {
         // Deserializing a flattened, internally tagged enum leaves its keys in the
         // same map as the unknown fields. Drop its keys before writing the map back.
-        for key in ["kind", "id", "body", "createdAt"] {
+        for key in ["kind", "id", "body", "createdAt", "unconfirmed"] {
             self.extra.remove(key);
         }
         let fields: &[&str] = match self.draft {
@@ -167,6 +171,8 @@ impl Entry {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct ReviewSummary {
     body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    event: Option<String>,
     #[serde(flatten)]
     extra: Extra,
 }
@@ -194,6 +200,22 @@ struct Document {
 pub struct Drafts {
     path: PathBuf,
     document: Document,
+    lock: Option<Arc<File>>,
+    lock_error: Option<Arc<anyhow::Error>>,
+}
+
+fn try_draft_lock(path: &Path) -> Result<Option<Arc<File>>> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let file = match lock_file(path, true) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => lock_file(path, false)?,
+        Err(error) => return Err(error.into()),
+    };
+    match file.try_lock() {
+        Ok(()) if lock_matches(&file, path)? => Ok(Some(Arc::new(file))),
+        Ok(()) | Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
 }
 
 impl Drafts {
@@ -212,6 +234,13 @@ impl Drafts {
     pub fn load(dirs: &Dirs, pr: &PrRef) -> Result<Self> {
         let pr = pr.canonical()?;
         let path = Self::path(dirs, &pr);
+        let lock_path = path.with_extension("json.lock");
+        let (lock, lock_error) = match try_draft_lock(&lock_path)
+            .with_context(|| t_args("drafts.lock", &[("path", &lock_path.display())]))
+        {
+            Ok(lock) => (lock, None),
+            Err(error) => (None, Some(Arc::new(error))),
+        };
         let read = || t_args("drafts.load", &[("path", &path.display())]);
         let mut document: Document = match fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).with_context(read)?,
@@ -240,7 +269,30 @@ impl Drafts {
         for entry in &mut document.drafts {
             entry.keep_unknown_fields();
         }
-        Ok(Self { path, document })
+        Ok(Self {
+            path,
+            document,
+            lock,
+            lock_error,
+        })
+    }
+
+    pub fn writable(&self) -> bool {
+        self.lock.is_some()
+    }
+
+    pub fn lock_error(&self) -> Option<&anyhow::Error> {
+        self.lock_error.as_deref()
+    }
+
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
+        ensure!(
+            self.lock.as_ref().is_some_and(|file| {
+                lock_matches(file, &self.path.with_extension("json.lock")).unwrap_or(false)
+            }),
+            t("comments.drafts_locked")
+        );
+        Ok(())
     }
 
     pub fn pr(&self) -> &PrRef {
@@ -257,6 +309,7 @@ impl Drafts {
             t("drafts.duplicate")
         );
         self.document.drafts.push(Entry {
+            unconfirmed: None,
             draft,
             extra: Extra::new(),
         });
@@ -289,14 +342,141 @@ impl Drafts {
             .map(|review| review.body.as_str())
     }
 
+    pub fn review_event(&self) -> Option<ReviewEvent> {
+        match self.document.review.as_ref()?.event.as_deref()? {
+            "COMMENT" => Some(ReviewEvent::Comment),
+            "APPROVE" => Some(ReviewEvent::Approve),
+            "REQUEST_CHANGES" => Some(ReviewEvent::RequestChanges),
+            _ => None,
+        }
+    }
+
     pub fn set_review_body(&mut self, body: impl Into<String>) {
         self.document
             .review
             .get_or_insert_with(|| ReviewSummary {
                 body: String::new(),
+                event: None,
                 extra: Extra::new(),
             })
             .body = body.into();
+    }
+
+    pub fn set_review(&mut self, body: impl Into<String>, event: ReviewEvent) {
+        self.set_review_body(body);
+        self.document.review.as_mut().unwrap().event = Some(
+            match event {
+                ReviewEvent::Comment => "COMMENT",
+                ReviewEvent::Approve => "APPROVE",
+                ReviewEvent::RequestChanges => "REQUEST_CHANGES",
+            }
+            .into(),
+        );
+    }
+
+    pub fn unconfirmed(&self, id: &str) -> Option<&str> {
+        self.document
+            .drafts
+            .iter()
+            .find(|entry| entry.draft.id() == id)?
+            .unconfirmed
+            .as_deref()
+    }
+
+    pub fn has_unconfirmed(&self) -> bool {
+        self.document
+            .drafts
+            .iter()
+            .any(|entry| entry.unconfirmed.is_some())
+    }
+
+    pub(crate) fn iter_with_unconfirmed(&self) -> impl Iterator<Item = (&Draft, bool)> {
+        self.document
+            .drafts
+            .iter()
+            .map(|entry| (&entry.draft, entry.unconfirmed.is_some()))
+    }
+
+    pub fn mark_unconfirmed(&mut self, ids: &[String], started: SystemTime) -> Result<()> {
+        let timestamp = crate::marks::timestamp(started)?;
+        for entry in &mut self.document.drafts {
+            if ids.iter().any(|id| id == entry.draft.id()) {
+                entry.unconfirmed = Some(timestamp.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Reconcile each draft against a different returned comment.
+    pub fn reconcile(&mut self, threads: &Threads) -> bool {
+        if !threads.complete || threads.pending_review || !self.has_unconfirmed() {
+            return false;
+        }
+        let mut comments: Vec<_> = threads
+            .threads
+            .iter()
+            .flat_map(|thread| {
+                thread.comments.iter().filter_map(|comment| {
+                    if comment.pending
+                        || !comment
+                            .author
+                            .as_deref()
+                            .is_some_and(|author| author.eq_ignore_ascii_case(&threads.viewer))
+                    {
+                        return None;
+                    }
+                    Some((
+                        thread.anchor.as_ref(),
+                        comment,
+                        comment.timestamp()?,
+                        normalized_body(&comment.body),
+                    ))
+                })
+            })
+            .collect();
+        let mut changed = false;
+        self.document.drafts.retain_mut(|entry| {
+            let Some(since) = entry
+                .unconfirmed
+                .as_deref()
+                .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
+                .and_then(|time| time.checked_sub_signed(chrono::TimeDelta::minutes(5)))
+            else {
+                return true;
+            };
+            changed = true;
+            let draft_body = normalized_body(match &entry.draft {
+                Draft::Comment { body, .. } | Draft::Reply { body, .. } => body,
+            });
+            let matching = comments
+                .iter()
+                .position(|(anchor, comment, created, body)| {
+                    *created > since
+                        && *body == draft_body
+                        && match &entry.draft {
+                            Draft::Comment {
+                                anchor: draft_anchor,
+                                commit,
+                                ..
+                            } => {
+                                !comment.is_reply
+                                    && *anchor == Some(draft_anchor)
+                                    && comment
+                                        .original_commit
+                                        .as_deref()
+                                        .is_some_and(|oid| oid.eq_ignore_ascii_case(commit))
+                            }
+                            Draft::Reply { reply_to, .. } => comment.reply_to == Some(*reply_to),
+                        }
+                });
+            if let Some(index) = matching {
+                comments.swap_remove(index);
+                return false;
+            }
+            entry.unconfirmed = None;
+            true
+        });
+        changed
     }
 
     pub fn clear_review(&mut self) {
@@ -318,6 +498,7 @@ impl Drafts {
     }
 
     pub fn save(&self) -> Result<()> {
+        self.ensure_writable()?;
         let write = || -> Result<()> {
             let parent = self.path.parent().unwrap();
             fs::create_dir_all(parent)?;
@@ -330,4 +511,11 @@ impl Drafts {
         };
         write().with_context(|| t_args("drafts.save", &[("path", &self.path.display())]))
     }
+}
+
+fn normalized_body(body: &str) -> String {
+    body.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim_end()
+        .to_owned()
 }

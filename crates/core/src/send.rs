@@ -1,5 +1,6 @@
-//! Plan and submit one batch while its PR worktree lease is held.
+//! Plan and submit one batch while its draft writer lock is held.
 use std::collections::HashSet;
+use std::time::SystemTime;
 
 use crate::comments::{
     CommentAnchor, CompareStatus, NewComment, Preflight, ReviewEvent, ReviewSink, SendError,
@@ -78,7 +79,11 @@ pub fn plan_send(
     let mut unsendable = Vec::new();
     let versions: HashSet<_> = selection.versions.iter().map(String::as_str).collect();
     let mut grouped = std::collections::HashMap::<_, (Vec<_>, Vec<_>)>::new();
-    for draft in drafts.iter() {
+    for (draft, unconfirmed) in drafts.iter_with_unconfirmed() {
+        if unconfirmed {
+            unsendable.push(draft.id().into());
+            continue;
+        }
         match draft {
             Draft::Reply {
                 id, reply_to, body, ..
@@ -187,6 +192,23 @@ fn other(error: anyhow::Error) -> Stopped {
     )))
 }
 
+fn record_send_error(
+    error: SendError,
+    drafts: &mut Drafts,
+    ids: &[String],
+    started: SystemTime,
+) -> Stopped {
+    if matches!(error, SendError::Unknown { .. })
+        && !ids.is_empty()
+        && let Err(save_error) = drafts
+            .mark_unconfirmed(ids, started)
+            .and_then(|()| drafts.save().or_else(|_| drafts.save()))
+    {
+        return Stopped::Save(save_error.context(error.to_string()));
+    }
+    Stopped::Send(error)
+}
+
 /// Read the live state, pin the versions in the plan, and save after every
 /// acknowledged request. The caller reloads GitHub comments after the attempt.
 pub fn send(
@@ -209,6 +231,7 @@ fn execute(
     attempted: &mut HashSet<String>,
     result: &mut SendResult,
 ) -> Result<(), Stopped> {
+    drafts.ensure_writable().map_err(Stopped::Save)?;
     let pr = drafts.pr().clone();
     let preflight = sink.preflight(&pr).map_err(other)?;
     let plan = plan_send(drafts, selection, &preflight).map_err(Stopped::Blocked)?;
@@ -252,15 +275,20 @@ fn execute(
             // available if a reply or an earlier review fails.
             if !selection.summary.is_empty()
                 || drafts.review_body().is_some_and(|body| !body.is_empty())
+                || selection.event != ReviewEvent::Comment
+                || drafts.review_event().is_some()
             {
-                drafts.set_review_body(selection.summary);
+                drafts.set_review(selection.summary, selection.event);
                 drafts.save().map_err(Stopped::Save)?;
             }
             summary_saved = true;
         }
+        let started = SystemTime::now();
         match step {
             Step::Reply { id, reply_to, body } => {
-                sink.reply(&pr, reply_to, &body).map_err(Stopped::Send)?;
+                sink.reply(&pr, reply_to, &body).map_err(|error| {
+                    record_send_error(error, drafts, std::slice::from_ref(&id), started)
+                })?;
                 result.sent += 1;
                 drafts.remove(&id);
             }
@@ -279,7 +307,7 @@ fn execute(
                             return Err(Stopped::Blocked(Blocked::PendingReview));
                         }
                     }
-                    return Err(Stopped::Send(error));
+                    return Err(record_send_error(error, drafts, &ids, started));
                 }
                 result.reviews_sent += 1;
                 result.sent += ids.len();

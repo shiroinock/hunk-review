@@ -1675,6 +1675,7 @@ fn send_saves_each_acknowledged_step_and_stops_before_the_next_review() {
         assert_eq!(fake.get("2.ref").trim(), fixture.base);
         assert_eq!(prior(2)["drafts"].as_array().unwrap().len(), 3);
         assert_eq!(prior(2)["review"]["body"], summary);
+        assert_eq!(prior(2)["review"]["event"], "APPROVE");
         assert_eq!(
             prior(3)["drafts"]
                 .as_array()
@@ -1706,6 +1707,19 @@ fn send_saves_each_acknowledged_step_and_stops_before_the_next_review() {
                 assert_eq!(result.sent, 1);
                 assert_eq!(fake.get("count").trim(), "3");
                 assert_eq!(persisted.count(), 2);
+                assert!(persisted.unconfirmed("old").is_some());
+                assert!(persisted.unconfirmed("head").is_none());
+                assert_eq!(persisted.review_event(), Some(ReviewEvent::Approve));
+                let plan = plan_send(
+                    &persisted,
+                    &selection,
+                    &Preflight {
+                        head: fixture.head.clone(),
+                        pending_review: false,
+                    },
+                )
+                .unwrap();
+                assert_eq!(plan.unsendable, ["old"]);
             }
             "rejected" | "pending after 422" => {
                 assert_eq!(
@@ -1743,6 +1757,54 @@ fn send_saves_each_acknowledged_step_and_stops_before_the_next_review() {
             (scenario != "success").then_some(summary)
         );
     }
+}
+
+#[test]
+fn uncertain_reply_is_saved_and_excluded_from_the_next_send_plan() {
+    let fixture = Fixture::new();
+    let review = fixture.review(&fixture.head);
+    let fake = FakeGh::new();
+    let dirs = dirs(fake.temp.path());
+    let mut drafts = Drafts::load(&dirs, &pr()).unwrap();
+    drafts.add(draft_reply("uncertain", 42)).unwrap();
+    drafts.add(draft_reply("unattempted", 42)).unwrap();
+    fake.preflight(1, &fixture.head, false);
+    fake.response(2, 1, json!({}), "gh: lost connection");
+    let selection = SendSelection {
+        event: ReviewEvent::Comment,
+        summary: "",
+        loaded_head: &fixture.head,
+        versions: &[],
+        reply_roots: &HashSet::from([42]),
+        in_hunk: &|_, _| true,
+        empty_comment_fallback: false,
+    };
+    let result = send(
+        &fake.sink(),
+        &mut drafts,
+        &selection,
+        &review,
+        &mut HashSet::new(),
+    );
+    assert!(matches!(
+        result.stopped,
+        Some(Stopped::Send(SendError::Unknown { .. }))
+    ));
+    drop(drafts);
+    let persisted = Drafts::load(&dirs, &pr()).unwrap();
+    assert!(persisted.unconfirmed("uncertain").is_some());
+    assert!(persisted.unconfirmed("unattempted").is_none());
+    let plan = plan_send(
+        &persisted,
+        &selection,
+        &Preflight {
+            head: fixture.head.clone(),
+            pending_review: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(plan.unsendable, ["uncertain"]);
+    assert!(matches!(plan.steps.as_slice(), [Step::Reply { id, .. }] if id == "unattempted"));
 }
 
 fn thread(commit: &str, side: Side) -> Thread {
