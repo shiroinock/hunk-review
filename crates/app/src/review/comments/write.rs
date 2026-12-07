@@ -1728,6 +1728,18 @@ impl Review {
     }
 
     pub(in crate::review) fn fallback_composer(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let composer = self.unplaced_composer(cx)?;
+        Some(
+            div()
+                .id("fixed-comment-composer")
+                .debug_selector(|| "fixed-comment-composer".into())
+                .flex_none()
+                .child(composer)
+                .into_any_element(),
+        )
+    }
+
+    fn unplaced_composer(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let compose = self.comments.writing.compose.as_ref()?;
         if self.posted_editor_id().is_some() {
             return self.deleted_posted_editor(cx);

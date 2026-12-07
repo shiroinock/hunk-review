@@ -1970,7 +1970,6 @@ impl Review {
             .children(self.buried_pill(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.revealed_thread(cx))
-            .children(self.fallback_composer(cx))
             .into_any_element()
     }
 
@@ -2175,7 +2174,8 @@ impl Render for Review {
                                             .min_h_0()
                                             .child(body)
                                             .child(self.hover_input(cx)),
-                                    ),
+                                    )
+                                    .children(self.fallback_composer(cx)),
                             )
                             .child(status),
                     )

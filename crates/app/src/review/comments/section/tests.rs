@@ -1437,6 +1437,103 @@ fn delete_uses_the_waiting_read_and_reports_a_missing_target_without_send(cx: &m
 }
 
 #[gpui::test]
+fn disappearing_inline_edit_and_reply_move_to_the_fixed_composer(cx: &mut TestAppContext) {
+    for editing in [true, false] {
+        let fixture = Fixture::new();
+        let page = posted_comment_fixture(&fixture, "ok").replace(
+            r#""id":"visible","path":"file.txt""#,
+            r#""id":"visible","viewerCanReply":true,"path":"file.txt""#,
+        );
+        let path = fixture.temp.0.join("comments.json");
+        fs::write(&path, &page).unwrap();
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        click(
+            cx,
+            &review,
+            if editing {
+                "posted-edit-17"
+            } else {
+                "comment-reply-control"
+            },
+        );
+        set_posted_input(cx, &review, "Unsent text");
+        assert!(cx.debug_bounds("fixed-comment-composer").is_none());
+        let input = cx.update(|_, cx| {
+            let review = review.read(cx);
+            assert!(!review.in_comment_section());
+            review
+                .comments
+                .writing
+                .compose
+                .as_ref()
+                .unwrap()
+                .input
+                .clone()
+        });
+
+        let start = page.find(r#""id":"posted""#).unwrap();
+        let replacement = page[start..]
+            .replacen(
+                r#""id":"posted","fullDatabaseId":"17""#,
+                r#""id":"replacement","fullDatabaseId":"18""#,
+                1,
+            )
+            .replacen(
+                r#""replyTo":null"#,
+                r#""replyTo":{"fullDatabaseId":"17"}"#,
+                1,
+            );
+        fs::write(&path, format!("{}{replacement}", &page[..start])).unwrap();
+        cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+        wait_for_review(cx, &review);
+        assert!(cx.debug_bounds("fixed-comment-composer").is_some());
+        assert_eq!(cx.debug_bounds("posted-editor-deleted").is_some(), editing);
+        assert!(cx.update(|window, cx| {
+            assert_eq!(input.read(cx).text(), "Unsent text");
+            input.read(cx).focus_handle(cx).is_focused(window)
+        }));
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                assert!(!review.in_comment_section());
+                review.save_composer(cx);
+                assert!(review.comments.writing.compose.is_some());
+                assert_eq!(
+                    review.comments.writing.hint,
+                    Some("comments.refresh_deleted")
+                );
+                assert_eq!(review.drafts().count(), 0);
+            })
+        });
+        assert!(!fixture.temp.0.join("mutation-started").exists());
+    }
+}
+
+#[gpui::test]
+fn pr_reload_installs_incomplete_comments_without_restoring_old_entries(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_comment_fixture(&fixture, "ok");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    assert_eq!(cx.update(|_, cx| review.read(cx).threads().len()), 1);
+    fs::write(
+        fixture.temp.0.join("comments.json"),
+        r#"{"errors":[{"message":"partial"}],"data":{"viewer":{"login":"viewer"},"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false},"nodes":[null]}}}}}"#,
+    )
+    .unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+    wait_for_review(cx, &review);
+    assert_eq!(cx.update(|_, cx| review.read(cx).threads().len()), 1);
+    cx.update(|_, cx| review.update(cx, |review, cx| fixture.apply_successful_reload(review, cx)));
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.comments.threads.as_ref().unwrap().complete);
+        assert!(review.threads().is_empty());
+    });
+}
+
+#[gpui::test]
 fn installed_read_moves_deleted_editor_to_fixed_panel_and_reconciles_drafts(
     cx: &mut TestAppContext,
 ) {

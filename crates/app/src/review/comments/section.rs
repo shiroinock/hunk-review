@@ -728,7 +728,6 @@ impl Section {
                         .active()
                         .then(|| thread_panel(&self.thread, None, controls, cx)),
                 )
-                .children(review.fallback_composer(cx))
                 .into_any_element();
         };
         let diff = match &content.view {
@@ -780,7 +779,6 @@ impl Section {
                     .into_iter()
                     .flatten(),
             )
-            .children(review.fallback_composer(cx))
             .into_any_element()
     }
 }

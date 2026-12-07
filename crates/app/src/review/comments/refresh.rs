@@ -61,6 +61,7 @@ pub(super) struct Refresh {
     own_write: bool,
     own_reviews: HashSet<u64>,
     own_replies: HashSet<String>,
+    replace_on_next_read: bool,
     pub(super) raw_threads: Option<Threads>,
 }
 
@@ -240,6 +241,7 @@ impl Review {
             own_write: refresh.own_write,
             own_reviews: std::mem::take(&mut refresh.own_reviews),
             own_replies: std::mem::take(&mut refresh.own_replies),
+            replace_on_next_read: true,
             ..Refresh::default()
         };
     }
@@ -647,15 +649,15 @@ impl Review {
         self.comments.posted.deferred_read = false;
         self.comments.read_failed = false;
         self.record_installed_comment_read(started);
-        let (threads, raw_threads) =
-            if !threads.complete || threads.threads.iter().any(|thread| thread.truncated) {
-                (
-                    preserve_unread_comments(self.comments.threads.as_deref(), threads.clone()),
-                    Some(threads),
-                )
-            } else {
-                (threads, None)
-            };
+        let replace = std::mem::take(&mut self.comments.refresh.replace_on_next_read);
+        let (threads, raw_threads) = if !replace && !threads.complete {
+            (
+                preserve_unread_comments(self.comments.threads.as_deref(), threads.clone()),
+                Some(threads),
+            )
+        } else {
+            (threads, None)
+        };
         if self.comments.threads.as_deref() != Some(&threads) {
             for view in self.shown().iter().chain(self.section_diff_view()) {
                 view.blocks().borrow_mut().anchor_refresh_scroll = true;
@@ -816,14 +818,16 @@ fn checked_time(time: SystemTime) -> String {
 }
 
 fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Threads {
-    let Some(before) = before else { return after };
+    let Some(before) = before.filter(|_| !after.complete) else {
+        return after;
+    };
     let old: HashMap<_, _> = before
         .threads
         .iter()
         .map(|thread| (thread.id.as_str(), thread))
         .collect();
     for thread in &mut after.threads {
-        if (!after.complete || thread.truncated)
+        if !thread.truncated
             && let Some(previous) = old.get(thread.id.as_str())
         {
             let ids: HashSet<_> = thread
@@ -852,20 +856,18 @@ fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Thr
             }
         }
     }
-    if !after.complete {
-        let ids: HashSet<_> = after
+    let ids: HashSet<_> = after
+        .threads
+        .iter()
+        .map(|thread| thread.id.clone())
+        .collect();
+    after.threads.extend(
+        before
             .threads
             .iter()
-            .map(|thread| thread.id.clone())
-            .collect();
-        after.threads.extend(
-            before
-                .threads
-                .iter()
-                .filter(|thread| !ids.contains(&thread.id))
-                .cloned(),
-        );
-    }
+            .filter(|thread| !ids.contains(&thread.id))
+            .cloned(),
+    );
     after
 }
 
@@ -979,7 +981,7 @@ mod tests {
     }
 
     #[test]
-    fn partial_and_truncated_reads_keep_unseen_comments_without_inventing_completeness() {
+    fn only_incomplete_reads_restore_unseen_comments_outside_truncated_threads() {
         let thread = |id: &str, comments: &[&str], truncated| Thread {
             id: id.into(),
             truncated,
@@ -1018,7 +1020,13 @@ mod tests {
             read(true, vec![thread("a", &["root"], true)]),
         );
         assert_eq!(truncated.threads.len(), 1);
-        assert_eq!(truncated.threads[0].comments.len(), 2);
+        assert_eq!(truncated.threads[0].comments.len(), 1);
+        let truncated_partial = preserve_unread_comments(
+            Some(&before),
+            read(false, vec![thread("a", &["root"], true)]),
+        );
+        assert_eq!(truncated_partial.threads.len(), 2);
+        assert_eq!(truncated_partial.threads[0].comments.len(), 1);
         let complete = preserve_unread_comments(
             Some(&before),
             read(true, vec![thread("a", &["root"], false)]),
