@@ -377,6 +377,9 @@ impl Review {
                 .iter()
                 .any(|thread| thread.resolved && &thread.id == id)
         });
+        if threads.resolution_counts().0 == 0 {
+            self.comments.show_resolved_list = false;
+        }
         self.refresh_comment_view(&threads, cx);
         self.comments
             .panel_heights
@@ -691,7 +694,6 @@ impl Review {
         for (index, thread) in self.threads().iter().enumerate() {
             let location = self.resolve_comment_target(index, thread, ready, placed, cx);
             if !thread.resolved
-                && !thread.root_pending()
                 && location.buried
                 && let Some(files) = files_by_path.get(thread.path.as_bytes())
             {
@@ -785,7 +787,7 @@ impl Review {
         let historical = historical.and_then(resolve);
         CommentTarget {
             destination: normal.or(historical),
-            buried: normal.is_none(),
+            buried: normal.is_none() && !thread.root_pending(),
         }
     }
 

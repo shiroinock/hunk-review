@@ -272,11 +272,27 @@ fn gh_legacy_read_drops_empty_threads_even_when_the_root_is_unknown() {
     let unfiltered = fake.sink().threads_with_pending(&pr()).unwrap();
     assert_eq!(unfiltered.threads[0].rootless, Rootless::Unknown);
     assert!(unfiltered.threads[0].comments[0].pending);
-    assert_eq!(unfiltered.threads.len(), 2);
+    assert_eq!(unfiltered.threads.len(), 1);
     let filtered = fake.sink().threads(&pr()).unwrap();
     assert!(filtered.pending_review);
     assert!(!filtered.complete);
     assert!(filtered.threads.is_empty());
+}
+
+#[test]
+fn gh_read_with_pending_omits_empty_and_unreadable_threads_on_all_pages() {
+    let fake = FakeGh::new();
+    let empty = wire_thread("EMPTY", "LINE", json!(1), &[]);
+    let unreadable = wire_thread("UNREADABLE", "LINE", json!(1), &[Value::Null]);
+    let root = wire_comment(HEAD, 1, Value::Null, Value::Null);
+    let valid = wire_thread("VALID", "LINE", json!(1), &[root]);
+    fake.response(1, 0, response(&[empty], Some("next")), "");
+    fake.response(2, 0, response(&[unreadable, valid], None), "");
+
+    let result = fake.sink().threads_with_pending(&pr()).unwrap();
+    assert!(!result.complete);
+    assert_eq!(result.threads.len(), 1);
+    assert_eq!(result.threads[0].id, "VALID");
 }
 
 #[test]

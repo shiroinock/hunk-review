@@ -2037,12 +2037,39 @@ fn resolved_threads_can_be_shown_opened_and_hidden_from_the_list(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn resolved_list_closes_when_the_last_resolved_thread_is_reopened(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comments-resolved-hidden");
+    assert!(cx.debug_bounds("comment-thread-1").is_some());
+
+    for resolved in [false, true] {
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+                threads.threads[1].resolved = resolved;
+                review.update_comment_threads(threads, cx);
+                cx.notify();
+            });
+        });
+        wait_for_review(cx, &review);
+        assert_eq!(
+            cx.debug_bounds("comments-resolved-hidden").is_some(),
+            resolved
+        );
+        assert_eq!(cx.debug_bounds("comment-thread-1").is_some(), !resolved);
+    }
+}
+
+#[gpui::test]
 fn pending_roots_and_replies_are_drawn_without_counting_them(cx: &mut TestAppContext) {
     let fixture = Fixture::build_with_pending(false, false, false, true);
     let (review, cx) = writing_window(cx, &fixture);
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("timeline-comment-0").is_some());
     assert!(cx.debug_bounds("comment-thread-0").is_some());
+    assert!(cx.debug_bounds("comment-buried-0").is_none());
     assert!(cx.debug_bounds("comment-replies-0").is_none());
     assert!(cx.debug_bounds("comment-replies-3").is_none());
     assert!(cx.debug_bounds("review-send-notice").is_some());
@@ -2054,6 +2081,7 @@ fn pending_roots_and_replies_are_drawn_without_counting_them(cx: &mut TestAppCon
             assert!(threads.threads[3].comments[1].pending);
             assert!(!review.send_available());
             assert!(!review.buried_in_file(cx).unwrap_or_default().contains(&0));
+            assert!(!review.comment_targets(cx).threads[0].buried);
             let placement = &review.comments.placed.as_ref().unwrap().placement;
             assert_eq!(placement.threads.len(), threads.threads.len());
             assert_eq!((placement.unresolved, placement.resolved), (2, 1));

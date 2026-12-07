@@ -1013,6 +1013,9 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 .flatten()
                 .map(Comment::from)
                 .collect();
+            if comments.is_empty() {
+                return None;
+            }
             pending_review |= comments.iter().any(|comment| comment.pending);
             let root = comments.iter().position(|comment| !comment.is_reply);
             let rootless = if has_null_comment {
