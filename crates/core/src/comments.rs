@@ -269,7 +269,22 @@ pub trait ReviewSink {
         Ok(threads)
     }
     fn threads_with_pending(&self, pr: &PrRef) -> Result<Threads>;
+    /// Refresh callers handle warnings and retry limits at the window level.
+    fn threads_for_refresh(&self, pr: &PrRef) -> Result<Threads> {
+        self.threads_with_pending(pr)
+    }
     fn changed(&self, pr: &PrRef, etags: &Etags) -> Changed;
+    /// Report head before reading the comment pages so a slow page cannot delay it.
+    fn changed_with_head(
+        &self,
+        pr: &PrRef,
+        etags: &Etags,
+        report_head: &mut dyn FnMut(Result<HeadCheck>),
+    ) -> Result<CommentsCheck> {
+        let changed = self.changed(pr, etags);
+        report_head(changed.head);
+        changed.comments
+    }
     fn head(&self, pr: &PrRef, etag: Option<&str>) -> Result<HeadCheck>;
     fn preflight(&self, pr: &PrRef) -> Result<Preflight>;
     fn submit(
@@ -343,11 +358,11 @@ mutation($threadId: ID!) {
 }
 "#;
 
-impl ReviewSink for GhSink<'_> {
-    fn threads_with_pending(&self, pr: &PrRef) -> Result<Threads> {
+impl GhSink<'_> {
+    fn review_threads(&self, pr: &PrRef, report_warnings: bool) -> Result<Threads> {
         let pr = pr.canonical()?;
         let command = self.graphql(&pr, &QUERY.replace("PR_FIELDS", PR_FIELDS));
-        let mut warned = HashSet::new();
+        let mut warned = report_warnings.then(HashSet::new);
         let Page {
             mut threads,
             mut next,
@@ -368,6 +383,16 @@ impl ReviewSink for GhSink<'_> {
         }
         Ok(threads)
     }
+}
+
+impl ReviewSink for GhSink<'_> {
+    fn threads_with_pending(&self, pr: &PrRef) -> Result<Threads> {
+        self.review_threads(pr, true)
+    }
+
+    fn threads_for_refresh(&self, pr: &PrRef) -> Result<Threads> {
+        self.review_threads(pr, false)
+    }
 
     fn changed(&self, pr: &PrRef, etags: &Etags) -> Changed {
         Changed {
@@ -376,6 +401,16 @@ impl ReviewSink for GhSink<'_> {
                 .canonical()
                 .and_then(|pr| self.check_comment_pages(&pr, etags)),
         }
+    }
+
+    fn changed_with_head(
+        &self,
+        pr: &PrRef,
+        etags: &Etags,
+        report_head: &mut dyn FnMut(Result<HeadCheck>),
+    ) -> Result<CommentsCheck> {
+        report_head(self.head(pr, etags.head.as_deref()));
+        self.check_comment_pages(&pr.canonical()?, etags)
     }
 
     fn head(&self, pr: &PrRef, etag: Option<&str>) -> Result<HeadCheck> {
@@ -741,7 +776,7 @@ impl GhSink<'_> {
         anyhow::bail!(t("comments.invalid_rest_reply"))
     }
 
-    fn page(&self, command: &Command, warned: &mut HashSet<String>) -> Result<Page> {
+    fn page(&self, command: &Command, warned: &mut Option<HashSet<String>>) -> Result<Page> {
         let output = self
             .runner
             .run_output_timeout(command, GH_TIMEOUT)
@@ -755,6 +790,9 @@ impl GhSink<'_> {
             ));
         }
         let page = parsed?;
+        let Some(warned) = warned else {
+            return Ok(page);
+        };
         for error in &page.errors {
             let message = error.get("message").and_then(serde_json::Value::as_str);
             let message = message.map_or_else(|| error.to_string(), str::to_owned);

@@ -201,6 +201,9 @@ pub struct SendResult {
     /// Number of drafts acknowledged as sent, excluding the summary.
     pub sent: usize,
     pub reviews_sent: usize,
+    /// GitHub IDs from acknowledged writes, for filtering the next refresh notice.
+    pub review_ids: Vec<u64>,
+    pub reply_ids: Vec<String>,
     pub unsendable: Vec<String>,
     pub stopped: Option<Stopped>,
     pub rejected_commit: Option<String>,
@@ -366,6 +369,7 @@ fn execute(
                 })?;
                 result.sent += 1;
                 if let Some(node_id) = reply_node_id {
+                    result.reply_ids.push(node_id.clone());
                     acknowledged.ids.replies.push(node_id);
                     drafts.remove(&id);
                 } else {
@@ -408,6 +412,7 @@ fn execute(
                 result.reviews_sent += 1;
                 result.sent += ids.len();
                 if let Some(review_id) = review_database_id {
+                    result.review_ids.push(review_id);
                     acknowledged.ids.reviews.push(review_id);
                 }
                 for id in ids {

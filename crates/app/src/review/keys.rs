@@ -61,6 +61,7 @@ pub(super) enum Command {
     Hover,
     Mode,
     Compare,
+    ReloadComments,
     Escape,
     Tab(Direction),
     Close,
@@ -72,6 +73,7 @@ pub(super) struct KeyState {
     pub typing: bool,
     pr: bool,
     outside: bool,
+    refresh_banner: bool,
 }
 
 pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Option<Command> {
@@ -98,6 +100,7 @@ pub(super) fn resolve(key: Key<'_>, modifiers: Modifiers, state: KeyState) -> Op
         (Character("n"), _, _) => Some(Unviewed),
         (Named("space") | Character(" "), _, _) if state.pr => Some(Mark),
         (Character("v"), _, _) => Some(Mode),
+        (Character("r"), _, _) if state.refresh_banner => Some(ReloadComments),
         (Character("c"), _, _) if state.pr => Some(Compare),
         (Character("o"), _, _) if state.pr => Some(OpenBuried),
         (Character("a"), _, _) if state.pr => Some(Comment),
@@ -551,10 +554,17 @@ impl Review {
             typing: false,
             pr: matches!(tab, Some(TabId::Pr(_))),
             outside: matches!(tab, Some(TabId::Outside(_))),
+            refresh_banner: self.has_comment_refresh_banner(),
         }
     }
 
     pub(super) fn run_command(&mut self, command: Command, cx: &mut Context<Self>) {
+        if command == Command::ReloadComments {
+            if self.has_comment_refresh_banner() {
+                self.reload_checked_comments(cx);
+            }
+            return;
+        }
         if matches!(
             command,
             Command::File(_) | Command::Tab(_) | Command::Close | Command::Back | Command::Unviewed
@@ -1101,7 +1111,8 @@ mod tests {
                     KeyState {
                         typing: true,
                         pr: true,
-                        outside: true
+                        outside: true,
+                        ..KeyState::default()
                     }
                 ),
                 None

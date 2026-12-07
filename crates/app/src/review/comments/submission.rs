@@ -492,11 +492,14 @@ impl Review {
         let mut drafts = self.comments.writing.drafts.clone().unwrap();
         let comment_baseline = self
             .comments
-            .threads
-            .as_deref()
+            .refresh
+            .raw_threads
+            .as_ref()
+            .or(self.comments.threads.as_deref())
             .map(CommentBaseline::from_threads);
         let roots = self.reply_roots();
         let session = self.session.clone();
+        self.cancel_auto_comment_read();
         let task = cx.background_executor().spawn(async move {
             let sink = GhSink {
                 runner: &session.runner,
@@ -529,6 +532,9 @@ impl Review {
         result: SendResult,
         cx: &mut Context<Self>,
     ) {
+        if result.sent > 0 || result.reviews_sent > 0 {
+            self.note_send_receipts(&result);
+        }
         if let Some(error) = &result.unconfirmed_save_error
             && !error.is::<DraftsLocked>()
         {
@@ -581,7 +587,12 @@ impl Review {
 
     pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let delete_failure = self.delete_failure_notice(cx);
-        let notice = self.comments.writing.notice.as_ref();
+        let notice = self
+            .comments
+            .writing
+            .notice
+            .as_ref()
+            .filter(|notice| notice.0 != "comments.head_moved" || !self.refresh_has_new_head());
         let lock_notice = self
             .comments
             .writing

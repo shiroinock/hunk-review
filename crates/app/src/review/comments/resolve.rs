@@ -9,7 +9,10 @@ use super::{Review, State, warn_comments};
 impl Review {
     pub(super) fn toggle_resolved_thread(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.threads().iter().any(|thread| {
-            thread.id == id && thread.resolved && !self.posted_controls(thread, cx).active()
+            thread.id == id
+                && thread.resolved
+                && !self.posted_controls(thread, cx).active()
+                && !self.composing_reply_to(thread)
         }) {
             if !self.comments.expanded_resolved.remove(id) {
                 self.comments.expanded_resolved.insert(id.to_owned());
@@ -41,6 +44,7 @@ impl Review {
         let request = id.clone();
         self.comments.resolve_read_pending |= self.comments.read_task.is_some();
         self.cancel_comment_read();
+        self.cancel_auto_comment_read();
         self.comments.resolve_failed = None;
         self.comments.block_revision += 1;
         let task = cx.background_executor().spawn(async move {
@@ -77,6 +81,7 @@ impl Review {
         self.comments.block_revision += 1;
         match result {
             Ok(resolved) => {
+                self.note_comment_write();
                 // Even an earlier version's successful write can change what GitHub returns.
                 self.comments.resolve_read_pending = true;
                 if self.generation == generation {

@@ -336,6 +336,7 @@ fn wait_for_review_work(
                     "files",
                 ),
                 (comments.read_task.is_some(), "comment read"),
+                (review.auto_comment_read_pending(), "automatic comment read"),
                 (comments.posted.busy(), "posted comment write"),
                 (comments.writing.draft_lock_retry.is_some(), "draft lock retry"),
                 (comments.placement_task.is_some(), "comment placement"),
@@ -1153,7 +1154,178 @@ fn posted_delete_cancels_and_checks_the_reread_for_missing_comments(cx: &mut Tes
 }
 
 #[gpui::test]
-fn posted_read_held_by_editor_does_not_age_drafts_and_retries_on_close(cx: &mut TestAppContext) {
+fn timed_refresh_uses_etags_and_r_applies_the_waiting_result(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    let root = &fixture.temp.0;
+    let page = posted_comment_fixture(&fixture, "ok");
+    let gh = root.join("bin/gh");
+    let original = fs::read_to_string(&gh).unwrap();
+    let conditional = r#"#!/bin/sh
+set -eu
+root="${0%/*}/.."
+case "$*" in
+  *" -i "*"/comments?per_page=100&page=1")
+    printf '%s\n' "$*" >> "$root/rest.log"
+    etag=$(cat "$root/etag")
+    case "$*" in
+      *"If-None-Match: $etag"*) printf 'HTTP/2.0 304 Not Modified\r\n\r\n'; exit 1 ;;
+    esac
+    printf 'HTTP/2.0 200 OK\r\nETag: %s\r\n\r\n[]\n' "$etag"
+    exit 0 ;;
+  *" -i "*"/pulls/"*)
+    printf 'HTTP/2.0 200 OK\r\nETag: head\r\n\r\n{"head":{"sha":"%s"}}\n' "$(cat "$root/rest-head")"
+    exit 0 ;;
+  *" graphql "*) printf 'read\n' >> "$root/graphql.log" ;;
+esac
+"#;
+    fs::write(
+        &gh,
+        format!(
+            "{conditional}{}",
+            original.lines().skip(1).collect::<Vec<_>>().join("\n")
+        ),
+    )
+    .unwrap();
+    fs::write(root.join("etag"), "empty").unwrap();
+    fs::write(root.join("rest-head"), &fixture.head).unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| review.update(cx, |review, cx| review.comment_activation(true, cx)));
+    let count_reads = || {
+        fs::read_to_string(root.join("graphql.log"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    let initial = count_reads();
+    advance_resize_clock(cx, 180_000);
+    wait_for_review(cx, &review);
+    assert_eq!(count_reads(), initial + 1);
+    assert!(cx.debug_bounds("comment-refresh-banner").is_none());
+    cx.simulate_keystrokes("r");
+    wait_for_review(cx, &review);
+    assert_eq!(count_reads(), initial + 1);
+
+    let changed = page.replace(r"First line\nSecond line", "Changed outside");
+    fs::write(root.join("comments.json"), changed).unwrap();
+    fs::write(root.join("etag"), "empty-again").unwrap();
+    advance_resize_clock(cx, 180_000);
+    wait_for_review(cx, &review);
+    let rest = fs::read_to_string(root.join("rest.log")).unwrap();
+    assert!(rest.contains("If-None-Match: empty"));
+    assert_eq!(count_reads(), initial + 1);
+    for _ in 0..4 {
+        advance_resize_clock(cx, 180_000);
+        wait_for_review(cx, &review);
+    }
+    assert_eq!(count_reads(), initial + 2);
+    assert!(cx.debug_bounds("comment-refresh-banner").is_some());
+    cx.update(|_, cx| {
+        assert_eq!(
+            review.read(cx).threads()[0].comments[0].body,
+            "First line\nSecond line"
+        )
+    });
+    cx.simulate_keystrokes("r");
+    draw(cx);
+    assert!(cx.debug_bounds("comment-refresh-banner").is_none());
+    cx.update(|_, cx| {
+        assert_eq!(
+            review.read(cx).threads()[0].comments[0].body,
+            "Changed outside"
+        )
+    });
+
+    cx.update(|_, cx| review.update(cx, |review, cx| review.comment_activation(false, cx)));
+    advance_resize_clock(cx, 180_000);
+    wait_for_review(cx, &review);
+    assert_eq!(count_reads(), initial + 2);
+    fs::write(
+        root.join("rest-head"),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
+    .unwrap();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comments.writing.send_task = Some(Task::ready(()));
+            review.comment_activation(true, cx);
+        })
+    });
+    assert_eq!(count_reads(), initial + 2);
+    cx.update(|_, cx| review.update(cx, |review, _| review.comments.writing.send_task = None));
+    wait_for_review(cx, &review);
+    assert_eq!(count_reads(), initial + 3);
+    assert!(cx.debug_bounds("head-refresh-banner").is_some());
+}
+
+#[gpui::test]
+fn acknowledged_send_is_not_reported_as_external_after_its_read_fails(cx: &mut TestAppContext) {
+    use hunk_review_core::send::SendResult;
+
+    let fixture = Fixture::with_file_comment(true);
+    posted_comment_fixture(&fixture, "ok");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let before = review.comments.threads.as_deref().unwrap().clone();
+            let now = cx.background_executor().now();
+            let old_order = review.comments.refresh.begin_graphql(now);
+            let own = [
+                Comment {
+                    id: "reply-sent-here".into(),
+                    author: Some("viewer".into()),
+                    ..Comment::default()
+                },
+                Comment {
+                    id: "review-sent-here".into(),
+                    author: Some("viewer".into()),
+                    review_database_id: Some(900),
+                    ..Comment::default()
+                },
+            ];
+            let external = Comment {
+                id: "reply-sent-in-browser".into(),
+                author: Some("viewer".into()),
+                ..Comment::default()
+            };
+            let mut after = before.clone();
+            after.threads[0].comments.extend(own);
+            after.threads[0].comments.push(external);
+            review.note_send_receipts(&SendResult {
+                reply_ids: vec!["reply-sent-here".into()],
+                review_ids: vec![900],
+                ..SendResult::default()
+            });
+            review.comments.read_failed = true;
+            let order = review.comments.refresh.begin_graphql(now);
+            review.finish_auto_comment_read(
+                order,
+                std::time::SystemTime::now(),
+                (after, HashMap::new()),
+                cx,
+            );
+            assert!(!review.comments.read_failed);
+            assert_eq!(review.threads()[0].comments.len(), 4);
+            assert_eq!(review.comment_refresh_changes().unwrap().new_comments, 1);
+            review.finish_auto_comment_read(
+                old_order,
+                std::time::SystemTime::now(),
+                (before, HashMap::new()),
+                cx,
+            );
+            assert_eq!(review.threads()[0].comments.len(), 4);
+            assert_eq!(review.comment_refresh_changes().unwrap().new_comments, 1);
+            review.reload_checked_comments(cx);
+            assert!(!review.has_comment_refresh_banner());
+        })
+    });
+}
+
+#[gpui::test]
+fn installed_read_moves_deleted_editor_to_fixed_panel_and_reconciles_drafts(
+    cx: &mut TestAppContext,
+) {
     use hunk_review_core::drafts::Draft;
 
     let fixture = Fixture::with_file_comment(true);
@@ -1188,29 +1360,25 @@ fn posted_read_held_by_editor_does_not_age_drafts_and_retries_on_close(cx: &mut 
     cx.update(|_, cx| {
         let review = review.read(cx);
         assert!(!review.comments.read_failed);
-        assert!(review.comments.posted.deferred_read);
-        assert_eq!(review.threads()[0].comments[0].database_id, Some(17));
-        assert!(
+        assert!(!review.comments.posted.deferred_read);
+        assert_eq!(review.threads()[0].comments[0].database_id, Some(18));
+        assert_eq!(review.drafts().count(), 0);
+        assert_eq!(review.posted_editor_id(), Some(17));
+        assert_eq!(
             review
                 .comments
                 .writing
-                .drafts
+                .compose
                 .as_ref()
                 .unwrap()
-                .unconfirmed(&id)
-                .is_some()
+                .input
+                .read(cx)
+                .text(),
+            "First line\nSecond line"
         );
     });
-    cx.update(|_, cx| {
-        review.update(cx, |review, cx| {
-            review.submit_review(cx);
-            assert_eq!(
-                review.comments.writing.hint,
-                Some("comments.send_after_posted_control")
-            );
-            assert!(review.comments.writing.send_task.is_none());
-        })
-    });
+    assert!(cx.debug_bounds("posted-editor").is_some());
+    assert!(cx.debug_bounds("posted-editor-deleted").is_some());
 
     cx.simulate_keystrokes("escape");
     wait_for_review(cx, &review);
@@ -1219,6 +1387,7 @@ fn posted_read_held_by_editor_does_not_age_drafts_and_retries_on_close(cx: &mut 
         assert!(!review.comments.read_failed);
         assert_eq!(review.threads()[0].comments[0].database_id, Some(18));
         assert_eq!(review.drafts().count(), 0);
+        assert!(review.posted_editor_id().is_none());
     });
 }
 
@@ -3768,6 +3937,13 @@ fn resizing_blocks_preserves_the_fractional_scroll_position(cx: &mut TestAppCont
         view.set_blocks(revision, vec![block(3.0 * ROW)], cx);
         assert_eq!(handle.offset(), point(px(-5.0), px(-5.0 * ROW - 7.0)));
         assert!(scroll.0.borrow().deferred_scroll_to_item.is_none());
+
+        // When the top is inside a comment, refresh anchors the next visible
+        // source row instead of keeping that offset into the comment panel.
+        handle.set_offset(point(px(-5.0), px(-ROW - 7.0)));
+        view.blocks().borrow_mut().anchor_refresh_scroll = true;
+        view.set_blocks(revision + 1, vec![block(5.0 * ROW)], cx);
+        assert_eq!(handle.offset(), point(px(-5.0), px(-3.0 * ROW - 7.0)));
     });
 }
 
@@ -4857,6 +5033,7 @@ fn section_reveals_the_block_for_an_anchor_taller_than_the_viewport(cx: &mut Tes
                     thread,
                     now: fixture.head.clone(),
                     content: None,
+                    refresh_scroll: None,
                     _task: Task::ready(()),
                 };
                 let old = Text::new("context\n".repeat(120).into_bytes());
@@ -6670,7 +6847,7 @@ while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "$line"; done < "$ro
             runner: &session.runner,
             gh: &session.gh,
         };
-        super::super::fetch_review_comments(&sink, &opened, &session)
+        super::super::fetch_review_comments(&sink, &opened, &session, false)
     });
     let start = Instant::now();
     while !root.join("started").is_file() && start.elapsed() < Duration::from_secs(5) {

@@ -118,6 +118,7 @@ pub(super) struct ThreadControls {
     pub pending: bool,
     pub collapsed: bool,
     pub inline: bool,
+    pub replying: bool,
     pub posted: super::edit::PostedControls,
 }
 
@@ -133,6 +134,7 @@ impl Review {
         cx: &Context<Self>,
     ) -> ThreadControls {
         let posted = self.posted_controls(thread, cx);
+        let replying = self.composing_reply_to(thread);
         ThreadControls {
             review: cx.weak_entity(),
             pending: self.comments.resolving.contains_key(&thread.id)
@@ -140,8 +142,10 @@ impl Review {
                 || posted.active(),
             collapsed: thread.resolved
                 && !posted.active()
+                && !replying
                 && !self.comments.expanded_resolved.contains(&thread.id),
             inline,
+            replying,
             posted,
         }
     }
@@ -319,6 +323,9 @@ impl Review {
             view.blocks().borrow_mut().has_posted_controls = posted;
             self.writing_blocks(file, view, &mut blocks, window, cx);
             view.set_blocks(revision, blocks, cx);
+        }
+        if !waiting {
+            view.blocks().borrow_mut().anchor_refresh_scroll = false;
         }
     }
 

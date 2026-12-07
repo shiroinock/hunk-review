@@ -84,7 +84,7 @@ impl Mutation {
     }
 }
 
-fn posted_comment(threads: &[Thread], id: u64) -> Option<(&Thread, &Comment)> {
+pub(super) fn posted_comment(threads: &[Thread], id: u64) -> Option<(&Thread, &Comment)> {
     threads.iter().find_map(|thread| {
         thread
             .comments
@@ -158,6 +158,7 @@ impl Review {
         {
             return;
         }
+        self.apply_checked_edit_target(id, cx);
         let Some((_, comment)) = posted_comment(self.threads(), id)
             .filter(|(_, comment)| comment.can_edit && !comment.pending)
         else {
@@ -393,6 +394,10 @@ impl Review {
         if self.posted_change_blocked(cx) || self.comments.writing.discard.is_some() {
             return;
         }
+        if posted_comment(self.threads(), id).is_none() {
+            self.transient_notice("comments.refresh_deleted", cx);
+            return;
+        }
         let Some(compose) = &self.comments.writing.compose else {
             return;
         };
@@ -430,6 +435,7 @@ impl Review {
         let pr = ready.opened.pr.clone();
         let session = self.session.clone();
         self.cancel_comment_read();
+        self.cancel_auto_comment_read();
         self.clear_hint();
         let editing = matches!(mutation, Mutation::Edit { .. });
         let task = cx.background_executor().spawn(async move {
@@ -461,6 +467,7 @@ impl Review {
         self.comments.posted.task = None;
         match (mutation, result) {
             (Mutation::Edit { id, body }, Ok(())) => {
+                self.note_comment_write();
                 self.finish_posted_editor(&body, cx);
                 if let Some(threads) = &self.comments.threads {
                     let mut threads = (**threads).clone();
@@ -479,6 +486,7 @@ impl Review {
                 }
             }
             (Mutation::Delete { id, thread }, Ok(())) => {
+                self.note_comment_write();
                 self.close_posted_delete();
                 if let Some(threads) = &self.comments.threads {
                     let mut threads = (**threads).clone();
@@ -506,7 +514,7 @@ impl Review {
         self.comments.writing.discard = None;
     }
 
-    /// Keep the last visible comment while an editor or a failed deletion needs its row.
+    /// Verify the mutation against the raw server response, before filling unread gaps.
     pub(super) fn finish_posted_read(
         &mut self,
         result: &anyhow::Result<(Threads, HashMap<String, bool>)>,
@@ -521,6 +529,7 @@ impl Review {
                             .and_then(|threads| posted_comment(&threads.threads, id))
                             .is_some_and(|(_, comment)| same_body(&comment.body, &body));
                     if verified {
+                        self.note_comment_write();
                         self.finish_posted_editor(&body, cx);
                     } else {
                         self.comments.posted.edit_error = Some(redact(&error.to_string()));
@@ -529,6 +538,7 @@ impl Review {
                 }
                 Mutation::Delete { id, thread } => {
                     if threads.is_some_and(|threads| deletion_confirmed(threads, id, &thread)) {
+                        self.note_comment_write();
                         self.close_posted_delete();
                     } else {
                         self.show_posted_delete_failure(&error, cx);
@@ -550,8 +560,80 @@ impl Review {
             self.close_posted_delete();
             self.write_changed(cx);
         }
-        self.posted_editor_id()
-            .is_none_or(|id| posted_comment(&threads.threads, id).is_some())
+        true
+    }
+
+    pub(super) fn reconcile_posted_controls(&mut self, threads: &Threads) {
+        if let Some(confirm) = &self.comments.posted.delete {
+            let before = posted_comment(self.threads(), confirm.id);
+            let after = posted_comment(&threads.threads, confirm.id);
+            if match (before, after) {
+                (_, None) => true,
+                (Some((_, before)), Some((_, after))) => {
+                    !same_body(&before.body, &after.body)
+                        || before.minimized != after.minimized
+                        || before.minimized_reason != after.minimized_reason
+                }
+                _ => false,
+            } {
+                self.close_posted_delete();
+            }
+        }
+        if let Some(id) = self.posted_editor_id()
+            && posted_comment(self.threads(), id).is_some()
+            && posted_comment(&threads.threads, id).is_none()
+        {
+            self.comments.posted.focus_editor = true;
+        }
+        if let Some(Destination::Reply { thread, root }) = self
+            .comments
+            .writing
+            .compose
+            .as_ref()
+            .map(|compose| &compose.destination)
+            && self.threads().iter().any(|previous| {
+                previous.id == *thread && super::write::thread_root(previous) == Some(*root)
+            })
+            && !threads
+                .threads
+                .iter()
+                .any(|next| next.id == *thread && super::write::thread_root(next) == Some(*root))
+        {
+            self.comments.posted.focus_editor = true;
+        }
+    }
+
+    pub(super) fn deleted_posted_editor(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let id = self.posted_editor_id()?;
+        if posted_comment(self.threads(), id).is_some() {
+            return None;
+        }
+        let compose = self.comments.writing.compose.as_ref()?;
+        let editor = PostedEditor {
+            id,
+            input: compose.input.clone(),
+            can_save: false,
+            error: self.comments.posted.edit_error.clone(),
+        };
+        Some(
+            div()
+                .id("posted-editor-deleted")
+                .debug_selector(|| "posted-editor-deleted".into())
+                .p(px(space::S3))
+                .child(
+                    div()
+                        .text_color(hsla(cx.palette().warning))
+                        .child(t("comments.refresh_deleted")),
+                )
+                .child(PostedControls::editor_content(
+                    &editor,
+                    false,
+                    false,
+                    &cx.weak_entity(),
+                    cx,
+                ))
+                .into_any_element(),
+        )
     }
 }
 
@@ -728,6 +810,22 @@ impl PostedControls {
             .editor
             .as_ref()
             .filter(|editor| Some(editor.id) == comment.database_id)?;
+        Some(Self::editor_content(
+            editor,
+            self.waiting,
+            self.sending_edit,
+            review,
+            cx,
+        ))
+    }
+
+    fn editor_content(
+        editor: &PostedEditor,
+        waiting: bool,
+        sending_edit: bool,
+        review: &WeakEntity<Review>,
+        cx: &App,
+    ) -> AnyElement {
         let save = {
             let review = review.clone();
             move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
@@ -735,56 +833,54 @@ impl PostedControls {
             }
         };
         let cancel = review.clone();
-        Some(
-            div()
-                .id("posted-editor")
-                .key_context("PostedCommentAction PostedCommentEditor")
-                .debug_selector(|| "posted-editor".into())
-                .flex()
-                .flex_col()
-                .gap(px(space::S2))
-                .child(editor.input.clone())
-                .child(
-                    div()
-                        .text_color(hsla(cx.palette().muted))
-                        .child(t("comments.edit_direct")),
+        div()
+            .id("posted-editor")
+            .key_context("PostedCommentAction PostedCommentEditor")
+            .debug_selector(|| "posted-editor".into())
+            .flex()
+            .flex_col()
+            .gap(px(space::S2))
+            .child(editor.input.clone())
+            .child(
+                div()
+                    .text_color(hsla(cx.palette().muted))
+                    .child(t("comments.edit_direct")),
+            )
+            .children(editor.error.as_ref().map(|error| {
+                failure("posted-edit-failed", t("comments.edit_failed"), error, cx).child(
+                    Button::new("retry-posted-edit", t("comments.drafts_retry"))
+                        .size(Size::Sm)
+                        .disabled(waiting || !editor.can_save)
+                        .on_click(save.clone()),
                 )
-                .children(editor.error.as_ref().map(|error| {
-                    failure("posted-edit-failed", t("comments.edit_failed"), error, cx).child(
-                        Button::new("retry-posted-edit", t("comments.drafts_retry"))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S2))
+                    .child(
+                        Button::new("cancel-posted-edit", t("comments.cancel"))
                             .size(Size::Sm)
-                            .disabled(self.waiting || !editor.can_save)
-                            .on_click(save.clone()),
+                            .disabled(sending_edit)
+                            .on_click(move |_, _, cx| {
+                                let _ = cancel.update(cx, Review::cancel_compose);
+                            }),
                     )
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2))
-                        .child(
-                            Button::new("cancel-posted-edit", t("comments.cancel"))
-                                .size(Size::Sm)
-                                .disabled(self.sending_edit)
-                                .on_click(move |_, _, cx| {
-                                    let _ = cancel.update(cx, Review::cancel_compose);
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("posted-save")
-                                .debug_selector(|| "posted-save".into())
-                                .child(
-                                    Button::new("save-posted-edit", t("comments.save"))
-                                        .size(Size::Sm)
-                                        .variant(Variant::Primary)
-                                        .disabled(self.waiting || !editor.can_save)
-                                        .on_click(save),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
+                    .child(
+                        div()
+                            .id("posted-save")
+                            .debug_selector(|| "posted-save".into())
+                            .child(
+                                Button::new("save-posted-edit", t("comments.save"))
+                                    .size(Size::Sm)
+                                    .variant(Variant::Primary)
+                                    .disabled(waiting || !editor.can_save)
+                                    .on_click(save),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     pub(super) fn confirmation(

@@ -24,6 +24,7 @@ use super::{DiffView, FileState, Review, Session, State, TabId};
 mod blocks;
 mod edit;
 mod range;
+mod refresh;
 mod resolve;
 mod section;
 mod submission;
@@ -33,6 +34,7 @@ mod write;
 pub(super) struct ReviewComments {
     writing: write::Writing,
     posted: edit::PostedComments,
+    refresh: refresh::Refresh,
     read_generation: u64,
     read_task: Option<Task<()>>,
     threads: Option<Arc<Threads>>,
@@ -173,13 +175,27 @@ fn fetch_review_comments(
     sink: &dyn ReviewSink,
     opened: &Opened,
     session: &Session,
+    automatic: bool,
 ) -> anyhow::Result<(Threads, HashMap<String, bool>)> {
-    let threads = sink.threads_with_pending(&opened.pr)?;
+    let threads = if automatic {
+        sink.threads_for_refresh(&opened.pr)?
+    } else {
+        sink.threads_with_pending(&opened.pr)?
+    };
+    let versions = retain_comment_versions(&threads, opened, session);
+    Ok((threads, versions))
+}
+
+fn retain_comment_versions(
+    threads: &Threads,
+    opened: &Opened,
+    session: &Session,
+) -> HashMap<String, bool> {
     let url = opened.pr.https_url();
     let review = opened.interdiff(session, &url);
-    opened.with_attempted(|attempted| comments::retain_commits(&threads, &review, attempted));
+    opened.with_attempted(|attempted| comments::retain_commits(threads, &review, attempted));
 
-    let versions = threads
+    threads
         .threads
         .iter()
         .filter_map(|thread| thread.commit.as_deref())
@@ -193,8 +209,7 @@ fn fetch_review_comments(
                 .is_some();
             (oid.to_owned(), available)
         })
-        .collect();
-    Ok((threads, versions))
+        .collect()
 }
 
 fn place(
@@ -320,13 +335,19 @@ impl Review {
         let session = self.session.clone();
         self.comments.resolve_read_pending = false;
         self.cancel_comment_read();
+        self.cancel_auto_comment_read();
+        let read_order = self
+            .comments
+            .refresh
+            .begin_graphql(cx.background_executor().now());
+        let started = std::time::SystemTime::now();
         let generation = self.comments.read_generation;
         let task = cx.background_executor().spawn(async move {
             let sink = GhSink {
                 runner: &session.runner,
                 gh: &session.gh,
             };
-            fetch_review_comments(&sink, &opened, &session)
+            fetch_review_comments(&sink, &opened, &session, false)
         });
         self.comments.read_task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -335,18 +356,17 @@ impl Review {
                     return;
                 }
                 this.comments.read_task = None;
+                if this.comments.refresh.read_is_stale(read_order) {
+                    this.schedule_comment_refresh(cx);
+                    cx.notify();
+                    return;
+                }
                 let install = this.finish_posted_read(&result, cx);
                 match result {
                     Ok((threads, versions)) if install => {
-                        this.comments.posted.deferred_read = false;
-                        this.comments.read_failed = false;
-                        if !this.update_comment_threads(threads, cx)
-                            && this.comments.comment_versions != versions
-                        {
-                            // Comments can become placeable after a retention retry.
-                            this.refresh_comment_placement();
-                        }
-                        this.comments.comment_versions = versions;
+                        this.install_manual_comment_read(
+                            read_order, started, threads, versions, cx,
+                        );
                     }
                     Ok(_) => {
                         this.comments.posted.deferred_read = true;
@@ -354,10 +374,12 @@ impl Review {
                     }
                     Err(error) => {
                         this.comments.read_failed = true;
+                        this.comments.refresh.clear_comment_etags();
                         warn_comments(&this.session, "comments.error", &error);
                     }
                 }
                 this.sync_comment_placement(cx);
+                this.schedule_comment_refresh(cx);
                 cx.notify();
             });
         }));
@@ -369,6 +391,7 @@ impl Review {
 
     /// Update thread details and report whether the placement was invalidated.
     fn update_comment_threads(&mut self, threads: Threads, cx: &mut Context<Self>) -> bool {
+        self.comments.refresh.raw_threads = None;
         let previous = self.comments.threads.as_deref();
         if previous == Some(&threads) {
             return false;
@@ -910,6 +933,9 @@ impl Review {
         let Some(reveal) = self.comments.reveal.as_ref() else {
             return;
         };
+        if !reveal.pending && self.posted_controls(&reveal.thread, cx).active() {
+            return;
+        }
         if !reveal.pending
             && !reveal
                 .target

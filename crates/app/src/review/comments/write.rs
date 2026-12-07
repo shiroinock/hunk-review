@@ -342,6 +342,10 @@ impl Review {
         }
     }
 
+    pub(super) fn record_installed_comment_read(&mut self, started: SystemTime) {
+        self.comments.writing.comment_read_started = Some((self.comments.read_generation, started));
+    }
+
     pub(super) fn waiting_for_send_baseline(&self) -> bool {
         self.comments.writing.send_read_after.is_some()
     }
@@ -473,7 +477,13 @@ impl Review {
             && (drafts.has_unconfirmed() || drafts.has_confirmation_to_revisit())
         {
             let was_waiting = drafts.review_is_unconfirmed();
-            if drafts.reconcile_at(threads, read_at) {
+            let observed = self
+                .comments
+                .refresh
+                .raw_threads
+                .as_ref()
+                .unwrap_or(threads);
+            if drafts.reconcile_at(observed, read_at) {
                 self.comments.writing.reconciled_dirty = true;
                 if was_waiting && !drafts.review_is_unconfirmed() {
                     self.restore_reconciled_review(cx);
@@ -937,6 +947,10 @@ impl Review {
         let (Some(compose), Some(mut drafts)) = (&writing.compose, writing.drafts.clone()) else {
             return;
         };
+        if let Some(reason) = self.unavailable_reply_destination(compose) {
+            self.transient_notice(reason, cx);
+            return;
+        }
         let body = compose.input.read(cx).text();
         if body.trim().is_empty() || writing.discard.is_some() {
             return;
@@ -1439,15 +1453,43 @@ impl Review {
             .into_any_element()
     }
 
+    fn unavailable_reply_destination(&self, compose: &Composer) -> Option<&'static str> {
+        let Destination::Reply { thread, root } = &compose.destination else {
+            return None;
+        };
+        match self.threads().iter().find(|entry| entry.id == *thread) {
+            None => Some("comments.thread_removed"),
+            Some(entry) if thread_root(entry) != Some(*root) => Some("comments.refresh_deleted"),
+            _ => None,
+        }
+    }
+
+    pub(super) fn composing_reply_to(&self, thread: &Thread) -> bool {
+        self.comments
+            .writing
+            .compose
+            .as_ref()
+            .is_some_and(|compose| {
+                matches!(&compose.destination, Destination::Reply { thread: id, root }
+                if *id == thread.id && thread_root(thread) == Some(*root))
+            })
+    }
+
     fn composer_element(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.posted_editor_id().is_some() {
             return None;
         }
         let compose = self.comments.writing.compose.as_ref()?;
+        let unavailable = self.unavailable_reply_destination(compose);
         Some(
             panel(cx)
                 .id("comment-composer")
                 .debug_selector(|| "comment-composer".into())
+                .children(unavailable.map(|reason| {
+                    div()
+                        .text_color(hsla(cx.palette().warning))
+                        .child(t(reason))
+                }))
                 .child(compose.input.clone())
                 .child(
                     div()
@@ -1458,6 +1500,7 @@ impl Review {
                                 .size(Size::Sm)
                                 .disabled(
                                     self.writes_wait()
+                                        || unavailable.is_some()
                                         || !self.drafts_writable()
                                         || compose.input.read(cx).text().trim().is_empty(),
                                 )
@@ -1685,7 +1728,13 @@ impl Review {
     }
 
     pub(in crate::review) fn fallback_composer(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        self.comments.writing.compose.as_ref()?;
+        let compose = self.comments.writing.compose.as_ref()?;
+        if self.posted_editor_id().is_some() {
+            return self.deleted_posted_editor(cx);
+        }
+        if self.unavailable_reply_destination(compose).is_some() {
+            return self.composer_element(cx);
+        }
         let view = if self.in_comment_section() {
             self.section_diff_view().cloned()
         } else {
