@@ -2060,7 +2060,9 @@ impl Render for Review {
                 if this.write_handles_keys(&stroke.key, window, cx) {
                     return;
                 }
-                if matches!(stroke.key.as_str(), "escape" | "esc") && this.escape_writing(cx) {
+                if matches!(stroke.key.as_str(), "escape" | "esc")
+                    && this.escape_writing(window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }

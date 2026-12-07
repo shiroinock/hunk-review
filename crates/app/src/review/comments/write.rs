@@ -814,8 +814,12 @@ impl Review {
         false
     }
 
-    pub(in crate::review) fn escape_writing(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.cancel_posted_delete(cx) {
+    pub(in crate::review) fn escape_writing(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.cancel_visible_posted_delete(window, cx) {
             return true;
         }
         if self.comments.writing.compose.is_some() {
@@ -911,11 +915,8 @@ impl Review {
             self.save_posted_comment(id, cx);
             return;
         }
-        if self.comments.posted.busy() {
+        if self.writes_wait() {
             self.transient_notice("comments.busy", cx);
-            return;
-        }
-        if self.draft_lock_retry_blocks_write(cx) {
             return;
         }
         if !self.drafts_writable() {

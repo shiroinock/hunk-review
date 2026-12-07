@@ -888,11 +888,11 @@ fn posted_edit_discards_safely_and_keeps_a_successful_body_after_read_failure(
     assert!(cx.debug_bounds("posted-editor").is_some());
 
     fs::write(root.join("fail-read"), "").unwrap();
-    cx.update(|_, cx| {
+    cx.update(|window, cx| {
         review.update(cx, |review, cx| {
             review.save_composer(cx);
             assert!(review.comments.posted.sending());
-            assert!(review.escape_writing(cx));
+            assert!(review.escape_writing(window, cx));
             assert_eq!(review.comments.writing.hint, Some("comments.busy"));
             assert!(!review.write_close(cx));
             review.reload(cx);
@@ -998,12 +998,11 @@ fn posted_delete_cancels_and_checks_the_reread_for_missing_comments(cx: &mut Tes
         if result == "ok" {
             click(cx, &review, "posted-delete-confirm");
         } else {
-            cx.update(|_, cx| {
+            cx.update(|window, cx| {
                 review.update(cx, |review, cx| {
                     review.confirm_posted_delete(17, cx);
                     assert!(review.comments.posted.sending());
-                    assert!(review.escape_writing(cx));
-                    assert_eq!(review.comments.writing.hint, Some("comments.busy"));
+                    assert!(!review.escape_writing(window, cx));
                     assert!(!review.write_close(cx));
                 })
             });
@@ -1334,10 +1333,35 @@ fn posted_delete_failure_is_reported_after_moving_to_another_file(cx: &mut TestA
             "{result}"
         );
         assert!(cx.update(|window, _| focus.is_focused(window)));
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(
+            cx.debug_bounds("posted-delete-notice").is_some(),
+            "Escape must ignore the hidden confirmation"
+        );
         click(cx, &review, "comment-thread-0");
         assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
         assert!(
             cx.debug_bounds("posted-delete-failed").is_some(),
+            "{result}"
+        );
+        if result == "rejected" {
+            click(cx, &review, "posted-delete-cancel");
+        } else {
+            fs::write(
+                fixture.temp.0.join("mutation-comments.json"),
+                r#"{"data":{"viewer":{"login":"viewer"},"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#,
+            )
+            .unwrap();
+            cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+            wait_for_review(cx, &review);
+        }
+        assert!(
+            cx.debug_bounds("posted-delete-confirmation").is_none(),
+            "{result}"
+        );
+        assert!(
+            cx.debug_bounds("posted-delete-notice").is_none(),
             "{result}"
         );
     }
@@ -1354,13 +1378,19 @@ fn posted_delete_restores_tab_order_to_the_surviving_thread(cx: &mut TestAppCont
     click(cx, &review, "posted-delete-18");
     click(cx, &review, "posted-delete-confirm");
     assert!(cx.debug_bounds("posted-delete-confirmation").is_none());
-    cx.update(|window, cx| {
+    let restored = cx.update(|window, cx| {
         let review = review.read(cx);
         let controls = review.posted_controls(&review.threads()[0], cx);
-        assert!(controls.panel_focus.unwrap().is_focused(window));
+        assert!(controls.panel_focus.is_none());
+        assert!(review.write_handles_keys("enter", window, cx));
+        window.focused(cx).unwrap()
     });
     cx.simulate_keystrokes("tab");
     draw(cx);
+    assert!(cx.update(|window, cx| review.read(cx).write_handles_keys("enter", window, cx)));
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert!(cx.update(|window, _| restored.is_focused(window)));
     activate_focused(cx, "enter");
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("posted-editor").is_some());
@@ -1397,6 +1427,62 @@ fn posted_delete_confirmation_ignores_disabled_clicks_and_survives_send_cancel(
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("send-confirmation").is_none());
     assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+}
+
+#[gpui::test]
+fn escape_cancels_send_while_a_posted_deletion_is_sending(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_comment_fixture(&fixture, "rejected");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "send-review-control");
+    click(cx, &review, "posted-delete-17");
+    cx.update(|window, cx| {
+        review.update(cx, |review, cx| {
+            review.confirm_posted_delete(17, cx);
+            assert!(review.comments.posted.sending());
+            assert!(review.escape_writing(window, cx));
+            assert!(review.comments.writing.send.is_none());
+        })
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("posted-delete-failed").is_some());
+}
+
+#[gpui::test]
+fn draft_submit_shortcut_waits_for_reload_and_version_switch(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click_gutter_comment(cx, &review);
+    cx.simulate_input("draft text");
+    for reload in [true, false] {
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.reloading = reload;
+                review.pending_version = (!reload).then(|| fixture.commented.clone());
+                review.write_changed(cx);
+            })
+        });
+        submit_textarea(cx);
+        cx.update(|_, cx| {
+            let review = review.read(cx);
+            assert_eq!(review.comments.writing.hint, Some("comments.busy"));
+            assert_eq!(review.drafts().count(), 0);
+            let compose = review.comments.writing.compose.as_ref().unwrap();
+            assert_eq!(compose.input.read(cx).text(), "draft text");
+        });
+    }
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.reloading = false;
+            review.pending_version = None;
+            review.write_changed(cx);
+        })
+    });
+    submit_textarea(cx);
+    assert_eq!(cx.update(|_, cx| review.read(cx).drafts().count()), 1);
 }
 
 #[gpui::test]

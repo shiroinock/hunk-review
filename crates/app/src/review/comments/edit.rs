@@ -236,10 +236,11 @@ impl Review {
         }
         if std::mem::take(&mut self.comments.posted.restore_delete_focus)
             && let Some((_, panel)) = &self.comments.posted.delete_panel_focus
-            && panel.is_rendered(window)
-            && panel.contains_focused(window, cx)
         {
             let panel = panel.clone();
+            let restore = panel.is_rendered(window) && panel.contains_focused(window, cx);
+            let review = cx.weak_entity();
+            let root = self.focus.as_ref().map(|(focus, _)| focus.clone());
             let diff = self
                 .section_diff_view()
                 .cloned()
@@ -249,11 +250,29 @@ impl Review {
                     DiffView::Split(view, ..) => view.focus_handle(cx),
                 });
             window.defer(cx, move |window, cx| {
-                if panel.is_rendered(window) {
-                    window.focus(&panel, cx);
-                } else if let Some(diff) = diff.filter(|diff| diff.is_rendered(window)) {
-                    window.focus(&diff, cx);
+                if restore {
+                    if panel.is_rendered(window) {
+                        window.focus(&panel, cx);
+                        window.focus_next(cx);
+                    }
+                    if (panel.is_focused(window) || !panel.contains_focused(window, cx))
+                        && let Some(focus) = diff.filter(|diff| diff.is_rendered(window)).or(root)
+                    {
+                        window.focus(&focus, cx);
+                    }
                 }
+                let _ = review.update(cx, |review, cx| {
+                    let posted = &mut review.comments.posted;
+                    if posted.delete.is_none()
+                        && posted
+                            .delete_panel_focus
+                            .as_ref()
+                            .is_some_and(|(_, focus)| *focus == panel)
+                    {
+                        posted.delete_panel_focus = None;
+                        review.write_changed(cx);
+                    }
+                });
             });
         }
         if std::mem::take(&mut self.comments.posted.focus_editor)
@@ -278,13 +297,26 @@ impl Review {
         true
     }
 
+    pub(super) fn cancel_visible_posted_delete(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        !self.comments.posted.busy()
+            && self
+                .comments
+                .posted
+                .delete
+                .as_ref()
+                .is_some_and(|confirm| confirm.cancel.is_rendered(window))
+            && self.cancel_posted_delete(cx)
+    }
+
     fn close_posted_delete(&mut self) {
         let posted = &mut self.comments.posted;
-        if let Some(confirm) = posted.delete.take() {
+        if posted.delete.take().is_some() {
             posted.restore_delete_focus = true;
-            if posted.focus_delete && confirm.error.is_some() {
-                posted.delete_failure_notice = confirm.error;
-            }
+            posted.delete_failure_notice = None;
         }
         self.comments.posted.focus_delete = false;
     }
