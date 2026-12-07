@@ -1237,9 +1237,11 @@ impl Review {
                             .child(section::comment_author(root).to_owned()),
                     )
                     .when(thread.outdated, |bubble| {
-                        bubble.child(section::outdated_badge())
+                        bubble.child(section::outdated_badge("comment-outdated"))
                     })
-                    .when(pending, |bubble| bubble.child(section::pending_badge()))
+                    .when(pending, |bubble| {
+                        bubble.child(section::pending_badge("comment-pending"))
+                    })
                     .children(buried.then(|| {
                         div()
                             .flex_none()
@@ -1429,9 +1431,11 @@ impl Review {
                 section::hidden_label,
             ),
         ))
-        .when(thread.outdated, |row| row.child(section::outdated_badge()))
+        .when(thread.outdated, |row| {
+            row.child(section::outdated_badge("comment-outdated"))
+        })
         .when(thread.root_pending(), |row| {
-            row.child(section::pending_badge())
+            row.child(section::pending_badge("comment-pending"))
         })
         .children(buried.then(|| {
             div()

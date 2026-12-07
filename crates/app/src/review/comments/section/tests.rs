@@ -2094,7 +2094,7 @@ fn pending_roots_and_replies_are_drawn_without_counting_them(cx: &mut TestAppCon
         });
     });
     click(cx, &review, "comment-thread-0");
-    assert!(cx.debug_bounds("comment-pending").is_some());
+    assert!(cx.debug_bounds("thread-panel-comment-pending-0").is_some());
     assert!(cx.debug_bounds("comment-resolve-buried").is_none());
     assert!(cx.debug_bounds("comment-reply-control").is_none());
     assert!(cx.debug_bounds("comment-message-0").is_some());
@@ -3173,7 +3173,7 @@ fn comment_badges_and_hidden_toggle_follow_the_thread_on_both_surfaces(cx: &mut 
         });
         wait_for_review(cx, &review);
         let collapsed_height = cx.debug_bounds(panel).unwrap().size.height;
-        assert!(cx.debug_bounds("comment-outdated").is_some());
+        assert!(cx.debug_bounds("thread-panel-comment-outdated-0").is_some());
         assert!(cx.debug_bounds("comment-detail-0").is_none());
         assert!(cx.debug_bounds("comment-edited-0").is_none());
         assert!(cx.debug_bounds("comment-reply-control").is_some());
@@ -3202,7 +3202,7 @@ fn comment_badges_and_hidden_toggle_follow_the_thread_on_both_surfaces(cx: &mut 
                 });
             });
             wait_for_review(cx, &review);
-            assert!(cx.debug_bounds("comment-outdated").is_none());
+            assert!(cx.debug_bounds("thread-panel-comment-outdated-0").is_none());
             assert!(cx.debug_bounds("comment-detail-0").is_some());
             assert!(cx.debug_bounds("comment-edited-0").is_none());
             assert!(cx.debug_bounds("comment-hidden-toggle-0").is_none());

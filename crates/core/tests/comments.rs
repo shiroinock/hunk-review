@@ -280,14 +280,44 @@ fn gh_legacy_read_drops_empty_threads_even_when_the_root_is_unknown() {
 }
 
 #[test]
+fn gh_unknown_root_uses_the_pending_non_reply_even_behind_a_submitted_reply() {
+    let fake = FakeGh::new();
+    let mut root = wire_comment(HEAD, 1, Value::Null, Value::Null);
+    root["state"] = json!("PENDING");
+    let reply = wire_comment(HEAD, 2, Value::Null, json!({"fullDatabaseId":"1"}));
+    let thread = wire_thread("UNKNOWN", "LINE", json!(1), &[root, Value::Null, reply]);
+    let data = response(&[thread], None);
+    fake.response(1, 0, data.clone(), "");
+    fake.response(2, 0, data, "");
+
+    let unfiltered = fake.sink().threads_with_pending(&pr()).unwrap();
+    let thread = &unfiltered.threads[0];
+    assert_eq!(thread.rootless, Rootless::Unknown);
+    assert!(thread.comments[0].is_reply && !thread.comments[0].pending);
+    assert!(thread.root_pending());
+    assert!(fake.sink().threads(&pr()).unwrap().threads.is_empty());
+}
+
+#[test]
 fn gh_read_with_pending_omits_empty_and_unreadable_threads_on_all_pages() {
     let fake = FakeGh::new();
-    let empty = wire_thread("EMPTY", "LINE", json!(1), &[]);
-    let unreadable = wire_thread("UNREADABLE", "LINE", json!(1), &[Value::Null]);
+    let mut empty = wire_thread("EMPTY", "LINE", json!(1), &[]);
+    let mut unreadable = wire_thread("UNREADABLE", "LINE", json!(1), &[Value::Null]);
     let root = wire_comment(HEAD, 1, Value::Null, Value::Null);
-    let valid = wire_thread("VALID", "LINE", json!(1), &[root]);
-    fake.response(1, 0, response(&[empty], Some("next")), "");
-    fake.response(2, 0, response(&[unreadable, valid], None), "");
+    let mut valid = wire_thread("VALID", "LINE", json!(1), &[root]);
+    for thread in [&mut empty, &mut unreadable, &mut valid] {
+        thread["comments"]["pageInfo"]["hasNextPage"] = json!(true);
+    }
+    let first_page = response(&[empty], Some("next"));
+    let second_page = response(&[unreadable, valid], None);
+    let first = parse_page(first_page.to_string().as_bytes()).unwrap();
+    assert!(first.truncated.is_empty());
+    assert!(first.threads.complete);
+    let second = parse_page(second_page.to_string().as_bytes()).unwrap();
+    assert_eq!(second.truncated, ["VALID"]);
+    assert!(!second.threads.complete);
+    fake.response(1, 0, first_page, "");
+    fake.response(2, 0, second_page, "");
 
     let result = fake.sink().threads_with_pending(&pr()).unwrap();
     assert!(!result.complete);

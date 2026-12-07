@@ -98,7 +98,12 @@ pub struct Thread {
 
 impl Thread {
     pub fn root_pending(&self) -> bool {
-        self.comments.first().is_some_and(|comment| comment.pending)
+        let root = if self.rootless == Rootless::Unknown {
+            self.comments.iter().find(|comment| !comment.is_reply)
+        } else {
+            self.comments.first()
+        };
+        root.is_some_and(|comment| comment.pending)
     }
 
     pub fn can_toggle_resolution(&self) -> bool {
@@ -250,12 +255,7 @@ pub trait ReviewSink {
     fn threads(&self, pr: &PrRef) -> Result<Threads> {
         let mut threads = self.threads_with_pending(pr)?;
         threads.threads.retain_mut(|thread| {
-            let root = if thread.rootless == Rootless::Unknown {
-                thread.comments.iter().find(|comment| !comment.is_reply)
-            } else {
-                thread.comments.first()
-            };
-            if root.is_some_and(|comment| comment.pending) {
+            if thread.root_pending() {
                 return false;
             }
             thread.comments.retain(|comment| !comment.pending);
@@ -987,9 +987,6 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 return None;
             };
             let is_truncated = connection.page_info.has_next_page;
-            if is_truncated {
-                truncated.push(thread.id.clone());
-            }
             let anchor = thread
                 .original_line
                 .filter(|end| *end > 0 && thread.subject_type == SubjectType::Line)
@@ -1015,6 +1012,9 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 .collect();
             if comments.is_empty() {
                 return None;
+            }
+            if is_truncated {
+                truncated.push(thread.id.clone());
             }
             pending_review |= comments.iter().any(|comment| comment.pending);
             let root = comments.iter().position(|comment| !comment.is_reply);

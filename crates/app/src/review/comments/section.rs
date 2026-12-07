@@ -1176,18 +1176,20 @@ pub(super) fn hidden_label(comment: &Comment) -> String {
     }
 }
 
-pub(super) fn outdated_badge() -> impl IntoElement {
+pub(super) fn outdated_badge(selector: impl Into<gpui::SharedString>) -> impl IntoElement {
+    let selector = selector.into();
     div()
-        .id("comment-outdated")
-        .debug_selector(|| "comment-outdated".into())
+        .id(selector.clone())
+        .debug_selector(move || selector.to_string())
         .flex_none()
         .child(Badge::new(t("comments.outdated")))
 }
 
-pub(super) fn pending_badge() -> impl IntoElement {
+pub(super) fn pending_badge(selector: impl Into<gpui::SharedString>) -> impl IntoElement {
+    let selector = selector.into();
     div()
-        .id("comment-pending")
-        .debug_selector(|| "comment-pending".into())
+        .id(selector.clone())
+        .debug_selector(move || selector.to_string())
         .flex_none()
         .child(Badge::new(t("comments.pending_badge")))
 }
@@ -1243,9 +1245,13 @@ fn thread_panel_element(
             .items_center()
             .gap(px(space::S2))
             .child(toggle("expand", label.into()))
-            .when(thread.outdated, |panel| panel.child(outdated_badge()))
+            .when(thread.outdated, |panel| {
+                panel.child(outdated_badge("thread-panel-comment-outdated-0"))
+            })
             .when(thread.root_pending(), |panel| {
-                panel.opacity(0.65).child(pending_badge())
+                panel
+                    .opacity(0.65)
+                    .child(pending_badge("thread-panel-comment-pending-0"))
             })
             .into_any_element();
     }
@@ -1372,9 +1378,15 @@ fn thread_panel_element(
                             .child(hidden_label(comment)),
                     )
                     .when(index == 0 && thread.outdated, |row| {
-                        row.child(outdated_badge())
+                        row.child(outdated_badge(format!(
+                            "thread-panel-comment-outdated-{index}"
+                        )))
                     })
-                    .when(comment.pending, |row| row.child(pending_badge()))
+                    .when(comment.pending, |row| {
+                        row.child(pending_badge(format!(
+                            "thread-panel-comment-pending-{index}"
+                        )))
+                    })
                     .child(
                         div()
                             .id("comment-hidden-toggle-control")
@@ -1413,10 +1425,14 @@ fn thread_panel_element(
                                 )
                             })
                             .when(index == 0 && thread.outdated && !comment.minimized, |row| {
-                                row.child(outdated_badge())
+                                row.child(outdated_badge(format!(
+                                    "thread-panel-comment-outdated-{index}"
+                                )))
                             })
                             .when(comment.pending && !comment.minimized, |row| {
-                                row.child(pending_badge())
+                                row.child(pending_badge(format!(
+                                    "thread-panel-comment-pending-{index}"
+                                )))
                             }),
                     )
                     .child(MarkdownText::new(&comment.body)),
