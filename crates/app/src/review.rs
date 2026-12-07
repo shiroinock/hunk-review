@@ -28,7 +28,7 @@ use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{radius, space, text, weight};
 use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::ROW;
-use lievre_gpui::ui::diff::{Block as DiffBlock, DIVIDER, GUTTER};
+use lievre_gpui::ui::diff::{Block as DiffBlock, BlockSide, DIVIDER, GUTTER};
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
 use lievre_gpui::ui::segmented::SegmentedControl;
 use lievre_gpui::ui::split::{Side, SplitDiff, SplitDiffEvent};
@@ -70,7 +70,8 @@ pub enum DiffView {
 
 #[derive(Default)]
 pub struct DiffBlocks {
-    thread_blocks: Vec<DiffBlock>,
+    thread_rows: Vec<(gpui::ElementId, usize, BlockSide)>,
+    has_posted_controls: bool,
     split_headers: Option<(SharedString, SharedString)>,
     comment_gutter: Option<bool>,
     revision: Option<u64>,
@@ -934,6 +935,7 @@ impl Review {
                 this.timings
                     .push((t("review.open_pr").into(), start.elapsed()));
                 this.reloading = false;
+                this.invalidate_thread_controls();
                 if restart_worker {
                     this.worker = None;
                 }
@@ -1146,12 +1148,13 @@ impl Review {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if !self.guard_write("reload", Self::reload, cx) {
+        if !self.guard_posted_transition("reload", Self::reload, cx) {
             return;
         }
         if !self.reloading {
             drop(self.catchup_task.take());
             self.reloading = true;
+            self.invalidate_thread_controls();
             self.clear_hint();
             self.cancel_version();
             self.version_error = None;
@@ -2055,10 +2058,12 @@ impl Render for Review {
                     cx.stop_propagation();
                     return;
                 }
-                if this.write_handles_keys(window, cx) {
+                if this.write_handles_keys(&stroke.key, window, cx) {
                     return;
                 }
-                if matches!(stroke.key.as_str(), "escape" | "esc") && this.escape_writing(cx) {
+                if matches!(stroke.key.as_str(), "escape" | "esc")
+                    && this.escape_writing(window, cx)
+                {
                     cx.stop_propagation();
                     return;
                 }

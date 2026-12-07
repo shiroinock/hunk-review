@@ -193,10 +193,7 @@ impl Review {
             && !self.comments.read_failed
             && !self.pending_review()
             && self.drafts_writable()
-            && self.comments.writing.send_task.is_none()
-            && self.comments.writing.draft_lock_retry.is_none()
-            && !self.reloading
-            && self.pending_version.is_none()
+            && !self.writes_wait()
     }
 
     fn comments_refresh_in_progress(&self) -> bool {
@@ -231,7 +228,7 @@ impl Review {
         if self.draft_lock_retry_blocks_write(cx)
             || !self.send_available()
             || self.comments.writing.send.is_some()
-            || !self.guard_write("open-send", Self::open_send, cx)
+            || !self.guard_posted_transition("open-send", Self::open_send, cx)
         {
             return;
         }
@@ -333,9 +330,11 @@ impl Review {
     }
 
     fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
-        if !self.draft_lock_retry_blocks_write(cx)
-            && self.drafts_writable()
-            && self.comments.writing.send_task.is_none()
+        if self.writes_wait() {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        if self.drafts_writable()
             && self.begin_drafts_write_or_retry(cx, Self::clear_unconfirmed_review)
             && let Some(drafts) = &self.comments.writing.drafts
             && drafts.review_is_unconfirmed()
@@ -350,7 +349,7 @@ impl Review {
         if self.cancel_discard("cancel-send", cx) {
             return;
         }
-        self.guard_write("cancel-send", |_, _| {}, cx);
+        self.guard_cancel_input("cancel-send", cx);
     }
 
     fn can_choose_review_event(&self, summary: &str) -> bool {
@@ -404,6 +403,10 @@ impl Review {
     }
 
     pub(super) fn submit_review(&mut self, cx: &mut Context<Self>) {
+        if self.comments.posted.deferred_read {
+            self.transient_notice("comments.send_after_posted_control", cx);
+            return;
+        }
         if !self.send_available() {
             if self.writes_wait() {
                 self.transient_notice("comments.busy", cx);
@@ -516,6 +519,7 @@ impl Review {
             let (drafts, result) = task.await;
             let _ = this.update(cx, |this, cx| this.finish_send(drafts, result, cx));
         }));
+        self.invalidate_thread_controls();
         cx.notify();
     }
 
@@ -558,7 +562,7 @@ impl Review {
         writing.notice = (!nothing_sent
             || !matches!(&result.stopped, Some(Stopped::Save(error)) if error.is::<DraftsLocked>()))
         .then(|| outcome(&result));
-        self.comments.block_revision += 1;
+        self.invalidate_thread_controls();
         self.read_comments_for_drafts(cx);
         cx.notify();
     }
@@ -576,6 +580,7 @@ impl Review {
     }
 
     pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let delete_failure = self.delete_failure_notice(cx);
         let notice = self.comments.writing.notice.as_ref();
         let lock_notice = self
             .comments
@@ -600,6 +605,7 @@ impl Review {
         // holding, so work that starts later clears it (see `clear_hint`).
         let hint = self.comments.writing.hint.filter(|hint| match *hint {
             "comments.busy" => self.writes_wait() || self.comments_refresh_in_progress(),
+            "comments.send_after_posted_control" => self.comments.posted.deferred_read,
             "comments.drafts_locked" => {
                 !self.drafts_writable()
                     && !lock_notice.is_some_and(|(_, key)| key == "comments.drafts_locked")
@@ -627,6 +633,7 @@ impl Review {
             && !unconfirmed_save_failed
             && notice.is_none()
             && hint.is_none()
+            && delete_failure.is_none()
         {
             return None;
         }
@@ -668,6 +675,7 @@ impl Review {
                 }))
                 .children(unconfirmed_save_failed.then(|| t("comments.draft_error")))
                 .children(hint.map(t))
+                .children(delete_failure)
                 .children(notice.map(|notice| {
                     div().flex().gap(px(space::S2)).child(t(notice.0)).children(
                         notice
@@ -696,6 +704,7 @@ impl Review {
         let unconfirmed_drafts = drafts.has_unconfirmed_drafts();
         let refreshing_comments = self.comments_refresh_in_progress();
         let disabled = !self.send_available()
+            || self.comments.posted.deferred_read
             || self.waiting_for_send_baseline()
             || refreshing_comments
             || send.scope.is_none()
@@ -724,6 +733,18 @@ impl Review {
                 .gap(px(space::S2))
                 .p(px(space::S3))
                 .bg(hsla(p.surface))
+                .children(
+                    (self.comments.posted.deferred_read
+                        && self.comments.writing.hint
+                            != Some("comments.send_after_posted_control"))
+                    .then(|| {
+                        div()
+                            .id("send-after-posted-control")
+                            .debug_selector(|| "send-after-posted-control".into())
+                            .text_color(hsla(p.muted))
+                            .child(t("comments.send_after_posted_control"))
+                    }),
+                )
                 .children(self.waiting_for_send_baseline().then(|| {
                     div()
                         .id("send-fresh-read")
@@ -851,7 +872,7 @@ impl Review {
                                                 t("comments.delete"),
                                             )
                                             .size(Size::Sm)
-                                            .disabled(busy || !self.drafts_writable())
+                                            .disabled(self.writes_wait() || !self.drafts_writable())
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.clear_unconfirmed_review(cx)

@@ -19,11 +19,26 @@ use lievre_gpui::ui::diff::{Block, BlockSide};
 use lievre_gpui::ui::textarea::{Textarea, TextareaEvent};
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
+use super::edit::same_body;
 use super::range::{self, SelectedRow};
 use super::{DiffView, FileState, Review, State, TabId};
 use crate::jump::BannerSpec;
 
 type DiscardAction = Box<dyn FnOnce(&mut Review, &mut Context<Review>)>;
+
+pub(super) struct Discard {
+    key: String,
+    action: DiscardAction,
+    transition: WriteTransition,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteTransition {
+    Navigate,
+    PostedChange,
+    CloseWindow,
+    CancelInput,
+}
 
 #[derive(Default)]
 pub(super) struct Writing {
@@ -40,7 +55,7 @@ pub(super) struct Writing {
     send_read_after: Option<u64>,
     read_only_release_registered: bool,
     pub compose: Option<Composer>,
-    pub(super) discard: Option<(String, DiscardAction)>,
+    pub(super) discard: Option<Discard>,
     pub pending_focus: Option<(Entity<Textarea>, String)>,
     pub send: Option<super::submission::Confirmation>,
     pub send_task: Option<Task<()>>,
@@ -61,7 +76,7 @@ pub(super) fn reply_drafts_enabled(review: EntityId, cx: &App) -> bool {
 }
 
 #[derive(Clone)]
-enum Destination {
+pub(super) enum Destination {
     Line {
         commit: String,
         anchor: CommentAnchor,
@@ -70,14 +85,25 @@ enum Destination {
         root: u64,
         thread: String,
     },
+    Posted(u64),
 }
 
 pub(super) struct Composer {
-    destination: Destination,
+    pub(super) destination: Destination,
     edit: Option<String>,
-    original: String,
+    pub(super) original: String,
     pub input: Entity<Textarea>,
     _events: Subscription,
+}
+
+impl Composer {
+    fn dirty(&self, cx: &App) -> bool {
+        let body = self.input.read(cx).text();
+        match self.destination {
+            Destination::Posted(_) => !same_body(body, &self.original),
+            _ => body != self.original,
+        }
+    }
 }
 
 fn panel(cx: &App) -> gpui::Div {
@@ -285,6 +311,7 @@ impl Review {
     fn comment_read_started(&self) -> Option<SystemTime> {
         if self.comments.read_task.is_some()
             || self.comments.read_failed
+            || self.comments.posted.deferred_read
             || self.comments.resolve_read_pending
             || !self.comments.resolving.is_empty()
         {
@@ -320,6 +347,9 @@ impl Review {
     }
 
     fn refresh_send_baseline(&mut self, cx: &mut Context<Self>) {
+        if self.comments.posted.deferred_read {
+            return;
+        }
         let Some(after) = self.comments.writing.send_read_after else {
             return;
         };
@@ -410,7 +440,11 @@ impl Review {
     }
 
     fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
-        if self.comments.writing.send_task.is_some() || self.waiting_for_send_baseline() {
+        if self.comments.writing.send_task.is_some()
+            || self.comments.posted.busy()
+            || self.comments.posted.deferred_read
+            || self.waiting_for_send_baseline()
+        {
             return;
         }
         if self.comments.writing.confirmation_read_queued
@@ -473,6 +507,7 @@ impl Review {
     /// A send, a reload or a version switch is running, so writing waits.
     pub(in crate::review) fn writes_wait(&self) -> bool {
         self.comments.writing.send_task.is_some()
+            || self.comments.posted.busy()
             || self.comments.writing.draft_lock_retry.is_some()
             || self.reloading
             || self.pending_version.is_some()
@@ -497,8 +532,8 @@ impl Review {
         self.write_changed(cx);
     }
 
-    fn write_changed(&mut self, cx: &mut Context<Self>) {
-        self.comments.block_revision += 1;
+    pub(super) fn write_changed(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_thread_controls();
         cx.notify();
     }
 
@@ -508,7 +543,29 @@ impl Review {
         retry: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.comments.writing.send_task.is_some() && self.comments.writing.send.is_some() {
+        self.guard_write_with(key, retry, WriteTransition::Navigate, cx)
+    }
+
+    pub(in crate::review) fn guard_posted_transition(
+        &mut self,
+        key: impl Into<String>,
+        retry: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.guard_write_with(key, retry, WriteTransition::PostedChange, cx)
+    }
+
+    fn guard_write_with(
+        &mut self,
+        key: impl Into<String>,
+        retry: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        transition: WriteTransition,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let posted = self.posted_editor_id().is_some();
+        if self.discard_waits(transition)
+            || (self.comments.writing.send_task.is_some() && self.comments.writing.send.is_some())
+        {
             self.transient_notice("comments.busy", cx);
             return false;
         }
@@ -517,31 +574,58 @@ impl Review {
         let dirty = writing
             .compose
             .as_ref()
-            .is_some_and(|compose| compose.input.read(cx).text() != compose.original)
+            .is_some_and(|compose| compose.dirty(cx))
             || writing
                 .send
                 .as_ref()
                 .is_some_and(|send| send.input.read(cx).text() != send.original);
         if dirty
-            && !writing
-                .discard
-                .as_ref()
-                .is_some_and(|(pending, _)| pending == &key)
+            && (posted
+                || !writing
+                    .discard
+                    .as_ref()
+                    .is_some_and(|discard| discard.key == key))
         {
-            writing.discard = Some((key, Box::new(retry)));
-            cx.notify();
+            writing.discard = Some(Discard {
+                key,
+                action: Box::new(retry),
+                transition,
+            });
+            self.write_changed(cx);
             return false;
         }
         if writing.compose.take().is_some() || writing.send.is_some() {
             writing.send = None;
             writing.pending_focus = None;
             writing.discard = None;
-            self.write_changed(cx);
+            self.comments.posted.edit_error = None;
+            if transition != WriteTransition::CloseWindow {
+                self.write_changed(cx);
+            }
+        }
+        if transition == WriteTransition::CloseWindow {
+            self.close_posted_delete();
+            return true;
+        }
+        if !self.comments.posted.busy() {
+            if transition != WriteTransition::CancelInput
+                && !(transition == WriteTransition::Navigate && self.retain_failed_delete())
+            {
+                self.cancel_posted_delete(cx);
+            }
+            if posted {
+                self.restart_deferred_posted_read(cx);
+            }
         }
         true
     }
 
-    pub(in crate::review) fn write_handles_keys(&self, window: &Window, cx: &App) -> bool {
+    pub(in crate::review) fn write_handles_keys(
+        &self,
+        key: &str,
+        window: &Window,
+        cx: &App,
+    ) -> bool {
         let writing = &self.comments.writing;
         writing
             .compose
@@ -549,6 +633,11 @@ impl Review {
             .map(|compose| &compose.input)
             .or_else(|| writing.send.as_ref().map(|send| &send.input))
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+            || (matches!(key, "enter" | "space" | " ")
+                && window
+                    .context_stack()
+                    .iter()
+                    .any(|context| context.contains(super::edit::ACTION_CONTEXT)))
     }
 
     pub(in crate::review) fn focus_write_input(
@@ -556,6 +645,7 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.focus_posted_controls(window, cx);
         if let Some((input, initial)) = self.comments.writing.pending_focus.take() {
             if self.comments.writing.compose.is_some() {
                 let view = if self.in_comment_section() {
@@ -601,17 +691,56 @@ impl Review {
     }
 
     pub(in crate::review) fn write_close(&mut self, cx: &mut Context<Self>) -> bool {
-        self.guard_write("close-window", |_, _| {}, cx)
+        self.guard_write_with("close-window", |_, _| {}, WriteTransition::CloseWindow, cx)
+    }
+
+    fn discard_waits(&self, transition: WriteTransition) -> bool {
+        let posted = &self.comments.posted;
+        match transition {
+            WriteTransition::Navigate | WriteTransition::CancelInput => posted.sending_edit(),
+            WriteTransition::PostedChange => posted.busy(),
+            WriteTransition::CloseWindow => posted.sending(),
+        }
+    }
+
+    pub(super) fn discard_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(discard) = &self.comments.writing.discard else {
+            return;
+        };
+        if self.discard_waits(discard.transition) {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        let posted = self.posted_editor_id().is_some();
+        let discard = self.comments.writing.discard.take().unwrap();
+        self.comments.writing.compose = None;
+        self.comments.writing.send = None;
+        self.comments.writing.pending_focus = None;
+        self.comments.posted.edit_error = None;
+        if discard.transition == WriteTransition::CloseWindow {
+            self.close_posted_delete();
+            window.remove_window();
+        } else {
+            self.write_changed(cx);
+            if posted {
+                self.restart_deferred_posted_read(cx);
+            }
+            (discard.action)(self, cx);
+        }
     }
 
     pub(in crate::review) fn discard_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let (key, _) = self.comments.writing.discard.as_ref()?;
-        let close = key == "close-window";
+        let discard = self.comments.writing.discard.as_ref()?;
+        let posted = self.posted_editor_id().is_some();
         Some(
             panel(cx)
                 .id("discard-panel")
                 .debug_selector(|| "discard-panel".into())
-                .child(t("comments.discard_question"))
+                .child(t(if posted {
+                    "comments.discard_changes"
+                } else {
+                    "comments.discard_question"
+                }))
                 .child(
                     div()
                         .flex()
@@ -619,30 +748,24 @@ impl Review {
                         .child(
                             Button::new("discard", t("comments.discard"))
                                 .size(Size::Sm)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let Some((_, action)) = this.comments.writing.discard.take()
-                                    else {
-                                        return;
-                                    };
-                                    this.comments.writing.compose = None;
-                                    this.comments.writing.send = None;
-                                    this.comments.writing.pending_focus = None;
-                                    this.write_changed(cx);
-                                    if close {
-                                        window.remove_window();
-                                    } else {
-                                        action(this, cx);
-                                    }
+                                .disabled(self.discard_waits(discard.transition))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.discard_changes(window, cx)
                                 })),
                         )
                         .child(
-                            Button::new("keep-writing", t("comments.cancel"))
-                                .size(Size::Sm)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.keep_writing(window, cx)
-                                    }),
-                                ),
+                            Button::new(
+                                "keep-writing",
+                                t(if posted {
+                                    "comments.keep_editing"
+                                } else {
+                                    "comments.cancel"
+                                }),
+                            )
+                            .size(Size::Sm)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.keep_writing(window, cx)),
+                            ),
                         ),
                 )
                 .into_any_element(),
@@ -660,14 +783,27 @@ impl Review {
         {
             window.focus(&input.read(cx).focus_handle(cx), cx);
         }
-        cx.notify();
+        self.write_changed(cx);
     }
 
-    fn cancel_compose(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn cancel_compose(&mut self, cx: &mut Context<Self>) {
+        if self.comments.posted.sending_edit() {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        if self.posted_editor_id().is_some() && self.comments.writing.discard.take().is_some() {
+            self.comments.posted.focus_editor = true;
+            self.write_changed(cx);
+            return;
+        }
         if self.cancel_discard("cancel-compose", cx) {
             return;
         }
-        self.guard_write("cancel-compose", |_, _| {}, cx);
+        self.guard_cancel_input("cancel-compose", cx);
+    }
+
+    pub(super) fn guard_cancel_input(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.guard_write_with(key, |_, _| {}, WriteTransition::CancelInput, cx);
     }
 
     pub(super) fn cancel_discard(&mut self, repeated: &str, cx: &mut Context<Self>) -> bool {
@@ -675,7 +811,7 @@ impl Review {
         if writing
             .discard
             .as_ref()
-            .is_some_and(|(action, _)| action != repeated)
+            .is_some_and(|discard| discard.key != repeated)
         {
             writing.discard = None;
             cx.notify();
@@ -684,7 +820,18 @@ impl Review {
         false
     }
 
-    pub(in crate::review) fn escape_writing(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(in crate::review) fn escape_writing(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.posted_editor_has_focus(window) {
+            self.cancel_compose(cx);
+            return true;
+        }
+        if self.cancel_visible_posted_delete(window, cx) {
+            return true;
+        }
         if self.comments.writing.compose.is_some() {
             self.cancel_compose(cx);
         } else if self.comments.writing.send.is_some() {
@@ -693,6 +840,10 @@ impl Review {
             return false;
         }
         true
+    }
+
+    pub(super) fn open_posted_composer(&mut self, id: u64, body: String, cx: &mut Context<Self>) {
+        self.install_composer(Destination::Posted(id), None, body, cx);
     }
 
     fn open_composer(
@@ -712,10 +863,13 @@ impl Review {
             (_, Some((id, _))) => format!("edit-{id}"),
             (Destination::Line { anchor, .. }, None) => format!("line-{anchor:?}"),
             (Destination::Reply { thread, .. }, None) => format!("reply-{thread}"),
+            (Destination::Posted(_), None) => {
+                unreachable!("posted comments use open_posted_composer")
+            }
         };
         let retry_destination = destination.clone();
         let retry_edit = edit.clone();
-        if !self.guard_write(
+        if !self.guard_posted_transition(
             key,
             move |this, cx| {
                 this.open_composer(retry_destination, retry_edit, cx);
@@ -732,6 +886,16 @@ impl Review {
             return;
         }
         let (edit, original) = edit.map_or((None, String::new()), |(id, body)| (Some(id), body));
+        self.install_composer(destination, edit, original, cx);
+    }
+
+    fn install_composer(
+        &mut self,
+        destination: Destination,
+        edit: Option<String>,
+        original: String,
+        cx: &mut Context<Self>,
+    ) {
         let input = cx.new(|cx| {
             Textarea::new(t("comments.comment"), cx)
                 .min_lines(2)
@@ -756,8 +920,13 @@ impl Review {
         self.write_changed(cx);
     }
 
-    fn save_composer(&mut self, cx: &mut Context<Self>) {
-        if self.draft_lock_retry_blocks_write(cx) {
+    pub(super) fn save_composer(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.posted_editor_id() {
+            self.save_posted_comment(id, cx);
+            return;
+        }
+        if self.writes_wait() {
+            self.transient_notice("comments.busy", cx);
             return;
         }
         if !self.drafts_writable() {
@@ -788,6 +957,7 @@ impl Review {
                     Draft::comment(commit.clone(), anchor.clone(), body.to_owned())
                 }
                 Destination::Reply { root, .. } => Draft::reply(*root, body.to_owned()),
+                Destination::Posted(_) => unreachable!("posted comments are saved above"),
             }
             .and_then(|draft| drafts.add(draft))
         };
@@ -802,7 +972,7 @@ impl Review {
             return;
         }
         let writing = &self.comments.writing;
-        if writing.send_task.is_some() {
+        if self.writes_wait() {
             self.transient_notice("comments.busy", cx);
             return;
         }
@@ -1218,7 +1388,7 @@ impl Review {
         let id: SharedString = draft.id().to_owned().into();
         let edit_id = id.clone();
         let delete_id = id.clone();
-        let busy = self.comments.writing.send_task.is_some() || !self.drafts_writable();
+        let busy = self.writes_wait() || !self.drafts_writable();
         let unconfirmed = self
             .comments
             .writing
@@ -1270,6 +1440,9 @@ impl Review {
     }
 
     fn composer_element(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        if self.posted_editor_id().is_some() {
+            return None;
+        }
         let compose = self.comments.writing.compose.as_ref()?;
         Some(
             panel(cx)
@@ -1284,7 +1457,8 @@ impl Review {
                             Button::new("add-draft", t("comments.add_draft"))
                                 .size(Size::Sm)
                                 .disabled(
-                                    !self.drafts_writable()
+                                    self.writes_wait()
+                                        || !self.drafts_writable()
                                         || compose.input.read(cx).text().trim().is_empty(),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.save_composer(cx))),
@@ -1292,6 +1466,7 @@ impl Review {
                         .child(
                             Button::new("cancel-compose", t("comments.cancel"))
                                 .size(Size::Sm)
+                                .disabled(self.comments.posted.sending_edit())
                                 .on_click(cx.listener(|this, _, _, cx| this.cancel_compose(cx))),
                         ),
                 )
@@ -1481,6 +1656,7 @@ impl Review {
             && let Some(point) = match &compose.destination {
                 Destination::Line { commit, anchor } => line(commit, anchor, cx),
                 Destination::Reply { root, .. } => reply(*root),
+                Destination::Posted(_) => None,
             }
         {
             blocks.extend(self.writing_block(

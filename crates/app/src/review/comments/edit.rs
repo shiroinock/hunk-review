@@ -1,0 +1,1033 @@
+use std::collections::HashMap;
+
+use gpui::prelude::FluentBuilder;
+use gpui::{
+    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
+    px,
+};
+use hunk_review_core::comments::{
+    Comment, GhSink, ReviewSink, Rootless, SendError, Thread, Threads,
+};
+use hunk_review_core::i18n::{t, t_args};
+use hunk_review_core::pr::PrRef;
+use hunk_review_core::proc::redact;
+use lievre_gpui::tokens::{space, text};
+use lievre_gpui::ui::button::{Button, Size, Variant};
+use lievre_gpui::ui::textarea::Textarea;
+use lievre_gpui::ui::{ActiveTheme, hsla};
+
+use super::write::Destination;
+use super::{DiffView, Review, State, TabId};
+
+pub(super) const ACTION_CONTEXT: &str = "PostedCommentAction";
+const EDITOR_CONTEXT: &str = "PostedCommentEditor";
+
+#[derive(Default)]
+pub(super) struct PostedComments {
+    task: Option<(bool, Task<()>)>,
+    verification: Option<(Mutation, SendError)>,
+    pub(super) deferred_read: bool,
+    delete: Option<DeleteConfirmation>,
+    focus_delete: bool,
+    delete_failure_notice: Option<String>,
+    delete_panel_focus: Option<(String, FocusHandle)>,
+    restore_delete_focus: bool,
+    pub(super) focus_editor: bool,
+    pub(super) edit_error: Option<String>,
+}
+
+impl PostedComments {
+    pub(super) fn sending(&self) -> bool {
+        self.task.is_some()
+    }
+
+    pub(super) fn verifying(&self) -> bool {
+        self.verification.is_some()
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.sending() || self.verifying()
+    }
+
+    pub(super) fn sending_edit(&self) -> bool {
+        self.task.as_ref().is_some_and(|(editing, _)| *editing)
+            || self
+                .verification
+                .as_ref()
+                .is_some_and(|(mutation, _)| matches!(mutation, Mutation::Edit { .. }))
+    }
+}
+
+#[derive(Clone)]
+struct DeleteConfirmation {
+    id: u64,
+    thread: String,
+    question: String,
+    cancel: FocusHandle,
+    window: AnyWindowHandle,
+    tab: Option<TabId>,
+    error: Option<String>,
+}
+
+pub(super) enum Mutation {
+    Edit { id: u64, body: String },
+    Delete { id: u64, thread: String },
+}
+
+impl Mutation {
+    fn send(&self, sink: &dyn ReviewSink, pr: &PrRef) -> Result<(), SendError> {
+        match self {
+            Self::Edit { id, body } => sink.edit(pr, *id, body),
+            Self::Delete { id, .. } => sink.delete(pr, *id),
+        }
+    }
+}
+
+fn posted_comment(threads: &[Thread], id: u64) -> Option<(&Thread, &Comment)> {
+    threads.iter().find_map(|thread| {
+        thread
+            .comments
+            .iter()
+            .find(|comment| comment.database_id == Some(id))
+            .map(|comment| (thread, comment))
+    })
+}
+
+pub(super) fn same_body(a: &str, b: &str) -> bool {
+    a == b || a.replace("\r\n", "\n") == b.replace("\r\n", "\n")
+}
+
+fn delete_question(author: Option<&str>, viewer: &str) -> String {
+    match author.filter(|author| !author.eq_ignore_ascii_case("ghost")) {
+        Some(author) if author.eq_ignore_ascii_case(viewer) => t("comments.delete_question").into(),
+        Some(author) => t_args("comments.delete_other_question", &[("login", &author)]),
+        None => t("comments.delete_unknown_question").into(),
+    }
+}
+
+fn deletion_confirmed(threads: &Threads, id: u64, thread: &str) -> bool {
+    threads.complete
+        && posted_comment(&threads.threads, id).is_none()
+        && !threads
+            .threads
+            .iter()
+            .any(|candidate| candidate.id == thread && candidate.truncated)
+}
+
+impl Review {
+    pub(super) fn has_posted_controls(&self) -> bool {
+        self.posted_editor_id().is_some()
+            || self.comments.posted.delete.is_some()
+            || self.comments.posted.delete_panel_focus.is_some()
+    }
+
+    pub(super) fn restart_deferred_posted_read(&mut self, cx: &mut Context<Self>) {
+        if !self.comments.posted.busy() && std::mem::take(&mut self.comments.posted.deferred_read) {
+            self.read_comments_for_drafts(cx);
+        }
+    }
+
+    pub(super) fn posted_editor_id(&self) -> Option<u64> {
+        match self.comments.writing.compose.as_ref()?.destination {
+            Destination::Posted(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn posted_changes_wait(&self) -> bool {
+        self.comments.posted.busy()
+            || self.comments.writing.send_task.is_some()
+            || self.reloading
+            || self.pending_version.is_some()
+            || !self.comments.resolving.is_empty()
+    }
+
+    fn posted_change_blocked(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.posted_changes_wait() {
+            self.transient_notice("comments.busy", cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn start_posted_edit(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.posted_editor_id() == Some(id)
+            || self.delete_target() == Some(id)
+            || self.posted_change_blocked(cx)
+        {
+            return;
+        }
+        let Some((_, comment)) = posted_comment(self.threads(), id)
+            .filter(|(_, comment)| comment.can_edit && !comment.pending)
+        else {
+            return;
+        };
+        let body = comment.body.clone();
+        if self.guard_posted_transition(
+            format!("edit-posted-{id}"),
+            move |this, cx| this.start_posted_edit(id, cx),
+            cx,
+        ) {
+            self.open_posted_composer(id, body, cx);
+        }
+    }
+
+    fn delete_target(&self) -> Option<u64> {
+        self.comments
+            .posted
+            .delete
+            .as_ref()
+            .map(|confirm| confirm.id)
+    }
+
+    fn start_posted_delete(&mut self, id: u64, window: &Window, cx: &mut Context<Self>) {
+        if self.posted_editor_id() == Some(id) || self.posted_change_blocked(cx) {
+            return;
+        }
+        let Some((thread, comment)) = posted_comment(self.threads(), id)
+            .filter(|(_, comment)| comment.can_delete && !comment.pending)
+        else {
+            return;
+        };
+        let viewer = self
+            .comments
+            .threads
+            .as_ref()
+            .map_or("", |threads| threads.viewer.as_str());
+        let thread = thread.id.clone();
+        let tab = match &self.state {
+            State::Ready(ready) => ready.active_tab(),
+            _ => None,
+        };
+        let old = self.comments.posted.delete.replace(DeleteConfirmation {
+            id,
+            thread: thread.clone(),
+            question: delete_question(comment.author.as_deref(), viewer),
+            cancel: cx.focus_handle().tab_stop(true),
+            window: window.window_handle(),
+            tab,
+            error: None,
+        });
+        self.comments.posted.delete_panel_focus = Some((thread, cx.focus_handle()));
+        self.comments.posted.delete_failure_notice = None;
+        if old.is_some() {
+            self.restart_deferred_posted_read(cx);
+        }
+        self.comments.posted.focus_delete = true;
+        self.write_changed(cx);
+    }
+
+    pub(super) fn focus_posted_controls(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.comments.posted.focus_delete)
+            && let Some(confirm) = &self.comments.posted.delete
+        {
+            let cancel = confirm.cancel.clone();
+            let review = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if cancel.is_rendered(window) {
+                    window.focus(&cancel, cx);
+                } else {
+                    let _ =
+                        review.update(cx, |review, cx| {
+                            let posted = &mut review.comments.posted;
+                            if let Some(confirm) = posted.delete.as_ref().filter(|confirm| {
+                                confirm.cancel == cancel && confirm.error.is_some()
+                            }) {
+                                posted.delete_failure_notice.clone_from(&confirm.error);
+                                cx.notify();
+                            }
+                        });
+                }
+            });
+        }
+        if std::mem::take(&mut self.comments.posted.restore_delete_focus)
+            && let Some((_, panel)) = &self.comments.posted.delete_panel_focus
+        {
+            let panel = panel.clone();
+            let restore = panel.is_rendered(window) && panel.contains_focused(window, cx);
+            let review = cx.weak_entity();
+            let root = self.focus.as_ref().map(|(focus, _)| focus.clone());
+            let diff = self
+                .section_diff_view()
+                .cloned()
+                .or_else(|| self.shown())
+                .map(|view| match view {
+                    DiffView::Unified(view, ..) => view.focus_handle(cx),
+                    DiffView::Split(view, ..) => view.focus_handle(cx),
+                });
+            window.defer(cx, move |window, cx| {
+                if restore {
+                    if panel.is_rendered(window) {
+                        window.focus(&panel, cx);
+                        window.focus_next(cx);
+                    }
+                    if (panel.is_focused(window) || !panel.contains_focused(window, cx))
+                        && let Some(focus) = diff.filter(|diff| diff.is_rendered(window)).or(root)
+                    {
+                        window.focus(&focus, cx);
+                    }
+                }
+                let _ = review.update(cx, |review, cx| {
+                    let posted = &mut review.comments.posted;
+                    if posted.delete.is_none()
+                        && posted
+                            .delete_panel_focus
+                            .as_ref()
+                            .is_some_and(|(_, focus)| *focus == panel)
+                    {
+                        posted.delete_panel_focus = None;
+                        review.write_changed(cx);
+                    }
+                });
+            });
+        }
+        if std::mem::take(&mut self.comments.posted.focus_editor)
+            && let Some(compose) = &self.comments.writing.compose
+        {
+            let focus = compose.input.read(cx).focus_handle(cx);
+            window.defer(cx, move |window, cx| window.focus(&focus, cx));
+        }
+    }
+
+    pub(super) fn cancel_posted_delete(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.comments.posted.delete.is_none() {
+            return false;
+        }
+        if self.comments.posted.busy() {
+            self.transient_notice("comments.busy", cx);
+        } else {
+            self.close_posted_delete();
+            self.restart_deferred_posted_read(cx);
+            self.write_changed(cx);
+        }
+        true
+    }
+
+    pub(super) fn cancel_visible_posted_delete(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        !self.comments.posted.busy()
+            && self
+                .comments
+                .posted
+                .delete
+                .as_ref()
+                .is_some_and(|confirm| confirm.cancel.is_rendered(window))
+            && self.cancel_posted_delete(cx)
+    }
+
+    pub(super) fn close_posted_delete(&mut self) {
+        let posted = &mut self.comments.posted;
+        if posted.delete.take().is_some() {
+            posted.restore_delete_focus = true;
+            posted.delete_failure_notice = None;
+        }
+        self.comments.posted.focus_delete = false;
+    }
+
+    pub(super) fn posted_editor_has_focus(&self, window: &Window) -> bool {
+        self.posted_editor_id().is_some()
+            && window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains(EDITOR_CONTEXT))
+    }
+
+    fn show_posted_delete_failure(&mut self, error: &SendError, cx: &mut Context<Self>) {
+        let tab = match &self.state {
+            State::Ready(ready) => ready.active_tab(),
+            _ => None,
+        };
+        let posted = &mut self.comments.posted;
+        let Some(confirm) = &mut posted.delete else {
+            return;
+        };
+        let error = redact(&error.to_string());
+        confirm.error = Some(error.clone());
+        let visible = confirm.tab == tab
+            && posted
+                .delete_panel_focus
+                .as_ref()
+                .is_some_and(|(_, panel)| {
+                    confirm
+                        .window
+                        .update(cx, |_, window, _| panel.is_rendered(window))
+                        .unwrap_or(false)
+                });
+        if visible {
+            posted.focus_delete = true;
+        } else {
+            posted.delete_failure_notice = Some(error);
+        }
+    }
+
+    pub(super) fn retain_failed_delete(&self) -> bool {
+        let posted = &self.comments.posted;
+        posted.delete_failure_notice.is_some()
+            && posted
+                .delete
+                .as_ref()
+                .is_some_and(|confirm| confirm.error.is_some())
+    }
+
+    pub(super) fn delete_failure_notice(&self, cx: &App) -> Option<AnyElement> {
+        self.comments
+            .posted
+            .delete_failure_notice
+            .as_deref()
+            .map(|error| {
+                failure(
+                    "posted-delete-notice",
+                    t("comments.delete_failed"),
+                    error,
+                    cx,
+                )
+                .into_any_element()
+            })
+    }
+
+    pub(super) fn save_posted_comment(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.posted_change_blocked(cx) || self.comments.writing.discard.is_some() {
+            return;
+        }
+        let Some(compose) = &self.comments.writing.compose else {
+            return;
+        };
+        let body = compose.input.read(cx).text();
+        if !can_save(body, &compose.original) {
+            return;
+        }
+        let body = body.to_owned();
+        self.comments.posted.edit_error = None;
+        self.send_posted_mutation(Mutation::Edit { id, body }, cx);
+    }
+
+    pub(super) fn confirm_posted_delete(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.posted_change_blocked(cx) {
+            return;
+        }
+        if let Some(confirm) = self
+            .comments
+            .posted
+            .delete
+            .as_mut()
+            .filter(|confirm| confirm.id == id)
+        {
+            confirm.error = None;
+            let thread = confirm.thread.clone();
+            self.comments.posted.delete_failure_notice = None;
+            self.send_posted_mutation(Mutation::Delete { id, thread }, cx);
+        }
+    }
+
+    fn send_posted_mutation(&mut self, mutation: Mutation, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let pr = ready.opened.pr.clone();
+        let session = self.session.clone();
+        self.cancel_comment_read();
+        self.clear_hint();
+        let editing = matches!(mutation, Mutation::Edit { .. });
+        let task = cx.background_executor().spawn(async move {
+            let sink = GhSink {
+                runner: &session.runner,
+                gh: &session.gh,
+            };
+            let result = mutation.send(&sink, &pr);
+            (mutation, result)
+        });
+        self.comments.posted.task = Some((
+            editing,
+            cx.spawn(async move |review, cx| {
+                let (mutation, result) = task.await;
+                let _ = review.update(cx, |review, cx| {
+                    review.finish_posted_mutation(mutation, result, cx)
+                });
+            }),
+        ));
+        self.write_changed(cx);
+    }
+
+    pub(super) fn finish_posted_mutation(
+        &mut self,
+        mutation: Mutation,
+        result: Result<(), SendError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.posted.task = None;
+        match (mutation, result) {
+            (Mutation::Edit { id, body }, Ok(())) => {
+                self.finish_posted_editor(&body, cx);
+                if let Some(threads) = &self.comments.threads {
+                    let mut threads = (**threads).clone();
+                    for comment in threads
+                        .threads
+                        .iter_mut()
+                        .flat_map(|thread| &mut thread.comments)
+                    {
+                        if comment.database_id == Some(id) {
+                            comment.body = body;
+                            comment.edited = true;
+                            break;
+                        }
+                    }
+                    self.update_comment_threads(threads, cx);
+                }
+            }
+            (Mutation::Delete { id, thread }, Ok(())) => {
+                self.close_posted_delete();
+                if let Some(threads) = &self.comments.threads {
+                    let mut threads = (**threads).clone();
+                    remove_posted_comment(&mut threads, &thread, id);
+                    self.update_comment_threads(threads, cx);
+                }
+            }
+            (mutation, Err(error)) => self.comments.posted.verification = Some((mutation, error)),
+        }
+        self.read_comments_for_drafts(cx);
+        self.write_changed(cx);
+    }
+
+    fn finish_posted_editor(&mut self, body: &str, cx: &App) {
+        self.comments.posted.edit_error = None;
+        if let Some(compose) = &mut self.comments.writing.compose
+            && !same_body(compose.input.read(cx).text(), body)
+        {
+            // The input stays mounted during the request. Preserve anything typed meanwhile.
+            compose.original = body.to_owned();
+            return;
+        }
+        self.comments.writing.compose = None;
+        self.comments.writing.pending_focus = None;
+        self.comments.writing.discard = None;
+    }
+
+    /// Keep the last visible comment while an editor or a failed deletion needs its row.
+    pub(super) fn finish_posted_read(
+        &mut self,
+        result: &anyhow::Result<(Threads, HashMap<String, bool>)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let threads = result.as_ref().ok().map(|(threads, _)| threads);
+        if let Some((mutation, error)) = self.comments.posted.verification.take() {
+            match mutation {
+                Mutation::Edit { id, body } => {
+                    let verified = !matches!(error, SendError::Rejected { .. })
+                        && threads
+                            .and_then(|threads| posted_comment(&threads.threads, id))
+                            .is_some_and(|(_, comment)| same_body(&comment.body, &body));
+                    if verified {
+                        self.finish_posted_editor(&body, cx);
+                    } else {
+                        self.comments.posted.edit_error = Some(redact(&error.to_string()));
+                        self.comments.posted.focus_editor = true;
+                    }
+                }
+                Mutation::Delete { id, thread } => {
+                    if threads.is_some_and(|threads| deletion_confirmed(threads, id, &thread)) {
+                        self.close_posted_delete();
+                    } else {
+                        self.show_posted_delete_failure(&error, cx);
+                    }
+                }
+            }
+            self.write_changed(cx);
+        }
+        let Some(threads) = threads else {
+            return true;
+        };
+        if let Some(confirm) = &self.comments.posted.delete
+            && posted_comment(&threads.threads, confirm.id).is_none()
+        {
+            if confirm.error.is_some() && !deletion_confirmed(threads, confirm.id, &confirm.thread)
+            {
+                return false;
+            }
+            self.close_posted_delete();
+            self.write_changed(cx);
+        }
+        self.posted_editor_id()
+            .is_none_or(|id| posted_comment(&threads.threads, id).is_some())
+    }
+}
+
+fn remove_posted_comment(threads: &mut Threads, thread_id: &str, id: u64) {
+    threads.threads.retain_mut(|thread| {
+        if thread.id != thread_id {
+            return true;
+        }
+        let removed_root = thread
+            .root()
+            .is_some_and(|root| root.database_id == Some(id));
+        thread
+            .comments
+            .retain(|comment| comment.database_id != Some(id));
+        if removed_root {
+            let replacement = if thread.rootless == Rootless::Rooted {
+                let root = thread.comments.iter().position(|comment| !comment.is_reply);
+                if root.is_none() {
+                    thread.rootless = Rootless::Rootless;
+                }
+                root
+            } else {
+                None
+            };
+            if let Some(index) =
+                replacement.or_else(|| thread.comments.iter().position(|comment| !comment.pending))
+            {
+                thread.comments[..=index].rotate_right(1);
+            }
+        }
+        thread.commit = thread
+            .comments
+            .first()
+            .and_then(|root| root.original_commit.as_deref())
+            .filter(|oid| hunk_review_core::pr::is_oid(oid))
+            .map(str::to_ascii_lowercase);
+        !thread.comments.is_empty()
+    });
+}
+
+fn can_save(body: &str, original: &str) -> bool {
+    !body.trim().is_empty() && !same_body(body, original)
+}
+
+#[derive(Clone)]
+pub(super) struct PostedControls {
+    editor: Option<PostedEditor>,
+    delete: Option<DeleteConfirmation>,
+    waiting: bool,
+    sending_edit: bool,
+    pub(super) panel_focus: Option<FocusHandle>,
+}
+
+#[derive(Clone)]
+struct PostedEditor {
+    id: u64,
+    input: Entity<Textarea>,
+    can_save: bool,
+    error: Option<String>,
+}
+
+impl Review {
+    pub(super) fn posted_controls(&self, thread: &Thread, cx: &App) -> PostedControls {
+        let editor = self.posted_editor_id().and_then(|id| {
+            let compose = self.comments.writing.compose.as_ref()?;
+            thread
+                .comments
+                .iter()
+                .any(|comment| comment.database_id == Some(id))
+                .then(|| PostedEditor {
+                    id,
+                    input: compose.input.clone(),
+                    can_save: self.comments.writing.discard.is_none()
+                        && can_save(compose.input.read(cx).text(), &compose.original),
+                    error: self.comments.posted.edit_error.clone(),
+                })
+        });
+        PostedControls {
+            editor,
+            delete: self
+                .comments
+                .posted
+                .delete
+                .as_ref()
+                .filter(|confirm| confirm.thread == thread.id)
+                .cloned(),
+            waiting: self.posted_changes_wait(),
+            sending_edit: self.comments.posted.sending_edit(),
+            panel_focus: self
+                .comments
+                .posted
+                .delete_panel_focus
+                .as_ref()
+                .filter(|(id, _)| *id == thread.id)
+                .map(|(_, focus)| focus.clone()),
+        }
+    }
+}
+
+impl PostedControls {
+    pub(super) fn active(&self) -> bool {
+        self.editor.is_some() || self.delete.is_some()
+    }
+
+    pub(super) fn editing(&self, comment: &Comment) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|editor| Some(editor.id) == comment.database_id)
+    }
+
+    pub(super) fn actions(
+        &self,
+        comment: &Comment,
+        review: &WeakEntity<Review>,
+        cx: &App,
+    ) -> impl IntoElement {
+        let edit = comment.database_id.filter(|id| {
+            !comment.pending
+                && comment.can_edit
+                && !self.editing(comment)
+                && self.delete.as_ref().is_none_or(|confirm| confirm.id != *id)
+        });
+        let delete = comment.database_id.filter(|_| {
+            !comment.pending
+                && comment.can_delete
+                && !self.editing(comment)
+                && self
+                    .delete
+                    .as_ref()
+                    .is_none_or(|confirm| Some(confirm.id) != comment.database_id)
+        });
+        div()
+            .flex()
+            .items_center()
+            .gap(px(space::S2))
+            .children(edit.map(|id| {
+                let review = review.clone();
+                action_link(
+                    format!("posted-edit-{id}"),
+                    t("comments.edit"),
+                    false,
+                    self.waiting,
+                    None,
+                    cx,
+                    move |_, _, cx| {
+                        let _ = review.update(cx, |review, cx| review.start_posted_edit(id, cx));
+                    },
+                )
+            }))
+            .children(delete.map(|id| {
+                let review = review.clone();
+                action_link(
+                    format!("posted-delete-{id}"),
+                    t("comments.delete"),
+                    true,
+                    self.waiting,
+                    None,
+                    cx,
+                    move |_, window, cx| {
+                        let _ = review
+                            .update(cx, |review, cx| review.start_posted_delete(id, window, cx));
+                    },
+                )
+            }))
+    }
+
+    pub(super) fn editor(
+        &self,
+        comment: &Comment,
+        review: &WeakEntity<Review>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let editor = self
+            .editor
+            .as_ref()
+            .filter(|editor| Some(editor.id) == comment.database_id)?;
+        let save = {
+            let review = review.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = review.update(cx, Review::save_composer);
+            }
+        };
+        let cancel = review.clone();
+        Some(
+            div()
+                .id("posted-editor")
+                .key_context("PostedCommentAction PostedCommentEditor")
+                .debug_selector(|| "posted-editor".into())
+                .flex()
+                .flex_col()
+                .gap(px(space::S2))
+                .child(editor.input.clone())
+                .child(
+                    div()
+                        .text_color(hsla(cx.palette().muted))
+                        .child(t("comments.edit_direct")),
+                )
+                .children(editor.error.as_ref().map(|error| {
+                    failure("posted-edit-failed", t("comments.edit_failed"), error, cx).child(
+                        Button::new("retry-posted-edit", t("comments.drafts_retry"))
+                            .size(Size::Sm)
+                            .disabled(self.waiting || !editor.can_save)
+                            .on_click(save.clone()),
+                    )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S2))
+                        .child(
+                            Button::new("cancel-posted-edit", t("comments.cancel"))
+                                .size(Size::Sm)
+                                .disabled(self.sending_edit)
+                                .on_click(move |_, _, cx| {
+                                    let _ = cancel.update(cx, Review::cancel_compose);
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("posted-save")
+                                .debug_selector(|| "posted-save".into())
+                                .child(
+                                    Button::new("save-posted-edit", t("comments.save"))
+                                        .size(Size::Sm)
+                                        .variant(Variant::Primary)
+                                        .disabled(self.waiting || !editor.can_save)
+                                        .on_click(save),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn confirmation(
+        &self,
+        comment: &Comment,
+        review: &WeakEntity<Review>,
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let confirm = self
+            .delete
+            .as_ref()
+            .filter(|confirm| Some(confirm.id) == comment.database_id)?;
+        let id = confirm.id;
+        let cancel = review.clone();
+        let delete = review.clone();
+        let panel_focus = self.panel_focus.clone();
+        Some(
+            div()
+                .id("posted-delete-confirmation")
+                .key_context(ACTION_CONTEXT)
+                .debug_selector(|| "posted-delete-confirmation".into())
+                .flex()
+                .flex_col()
+                .gap(px(space::S2))
+                .p(px(space::S2))
+                .bg(hsla(cx.palette().surface_sunken))
+                .child(
+                    div()
+                        .font_weight(gpui::FontWeight::BOLD)
+                        .child(confirm.question.clone()),
+                )
+                .child(t("comments.delete_undo"))
+                .children(confirm.error.as_ref().map(|error| {
+                    failure(
+                        "posted-delete-failed",
+                        t("comments.delete_failed"),
+                        error,
+                        cx,
+                    )
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(space::S3))
+                        .child(action_link(
+                            "posted-delete-cancel".to_owned(),
+                            t("comments.cancel"),
+                            false,
+                            self.waiting,
+                            Some(&confirm.cancel),
+                            cx,
+                            move |_, _, cx| {
+                                let _ =
+                                    cancel.update(cx, |review, cx| review.cancel_posted_delete(cx));
+                            },
+                        ))
+                        .child(
+                            div()
+                                .id("posted-delete-confirm")
+                                .debug_selector(|| "posted-delete-confirm".into())
+                                .child(
+                                    Button::new("confirm-posted-delete", t("comments.delete"))
+                                        .size(Size::Sm)
+                                        .variant(Variant::Danger)
+                                        .disabled(self.waiting)
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(panel) = panel_focus
+                                                .as_ref()
+                                                .filter(|panel| panel.is_rendered(window))
+                                            {
+                                                window.focus(panel, cx);
+                                            }
+                                            let _ = delete.update(cx, |review, cx| {
+                                                review.confirm_posted_delete(id, cx)
+                                            });
+                                        }),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
+fn action_link(
+    selector: String,
+    label: &'static str,
+    danger: bool,
+    disabled: bool,
+    focus: Option<&FocusHandle>,
+    cx: &App,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let p = *cx.palette();
+    let color = hsla(if disabled {
+        p.muted
+    } else if danger {
+        p.danger
+    } else {
+        p.accent
+    });
+    div()
+        .id(gpui::SharedString::from(selector.clone()))
+        .debug_selector(move || selector.clone())
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .text_size(px(text::SM))
+        .text_color(color)
+        .rounded(px(2.0))
+        .focus_visible(move |style| style.bg(hsla(p.surface_sunken)).underline())
+        .when(!disabled, |link| {
+            let link = if let Some(focus) = focus {
+                link.track_focus(focus)
+            } else {
+                link.focusable()
+            };
+            link.tab_stop(true)
+                .key_context(ACTION_CONTEXT)
+                .cursor_pointer()
+                .hover(|style| style.underline())
+                .on_click(on_click)
+        })
+        .child(label)
+}
+
+fn failure(
+    id: &'static str,
+    title: &'static str,
+    error: &str,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    let p = cx.palette();
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .p(px(space::S2))
+        .flex()
+        .flex_col()
+        .gap(px(space::S2))
+        .items_start()
+        .bg(hsla(p.danger_soft))
+        .text_color(hsla(p.danger))
+        .child(title)
+        .child(error.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hunk_review_core::comments::{
+        Changed, CompareStatus, Etags, HeadCheck, NewComment, Preflight, ReviewEvent,
+    };
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct RecordingSink(RefCell<Vec<(u64, Option<String>)>>);
+
+    impl ReviewSink for RecordingSink {
+        fn threads_with_pending(&self, _: &PrRef) -> anyhow::Result<Threads> {
+            unreachable!()
+        }
+        fn changed(&self, _: &PrRef, _: &Etags) -> Changed {
+            unreachable!()
+        }
+        fn head(&self, _: &PrRef, _: Option<&str>) -> anyhow::Result<HeadCheck> {
+            unreachable!()
+        }
+        fn preflight(&self, _: &PrRef) -> anyhow::Result<Preflight> {
+            unreachable!()
+        }
+        fn submit(
+            &self,
+            _: &PrRef,
+            _: &str,
+            _: ReviewEvent,
+            _: &str,
+            _: &[NewComment],
+        ) -> Result<Option<u64>, SendError> {
+            unreachable!()
+        }
+        fn reply(&self, _: &PrRef, _: u64, _: &str) -> Result<Option<String>, SendError> {
+            unreachable!()
+        }
+        fn edit(&self, _: &PrRef, id: u64, body: &str) -> Result<(), SendError> {
+            self.0.borrow_mut().push((id, Some(body.to_owned())));
+            Ok(())
+        }
+        fn delete(&self, _: &PrRef, id: u64) -> Result<(), SendError> {
+            self.0.borrow_mut().push((id, None));
+            Ok(())
+        }
+        fn compare(&self, _: &PrRef, _: &str, _: &str) -> anyhow::Result<CompareStatus> {
+            unreachable!()
+        }
+        fn resolve(&self, _: &PrRef, _: &str, _: bool) -> anyhow::Result<bool> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn mutations_send_the_exact_body_and_database_id() {
+        let sink = RecordingSink::default();
+        let pr = PrRef {
+            host: "example.test".into(),
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 1,
+        };
+        let body = "Edited\r\nwith spaces  ";
+        Mutation::Edit {
+            id: 17,
+            body: body.to_owned(),
+        }
+        .send(&sink, &pr)
+        .unwrap();
+        Mutation::Delete {
+            id: 18,
+            thread: "thread".into(),
+        }
+        .send(&sink, &pr)
+        .unwrap();
+        assert_eq!(
+            *sink.0.borrow(),
+            vec![(17, Some(body.to_owned())), (18, None)]
+        );
+    }
+
+    #[test]
+    fn deletion_question_distinguishes_the_viewer_other_authors_and_ghosts() {
+        assert_eq!(
+            delete_question(Some("ViEwEr"), "viewer"),
+            t("comments.delete_question")
+        );
+        assert_eq!(
+            delete_question(Some("octocat"), "viewer"),
+            t_args("comments.delete_other_question", &[("login", &"octocat")])
+        );
+        for author in [None, Some("GhOsT")] {
+            assert_eq!(
+                delete_question(author, "viewer"),
+                t("comments.delete_unknown_question")
+            );
+        }
+    }
+}

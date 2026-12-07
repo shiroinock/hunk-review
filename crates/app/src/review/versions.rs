@@ -281,7 +281,9 @@ impl Review {
     }
 
     pub(super) fn cancel_version(&mut self) {
-        self.pending_version = None;
+        if self.pending_version.take().is_some() {
+            self.invalidate_thread_controls();
+        }
         drop(self.version_task.take());
     }
 
@@ -290,7 +292,7 @@ impl Review {
             return;
         }
         let requested = sha.to_owned();
-        if !self.guard_write(
+        if !self.guard_posted_transition(
             format!("version-{sha}"),
             move |this, cx| this.view_version(&requested, cx),
             cx,
@@ -318,6 +320,7 @@ impl Review {
         let session = self.session.clone();
         let sha = sha.to_owned();
         self.pending_version = Some(sha.clone());
+        self.invalidate_thread_controls();
         self.clear_hint();
         let requested = sha.clone();
         let task = cx
@@ -327,6 +330,7 @@ impl Review {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.pending_version = None;
+                this.invalidate_thread_controls();
                 match result {
                     Ok(opened) => {
                         let recovered = this.timeline.as_ref().is_some_and(|timeline| {
@@ -349,6 +353,7 @@ impl Review {
                 }
             });
         }));
+        cx.notify();
     }
 
     pub(super) fn show_version(&mut self, opened: Arc<Opened>, cx: &mut Context<Self>) {

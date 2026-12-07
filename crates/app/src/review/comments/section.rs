@@ -32,7 +32,7 @@ use crate::jump::BannerSpec;
 
 use super::super::versions::short_sha;
 use super::super::{DiffBlocks, DiffMode, DiffView, Review, Session, State, file_diff};
-use super::blocks::{PANEL_MAX_HEIGHT, ThreadControls, thread_reveal_top};
+use super::blocks::{PANEL_MAX_HEIGHT, POSTED_PANEL_MAX_HEIGHT, ThreadControls, thread_reveal_top};
 use super::warn_comments;
 
 #[cfg(test)]
@@ -1215,11 +1215,16 @@ fn thread_panel_element(
         .w_full()
         .min_w_0()
         .when(inline, inline_panel_text_style)
+        .when_some(
+            controls.posted.panel_focus.as_ref().filter(|_| !measure),
+            |panel, focus| panel.track_focus(focus).tab_group(),
+        )
         .bg(hsla(p.surface))
         .border_t_1()
         .border_color(hsla(p.border));
     let id = thread.id.clone();
     let review = controls.review;
+    let posted = controls.posted;
     let toggle = |action: &'static str, label: gpui::SharedString| {
         let selector = format!("comment-{action}-{id}");
         let id = id.clone();
@@ -1231,6 +1236,7 @@ fn thread_panel_element(
             .child(
                 Button::new(action, label)
                     .size(Size::Sm)
+                    .disabled(posted.active())
                     .on_click(move |_, _, cx| {
                         let _ =
                             review.update(cx, |review, cx| review.toggle_resolved_thread(&id, cx));
@@ -1330,6 +1336,7 @@ fn thread_panel_element(
             .flex()
             .flex_col()
             .gap(px(space::S1));
+        let editing = posted.editing(comment);
         let mut show_body = true;
         if comment.minimized {
             let key = (id.clone(), HiddenCommentId::new(comment, index));
@@ -1338,7 +1345,9 @@ fn thread_panel_element(
                     anonymous_comments.get_or_insert_with(|| Rc::new(thread.comments.clone())),
                 )
             });
-            show_body = expanded_hidden.is_some_and(|expanded| expanded.contains(&key));
+            show_body = editing || expanded_hidden.is_some_and(|expanded| expanded.contains(&key));
+            let actions = (!show_body).then(|| posted.actions(comment, &review, cx));
+            let database_id = comment.database_id;
             let review = review.clone();
             let button = Button::new(
                 "hidden-toggle",
@@ -1350,8 +1359,12 @@ fn thread_panel_element(
             )
             .variant(Variant::Ghost)
             .size(Size::Sm)
+            .disabled(editing)
             .on_click(move |_, _, cx| {
                 let _ = review.update(cx, |review, cx| {
+                    if database_id.is_some() && review.posted_editor_id() == database_id {
+                        return;
+                    }
                     if anonymous_list.as_ref().is_none_or(|list| {
                         review
                             .threads()
@@ -1387,6 +1400,7 @@ fn thread_panel_element(
                             "thread-panel-comment-pending-{index}"
                         )))
                     })
+                    .children(actions)
                     .child(
                         div()
                             .id("comment-hidden-toggle-control")
@@ -1433,11 +1447,18 @@ fn thread_panel_element(
                                 row.child(pending_badge(format!(
                                     "thread-panel-comment-pending-{index}"
                                 )))
-                            }),
+                            })
+                            .when(editing, |row| row.child(t("comments.editing")))
+                            .child(posted.actions(comment, &review, cx)),
                     )
-                    .child(MarkdownText::new(&comment.body)),
+                    .child(
+                        posted
+                            .editor(comment, &review, cx)
+                            .unwrap_or_else(|| MarkdownText::new(&comment.body).into_any_element()),
+                    ),
             );
         }
+        entry = entry.children(posted.confirmation(comment, &review, cx));
         entries.push(entry.into_any_element());
         if index == 0
             && history
@@ -1484,7 +1505,11 @@ fn thread_panel_element(
     } else if inline {
         panel.h_full()
     } else {
-        panel.max_h(px(PANEL_MAX_HEIGHT))
+        panel.max_h(px(if posted.active() {
+            POSTED_PANEL_MAX_HEIGHT
+        } else {
+            PANEL_MAX_HEIGHT
+        }))
     };
     panel
         .when(!inline, |panel| {

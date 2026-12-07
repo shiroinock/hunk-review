@@ -15,21 +15,9 @@ use crate::review::{FileState, comment_measurement_width};
 const ACTION_HEIGHT: f32 = 32.0;
 const SUMMARY_HEIGHT: f32 = ACTION_HEIGHT + 1.0;
 pub(super) const PANEL_MAX_HEIGHT: f32 = 184.0;
+pub(super) const POSTED_PANEL_MAX_HEIGHT: f32 = 20.0 * ROW;
 pub(super) const INLINE_PANEL_MAX_HEIGHT: f32 = 15.0 * ROW;
 const CACHED_HEIGHTS_PER_PANEL: usize = 8;
-
-fn copy_blocks(blocks: &[Block]) -> Vec<Block> {
-    blocks
-        .iter()
-        .map(|block| Block {
-            after: block.after,
-            id: block.id.clone(),
-            height: block.height,
-            side: block.side,
-            render: block.render.clone(),
-        })
-        .collect()
-}
 
 #[derive(Default)]
 pub(super) struct PanelHeightCache {
@@ -130,6 +118,7 @@ pub(super) struct ThreadControls {
     pub pending: bool,
     pub collapsed: bool,
     pub inline: bool,
+    pub posted: super::edit::PostedControls,
 }
 
 fn block_id(thread: &Thread) -> ElementId {
@@ -143,11 +132,17 @@ impl Review {
         inline: bool,
         cx: &Context<Self>,
     ) -> ThreadControls {
+        let posted = self.posted_controls(thread, cx);
         ThreadControls {
             review: cx.weak_entity(),
-            pending: self.comments.resolving.contains_key(&thread.id),
-            collapsed: thread.resolved && !self.comments.expanded_resolved.contains(&thread.id),
+            pending: self.comments.resolving.contains_key(&thread.id)
+                || self.comments.posted.busy()
+                || posted.active(),
+            collapsed: thread.resolved
+                && !posted.active()
+                && !self.comments.expanded_resolved.contains(&thread.id),
             inline,
+            posted,
         }
     }
 
@@ -169,15 +164,33 @@ impl Review {
             collapsed: controls.collapsed,
             typography,
         };
-        let mut cache = self.comments.panel_heights.borrow_mut();
-        let (content, height) = cache.height(thread, history, key, || {
+        let mut measure = || {
             if controls.collapsed {
                 return SUMMARY_HEIGHT;
             }
             let measured =
                 thread_panel_height(thread, history, controls.clone(), width, window, cx);
-            ((f32::from(measured) / ROW).ceil() * ROW).min(INLINE_PANEL_MAX_HEIGHT)
-        });
+            let max = if controls.posted.active() {
+                POSTED_PANEL_MAX_HEIGHT
+            } else {
+                INLINE_PANEL_MAX_HEIGHT
+            };
+            ((f32::from(measured) / ROW).ceil() * ROW).min(max)
+        };
+        let (content, height) = if controls.posted.active() {
+            (
+                Rc::new(PanelContent {
+                    thread: thread.clone(),
+                    history: history.cloned(),
+                }),
+                measure(),
+            )
+        } else {
+            self.comments
+                .panel_heights
+                .borrow_mut()
+                .height(thread, history, key, measure)
+        };
         let id = block_id(thread);
         Block {
             after,
@@ -252,10 +265,6 @@ impl Review {
         }
         self.sync_section_block(window, cx);
         let waiting = self.comments.placed.is_none() || self.comment_placement_is_loading();
-        if waiting && self.comments.writing.drafts.is_none() {
-            // Keep the last installed rows and their scroll geometry until placement is ready.
-            return;
-        }
         let State::Ready(ready) = &self.state else {
             return;
         };
@@ -265,21 +274,49 @@ impl Review {
         let Some(FileState::Shown { view, .. }) = ready.files.get(&file) else {
             return;
         };
+        let posted = self.has_posted_controls();
+        if waiting
+            && self.comments.writing.drafts.is_none()
+            && !posted
+            && !view.blocks().borrow().has_posted_controls
+        {
+            // Keep the installed geometry if there are no writing controls to refresh.
+            return;
+        }
         let revision = self.comments.block_revision;
         if !view.blocks_are_current(revision) {
-            // Existing thread rows stay in place while their refresh is pending.
-            if waiting && view.blocks().borrow().revision.is_some() {
-                let mut blocks = copy_blocks(&view.blocks().borrow().thread_blocks);
-                self.writing_blocks(file, view, &mut blocks, window, cx);
-                view.set_blocks(revision, blocks, cx);
-                return;
-            }
             let mut blocks = if waiting {
-                Vec::new()
+                // Keep the installed anchors while refreshing their content and measuring controls.
+                let threads: HashMap<_, _> = self
+                    .threads()
+                    .iter()
+                    .map(|thread| (block_id(thread), thread))
+                    .collect();
+                let previous = view.blocks().borrow();
+                previous
+                    .thread_rows
+                    .iter()
+                    .filter_map(|(id, after, side)| {
+                        let thread = threads.get(id)?;
+                        Some(self.make_thread_block(
+                            *after,
+                            *side,
+                            thread,
+                            (None, previous.width),
+                            window,
+                            cx,
+                        ))
+                    })
+                    .collect()
             } else {
-                self.file_comment_blocks(file, view, window, cx)
+                let blocks = self.file_comment_blocks(file, view, window, cx);
+                view.blocks().borrow_mut().thread_rows = blocks
+                    .iter()
+                    .map(|block| (block.id.clone(), block.after, block.side))
+                    .collect();
+                blocks
             };
-            view.blocks().borrow_mut().thread_blocks = copy_blocks(&blocks);
+            view.blocks().borrow_mut().has_posted_controls = posted;
             self.writing_blocks(file, view, &mut blocks, window, cx);
             view.set_blocks(revision, blocks, cx);
         }

@@ -22,6 +22,7 @@ use super::versions::short_sha;
 use super::{DiffView, FileState, Review, Session, State, TabId};
 
 mod blocks;
+mod edit;
 mod range;
 mod resolve;
 mod section;
@@ -31,6 +32,7 @@ mod write;
 #[derive(Default)]
 pub(super) struct ReviewComments {
     writing: write::Writing,
+    posted: edit::PostedComments,
     read_generation: u64,
     read_task: Option<Task<()>>,
     threads: Option<Arc<Threads>>,
@@ -297,6 +299,11 @@ impl Review {
     }
 
     pub(super) fn read_comments(&mut self, cx: &mut Context<Self>) {
+        if self.comments.posted.sending()
+            || (self.comments.posted.verifying() && self.comments.read_task.is_some())
+        {
+            return;
+        }
         if self
             .comments
             .resolving
@@ -328,8 +335,10 @@ impl Review {
                     return;
                 }
                 this.comments.read_task = None;
+                let install = this.finish_posted_read(&result, cx);
                 match result {
-                    Ok((threads, versions)) => {
+                    Ok((threads, versions)) if install => {
+                        this.comments.posted.deferred_read = false;
                         this.comments.read_failed = false;
                         if !this.update_comment_threads(threads, cx)
                             && this.comments.comment_versions != versions
@@ -338,6 +347,10 @@ impl Review {
                             this.refresh_comment_placement();
                         }
                         this.comments.comment_versions = versions;
+                    }
+                    Ok(_) => {
+                        this.comments.posted.deferred_read = true;
+                        this.comments.read_failed = false;
                     }
                     Err(error) => {
                         this.comments.read_failed = true;
@@ -348,6 +361,10 @@ impl Review {
                 cx.notify();
             });
         }));
+    }
+
+    pub(super) fn invalidate_thread_controls(&mut self) {
+        self.comments.block_revision += 1;
     }
 
     /// Update thread details and report whether the placement was invalidated.
