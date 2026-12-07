@@ -290,11 +290,13 @@ impl Review {
             return;
         }
         let requested = sha.to_owned();
-        if !self.guard_write(
-            format!("version-{sha}"),
-            move |this, cx| this.view_version(&requested, cx),
-            cx,
-        ) {
+        if self.posted_transition_waits(cx)
+            || !self.guard_write(
+                format!("version-{sha}"),
+                move |this, cx| this.view_version(&requested, cx),
+                cx,
+            )
+        {
             return;
         }
         let State::Ready(ready) = &self.state else {

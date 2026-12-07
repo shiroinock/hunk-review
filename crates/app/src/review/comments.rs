@@ -338,6 +338,7 @@ impl Review {
                 let install = this.finish_posted_read(&result, cx);
                 match result {
                     Ok((threads, versions)) if install => {
+                        this.comments.posted.deferred_read = false;
                         this.comments.read_failed = false;
                         if !this.update_comment_threads(threads, cx)
                             && this.comments.comment_versions != versions
@@ -347,7 +348,10 @@ impl Review {
                         }
                         this.comments.comment_versions = versions;
                     }
-                    Ok(_) => this.comments.read_failed = false,
+                    Ok(_) => {
+                        this.comments.posted.deferred_read = true;
+                        this.comments.read_failed = true;
+                    }
                     Err(error) => {
                         this.comments.read_failed = true;
                         warn_comments(&this.session, "comments.error", &error);

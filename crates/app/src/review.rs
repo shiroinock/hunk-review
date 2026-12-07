@@ -1146,7 +1146,7 @@ impl Review {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if !self.guard_write("reload", Self::reload, cx) {
+        if self.posted_transition_waits(cx) || !self.guard_write("reload", Self::reload, cx) {
             return;
         }
         if !self.reloading {

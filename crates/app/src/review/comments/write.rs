@@ -332,6 +332,9 @@ impl Review {
     }
 
     fn refresh_send_baseline(&mut self, cx: &mut Context<Self>) {
+        if self.comments.posted.deferred_read {
+            return;
+        }
         let Some(after) = self.comments.writing.send_read_after else {
             return;
         };
@@ -424,6 +427,7 @@ impl Review {
     fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
         if self.comments.writing.send_task.is_some()
             || self.comments.posted.busy()
+            || self.comments.posted.deferred_read
             || self.waiting_for_send_baseline()
         {
             return;
@@ -518,21 +522,29 @@ impl Review {
         cx.notify();
     }
 
+    pub(in crate::review) fn posted_transition_waits(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.comments.posted.busy() {
+            self.transient_notice("comments.busy", cx);
+            true
+        } else {
+            false
+        }
+    }
+
     pub(in crate::review) fn guard_write(
         &mut self,
         key: impl Into<String>,
         retry: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.comments.posted.busy()
+        let posted = self.posted_editor_id().is_some();
+        if self.comments.posted.sending_edit()
             || (self.comments.writing.send_task.is_some() && self.comments.writing.send.is_some())
         {
             self.transient_notice("comments.busy", cx);
             return false;
         }
-        self.cancel_posted_delete(cx);
         let key = key.into();
-        let posted = self.posted_editor_id().is_some();
         let writing = &mut self.comments.writing;
         let dirty = writing
             .compose
@@ -559,6 +571,12 @@ impl Review {
             writing.discard = None;
             self.comments.posted.edit_error = None;
             self.write_changed(cx);
+        }
+        if !self.comments.posted.busy() {
+            self.cancel_posted_delete(cx);
+            if posted {
+                self.restart_deferred_posted_read(cx);
+            }
         }
         true
     }
@@ -624,13 +642,14 @@ impl Review {
     }
 
     pub(in crate::review) fn write_close(&mut self, cx: &mut Context<Self>) -> bool {
-        self.guard_write("close-window", |_, _| {}, cx)
+        !self.posted_transition_waits(cx) && self.guard_write("close-window", |_, _| {}, cx)
     }
 
     pub(in crate::review) fn discard_panel(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let (key, _) = self.comments.writing.discard.as_ref()?;
         let close = key == "close-window";
         let posted = self.posted_editor_id().is_some();
+        let blocked = (close && self.comments.posted.busy()) || self.comments.posted.sending_edit();
         Some(
             panel(cx)
                 .id("discard-panel")
@@ -647,7 +666,13 @@ impl Review {
                         .child(
                             Button::new("discard", t("comments.discard"))
                                 .size(Size::Sm)
+                                .disabled(blocked)
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    if (close || this.comments.posted.sending_edit())
+                                        && this.posted_transition_waits(cx)
+                                    {
+                                        return;
+                                    }
                                     let Some((_, action)) = this.comments.writing.discard.take()
                                     else {
                                         return;
@@ -658,8 +683,12 @@ impl Review {
                                     this.comments.posted.edit_error = None;
                                     this.write_changed(cx);
                                     if close {
+                                        this.cancel_posted_delete(cx);
                                         window.remove_window();
                                     } else {
+                                        if posted {
+                                            this.restart_deferred_posted_read(cx);
+                                        }
                                         action(this, cx);
                                     }
                                 })),
@@ -698,7 +727,7 @@ impl Review {
     }
 
     pub(super) fn cancel_compose(&mut self, cx: &mut Context<Self>) {
-        if self.comments.posted.busy() {
+        if self.comments.posted.sending_edit() {
             return;
         }
         if self.posted_editor_id().is_some() && self.comments.writing.discard.take().is_some() {
@@ -828,6 +857,7 @@ impl Review {
             return;
         }
         if self.comments.posted.busy() {
+            self.transient_notice("comments.busy", cx);
             return;
         }
         if self.draft_lock_retry_blocks_write(cx) {

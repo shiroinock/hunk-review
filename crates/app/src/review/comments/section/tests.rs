@@ -858,7 +858,7 @@ fn posted_delete_cancels_and_checks_the_reread_for_missing_comments(cx: &mut Tes
                 r#""comments":{"pageInfo":{"hasNextPage":false}"#,
                 r#""comments":{"pageInfo":{"hasNextPage":true}"#,
             ),
-            _ => missing,
+            _ => missing.clone(),
         };
         fs::write(root.join("mutation-comments.json"), response).unwrap();
         if read == "failed" {
@@ -908,7 +908,196 @@ fn posted_delete_cancels_and_checks_the_reread_for_missing_comments(cx: &mut Tes
             let id = review.read(cx).threads()[0].comments[0].database_id;
             assert_eq!(id, Some(if verified { 18 } else { 17 }));
         });
+        if read == "incomplete" || read == "truncated" {
+            assert!(cx.update(|_, cx| review.read(cx).comments.posted.deferred_read));
+            fs::write(root.join("mutation-comments.json"), missing).unwrap();
+            cx.simulate_keystrokes("escape");
+            wait_for_review(cx, &review);
+            cx.update(|_, cx| {
+                let review = review.read(cx);
+                assert!(!review.comments.read_failed);
+                assert_eq!(review.threads()[0].comments[0].database_id, Some(18));
+            });
+        }
     }
+}
+
+#[gpui::test]
+fn posted_read_held_by_editor_does_not_age_drafts_and_retries_on_close(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::Draft;
+
+    let fixture = Fixture::with_file_comment(true);
+    let page = posted_comment_fixture(&fixture, "ok");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "posted-edit-17");
+
+    let response = page
+        .replace(r#""fullDatabaseId":"17""#, r#""fullDatabaseId":"18""#)
+        .replace(r#""replyTo":null"#, r#""replyTo":{"fullDatabaseId":"42"}"#)
+        .replace(r"First line\nSecond line", "Sent reply");
+    fs::write(fixture.temp.0.join("comments.json"), response).unwrap();
+    let draft = Draft::reply(42, "Sent reply".into()).unwrap();
+    let id = draft.id().to_owned();
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let drafts = review.comments.writing.drafts.as_mut().unwrap();
+            drafts.add(draft).unwrap();
+            drafts
+                .mark_unconfirmed(
+                    std::slice::from_ref(&id),
+                    std::time::SystemTime::now() - Duration::from_secs(300),
+                )
+                .unwrap();
+            review.comments.writing.check_loaded_drafts = true;
+            review.read_comments_for_drafts(cx);
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.read_failed);
+        assert!(review.comments.posted.deferred_read);
+        assert_eq!(review.threads()[0].comments[0].database_id, Some(17));
+        assert!(
+            review
+                .comments
+                .writing
+                .drafts
+                .as_ref()
+                .unwrap()
+                .unconfirmed(&id)
+                .is_some()
+        );
+    });
+
+    cx.simulate_keystrokes("escape");
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.comments.read_failed);
+        assert_eq!(review.threads()[0].comments[0].database_id, Some(18));
+        assert_eq!(review.drafts().count(), 0);
+    });
+}
+
+#[gpui::test]
+fn posted_delete_allows_navigation_but_removes_the_comment_even_if_the_read_fails(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::build(true, true, false);
+    posted_comment_fixture(&fixture, "ok");
+    fs::write(fixture.temp.0.join("fail-read"), "").unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "posted-delete-17");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.confirm_posted_delete(17, cx);
+            assert!(review.comments.posted.sending());
+            review.open_file(1, cx);
+            assert!(!review.in_comment_section());
+            assert!(matches!(&review.state, State::Ready(ready)
+                if ready.active_tab() == Some(TabId::Pr(1))));
+            review.reload(cx);
+            review.view_version(&fixture.commented, cx);
+            assert!(!review.reloading);
+            assert!(review.pending_version.is_none());
+            assert!(!review.write_close(cx));
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(review.comments.read_failed);
+        assert!(review.threads().is_empty());
+    });
+    assert!(cx.debug_bounds("posted-edit-17").is_none());
+    assert!(cx.debug_bounds("posted-delete-17").is_none());
+}
+
+#[gpui::test]
+fn posted_edit_keeps_text_entered_after_saving(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_comment_fixture(&fixture, "ok");
+    fs::write(fixture.temp.0.join("fail-read"), "").unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "posted-edit-17");
+    set_posted_input(cx, &review, "sent body");
+    cx.update(|window, cx| {
+        review.update(cx, |review, cx| {
+            review.save_composer(cx);
+            let input = review
+                .comments
+                .writing
+                .compose
+                .as_ref()
+                .unwrap()
+                .input
+                .clone();
+            input.update(cx, |input, cx| input.set_text("next edit", window, cx));
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let compose = review.comments.writing.compose.as_ref().unwrap();
+        assert_eq!(compose.original, "sent body");
+        assert_eq!(compose.input.read(cx).text(), "next edit");
+        assert_eq!(review.threads()[0].comments[0].body, "sent body");
+    });
+    assert!(cx.debug_bounds("posted-editor").is_some());
+}
+
+#[gpui::test]
+fn posted_editor_keeps_its_input_and_focus_during_other_work(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_comment_fixture(&fixture, "ok");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "posted-edit-17");
+    let input = cx.update(|_, cx| {
+        review
+            .read(cx)
+            .comments
+            .writing
+            .compose
+            .as_ref()
+            .unwrap()
+            .input
+            .clone()
+    });
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comments.writing.draft_lock_retry = Some(gpui::Task::ready(()));
+            review.comments.resolving.insert(
+                "another-thread".into(),
+                (review.generation, gpui::Task::ready(())),
+            );
+            review.write_changed(cx);
+        })
+    });
+    draw(cx);
+    assert!(cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)));
+    cx.simulate_input("still typing");
+    draw(cx);
+    assert!(cx.update(|_, cx| input.read(cx).text().contains("still typing")));
+    submit_textarea(cx);
+    assert!(!fixture.temp.0.join("mutation-started").exists());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comments.writing.draft_lock_retry = None;
+            review.comments.resolving.clear();
+            review.write_changed(cx);
+        })
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.update(|window, cx| input.read(cx).focus_handle(cx).is_focused(window)));
 }
 
 #[gpui::test]

@@ -1232,6 +1232,7 @@ fn thread_panel_element(
             .child(
                 Button::new(action, label)
                     .size(Size::Sm)
+                    .disabled(posted.active())
                     .on_click(move |_, _, cx| {
                         let _ =
                             review.update(cx, |review, cx| review.toggle_resolved_thread(&id, cx));

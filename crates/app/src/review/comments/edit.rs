@@ -5,13 +5,14 @@ use gpui::{
     AnyElement, App, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px,
 };
-use hunk_review_core::comments::{Comment, GhSink, ReviewSink, SendError, Thread, Threads};
+use hunk_review_core::comments::{
+    Comment, GhSink, ReviewSink, Rootless, SendError, Thread, Threads,
+};
 use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::pr::PrRef;
 use hunk_review_core::proc::redact;
 use lievre_gpui::tokens::{space, text};
 use lievre_gpui::ui::button::{Button, Size, Variant};
-use lievre_gpui::ui::markdown::MarkdownText;
 use lievre_gpui::ui::textarea::Textarea;
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
@@ -20,8 +21,9 @@ use super::{Review, State};
 
 #[derive(Default)]
 pub(super) struct PostedComments {
-    task: Option<Task<()>>,
+    task: Option<(bool, Task<()>)>,
     verification: Option<(Mutation, SendError)>,
+    pub(super) deferred_read: bool,
     delete: Option<DeleteConfirmation>,
     focus_delete: bool,
     pub(super) focus_editor: bool,
@@ -39,6 +41,14 @@ impl PostedComments {
 
     pub(super) fn busy(&self) -> bool {
         self.sending() || self.verifying()
+    }
+
+    pub(super) fn sending_edit(&self) -> bool {
+        self.task.as_ref().is_some_and(|(editing, _)| *editing)
+            || self
+                .verification
+                .as_ref()
+                .is_some_and(|(mutation, _)| matches!(mutation, Mutation::Edit { .. }))
     }
 }
 
@@ -97,6 +107,12 @@ fn deletion_confirmed(threads: &Threads, id: u64, thread: &str) -> bool {
 }
 
 impl Review {
+    pub(super) fn restart_deferred_posted_read(&mut self, cx: &mut Context<Self>) {
+        if !self.comments.posted.busy() && std::mem::take(&mut self.comments.posted.deferred_read) {
+            self.read_comments_for_drafts(cx);
+        }
+    }
+
     pub(super) fn posted_editor_id(&self) -> Option<u64> {
         match self.comments.writing.compose.as_ref()?.destination {
             Destination::Posted(id) => Some(id),
@@ -104,8 +120,16 @@ impl Review {
         }
     }
 
+    fn posted_changes_wait(&self) -> bool {
+        self.comments.posted.busy()
+            || self.comments.writing.send_task.is_some()
+            || self.reloading
+            || self.pending_version.is_some()
+            || !self.comments.resolving.is_empty()
+    }
+
     fn posted_change_blocked(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.writes_wait() || !self.comments.resolving.is_empty() {
+        if self.posted_changes_wait() {
             self.transient_notice("comments.busy", cx);
             return true;
         }
@@ -156,13 +180,16 @@ impl Review {
             .threads
             .as_ref()
             .map_or("", |threads| threads.viewer.as_str());
-        self.comments.posted.delete = Some(DeleteConfirmation {
+        let old = self.comments.posted.delete.replace(DeleteConfirmation {
             id,
             thread: thread.id.clone(),
             question: delete_question(comment.author.as_deref(), viewer),
             cancel: cx.focus_handle().tab_stop(true),
             error: None,
         });
+        if old.is_some() {
+            self.restart_deferred_posted_read(cx);
+        }
         self.comments.posted.focus_delete = true;
         self.write_changed(cx);
     }
@@ -187,11 +214,16 @@ impl Review {
             return false;
         }
         if !self.comments.posted.busy() {
-            self.comments.posted.delete = None;
-            self.comments.posted.focus_delete = false;
+            self.close_posted_delete();
+            self.restart_deferred_posted_read(cx);
             self.write_changed(cx);
         }
         true
+    }
+
+    fn close_posted_delete(&mut self) {
+        self.comments.posted.delete = None;
+        self.comments.posted.focus_delete = false;
     }
 
     pub(super) fn save_posted_comment(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -235,6 +267,7 @@ impl Review {
         let session = self.session.clone();
         self.cancel_comment_read();
         self.clear_hint();
+        let editing = matches!(mutation, Mutation::Edit { .. });
         let task = cx.background_executor().spawn(async move {
             let sink = GhSink {
                 runner: &session.runner,
@@ -243,12 +276,15 @@ impl Review {
             let result = mutation.send(&sink, &pr);
             (mutation, result)
         });
-        self.comments.posted.task = Some(cx.spawn(async move |review, cx| {
-            let (mutation, result) = task.await;
-            let _ = review.update(cx, |review, cx| {
-                review.finish_posted_mutation(mutation, result, cx)
-            });
-        }));
+        self.comments.posted.task = Some((
+            editing,
+            cx.spawn(async move |review, cx| {
+                let (mutation, result) = task.await;
+                let _ = review.update(cx, |review, cx| {
+                    review.finish_posted_mutation(mutation, result, cx)
+                });
+            }),
+        ));
         self.write_changed(cx);
     }
 
@@ -261,7 +297,7 @@ impl Review {
         self.comments.posted.task = None;
         match (mutation, result) {
             (Mutation::Edit { id, body }, Ok(())) => {
-                self.close_posted_editor();
+                self.finish_posted_editor(&body, cx);
                 if let Some(threads) = &self.comments.threads {
                     let mut threads = (**threads).clone();
                     for comment in threads
@@ -278,20 +314,32 @@ impl Review {
                     self.update_comment_threads(threads, cx);
                 }
             }
-            (Mutation::Delete { .. }, Ok(())) => {
-                self.cancel_posted_delete(cx);
+            (Mutation::Delete { id, thread }, Ok(())) => {
+                self.close_posted_delete();
+                if let Some(threads) = &self.comments.threads {
+                    let mut threads = (**threads).clone();
+                    remove_posted_comment(&mut threads, &thread, id);
+                    self.update_comment_threads(threads, cx);
+                }
             }
             (mutation, Err(error)) => self.comments.posted.verification = Some((mutation, error)),
         }
-        self.read_comments(cx);
+        self.read_comments_for_drafts(cx);
         self.write_changed(cx);
     }
 
-    fn close_posted_editor(&mut self) {
+    fn finish_posted_editor(&mut self, body: &str, cx: &App) {
+        self.comments.posted.edit_error = None;
+        if let Some(compose) = &mut self.comments.writing.compose
+            && !same_body(compose.input.read(cx).text(), body)
+        {
+            // The input stays mounted during the request. Preserve anything typed meanwhile.
+            compose.original = body.to_owned();
+            return;
+        }
         self.comments.writing.compose = None;
         self.comments.writing.pending_focus = None;
         self.comments.writing.discard = None;
-        self.comments.posted.edit_error = None;
     }
 
     /// Keep the last visible comment while an editor or a failed deletion needs its row.
@@ -309,7 +357,7 @@ impl Review {
                             .and_then(|threads| posted_comment(&threads.threads, id))
                             .is_some_and(|(_, comment)| same_body(&comment.body, &body));
                     if verified {
-                        self.close_posted_editor();
+                        self.finish_posted_editor(&body, cx);
                     } else {
                         self.comments.posted.edit_error = Some(redact(&error.to_string()));
                         self.comments.posted.focus_editor = true;
@@ -317,7 +365,7 @@ impl Review {
                 }
                 Mutation::Delete { id, thread } => {
                     if threads.is_some_and(|threads| deletion_confirmed(threads, id, &thread)) {
-                        self.cancel_posted_delete(cx);
+                        self.close_posted_delete();
                     } else if let Some(confirm) = &mut self.comments.posted.delete {
                         confirm.error = Some(redact(&error.to_string()));
                         self.comments.posted.focus_delete = true;
@@ -336,11 +384,48 @@ impl Review {
             {
                 return false;
             }
-            self.cancel_posted_delete(cx);
+            self.close_posted_delete();
+            self.write_changed(cx);
         }
         self.posted_editor_id()
             .is_none_or(|id| posted_comment(&threads.threads, id).is_some())
     }
+}
+
+fn remove_posted_comment(threads: &mut Threads, thread_id: &str, id: u64) {
+    threads.threads.retain_mut(|thread| {
+        if thread.id != thread_id {
+            return true;
+        }
+        let removed_root = thread
+            .root()
+            .is_some_and(|root| root.database_id == Some(id));
+        thread
+            .comments
+            .retain(|comment| comment.database_id != Some(id));
+        if removed_root {
+            let replacement = if thread.rootless == Rootless::Rooted {
+                let root = thread.comments.iter().position(|comment| !comment.is_reply);
+                if root.is_none() {
+                    thread.rootless = Rootless::Rootless;
+                }
+                root
+            } else {
+                None
+            };
+            if let Some(index) =
+                replacement.or_else(|| thread.comments.iter().position(|comment| !comment.pending))
+            {
+                thread.comments[..=index].rotate_right(1);
+            }
+            thread.commit = thread
+                .root()
+                .and_then(|root| root.original_commit.as_deref())
+                .filter(|oid| hunk_review_core::pr::is_oid(oid))
+                .map(str::to_ascii_lowercase);
+        }
+        !thread.comments.is_empty()
+    });
 }
 
 fn can_save(body: &str, original: &str) -> bool {
@@ -352,6 +437,7 @@ pub(super) struct PostedControls {
     editor: Option<PostedEditor>,
     delete: Option<DeleteConfirmation>,
     waiting: bool,
+    sending_edit: bool,
 }
 
 #[derive(Clone)]
@@ -387,7 +473,8 @@ impl Review {
                 .as_ref()
                 .filter(|confirm| confirm.thread == thread.id)
                 .cloned(),
-            waiting: self.writes_wait() || !self.comments.resolving.is_empty(),
+            waiting: self.posted_changes_wait(),
+            sending_edit: self.comments.posted.sending_edit(),
         }
     }
 }
@@ -475,11 +562,6 @@ impl PostedControls {
             }
         };
         let cancel = review.clone();
-        let input = if self.waiting {
-            MarkdownText::new(editor.input.read(cx).text()).into_any_element()
-        } else {
-            editor.input.clone().into_any_element()
-        };
         Some(
             div()
                 .id("posted-editor")
@@ -487,7 +569,7 @@ impl PostedControls {
                 .flex()
                 .flex_col()
                 .gap(px(space::S2))
-                .child(input)
+                .child(editor.input.clone())
                 .child(
                     div()
                         .text_color(hsla(cx.palette().muted))
@@ -509,7 +591,7 @@ impl PostedControls {
                         .child(
                             Button::new("cancel-posted-edit", t("comments.cancel"))
                                 .size(Size::Sm)
-                                .disabled(self.waiting)
+                                .disabled(self.sending_edit)
                                 .on_click(move |_, _, cx| {
                                     let _ = cancel.update(cx, Review::cancel_compose);
                                 }),

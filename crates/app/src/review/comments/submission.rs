@@ -330,9 +330,11 @@ impl Review {
     }
 
     fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
-        if !self.draft_lock_retry_blocks_write(cx)
-            && self.drafts_writable()
-            && !self.writes_wait()
+        if self.writes_wait() {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        if self.drafts_writable()
             && self.begin_drafts_write_or_retry(cx, Self::clear_unconfirmed_review)
             && let Some(drafts) = &self.comments.writing.drafts
             && drafts.review_is_unconfirmed()
@@ -848,7 +850,7 @@ impl Review {
                                                 t("comments.delete"),
                                             )
                                             .size(Size::Sm)
-                                            .disabled(busy || !self.drafts_writable())
+                                            .disabled(self.writes_wait() || !self.drafts_writable())
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| {
                                                     this.clear_unconfirmed_review(cx)
