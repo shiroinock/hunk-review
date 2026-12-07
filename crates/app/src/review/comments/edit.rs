@@ -158,19 +158,24 @@ impl Review {
         {
             return;
         }
-        self.apply_checked_edit_target(id, cx);
-        let Some((_, comment)) = posted_comment(self.threads(), id)
-            .filter(|(_, comment)| comment.can_edit && !comment.pending)
-        else {
+        if !posted_comment(self.threads(), id)
+            .is_some_and(|(_, comment)| comment.can_edit && !comment.pending)
+        {
             return;
-        };
-        let body = comment.body.clone();
+        }
         if self.guard_posted_transition(
             format!("edit-posted-{id}"),
             move |this, cx| this.start_posted_edit(id, cx),
             cx,
         ) {
-            self.open_posted_composer(id, body, cx);
+            self.apply_checked_posted_target(id, cx);
+            match posted_comment(self.threads(), id) {
+                Some((_, comment)) if comment.can_edit && !comment.pending => {
+                    self.open_posted_composer(id, comment.body.clone(), cx);
+                }
+                None => self.transient_notice("comments.refresh_deleted", cx),
+                _ => {}
+            }
         }
     }
 
@@ -186,11 +191,14 @@ impl Review {
         if self.posted_editor_id() == Some(id) || self.posted_change_blocked(cx) {
             return;
         }
-        let Some((thread, comment)) = posted_comment(self.threads(), id)
-            .filter(|(_, comment)| comment.can_delete && !comment.pending)
-        else {
+        self.apply_checked_posted_target(id, cx);
+        let Some((thread, comment)) = posted_comment(self.threads(), id) else {
+            self.transient_notice("comments.refresh_deleted", cx);
             return;
         };
+        if !comment.can_delete || comment.pending {
+            return;
+        }
         let viewer = self
             .comments
             .threads

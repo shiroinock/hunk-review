@@ -1259,7 +1259,7 @@ esac
 }
 
 #[gpui::test]
-fn acknowledged_send_is_not_reported_as_external_after_its_read_fails(cx: &mut TestAppContext) {
+fn delayed_send_receipts_are_kept_until_each_post_appears(cx: &mut TestAppContext) {
     use hunk_review_core::send::SendResult;
 
     let fixture = Fixture::with_file_comment(true);
@@ -1289,15 +1289,35 @@ fn acknowledged_send_is_not_reported_as_external_after_its_read_fails(cx: &mut T
                 author: Some("viewer".into()),
                 ..Comment::default()
             };
-            let mut after = before.clone();
-            after.threads[0].comments.extend(own);
-            after.threads[0].comments.push(external);
             review.note_send_receipts(&SendResult {
                 reply_ids: vec!["reply-sent-here".into()],
                 review_ids: vec![900],
                 ..SendResult::default()
             });
-            review.comments.read_failed = true;
+            // Reloading the PR can still return the snapshot from before both posts.
+            review.reset_comment_refresh();
+            let manual_order = review.comments.refresh.begin_graphql(now);
+            review.install_manual_comment_read(
+                manual_order,
+                std::time::SystemTime::now(),
+                before.clone(),
+                HashMap::new(),
+                cx,
+            );
+            let [reply, review_comment] = own;
+            let mut after = before.clone();
+            after.threads[0].comments.push(reply);
+            let order = review.comments.refresh.begin_graphql(now);
+            review.finish_auto_comment_read(
+                order,
+                std::time::SystemTime::now(),
+                (after.clone(), HashMap::new()),
+                cx,
+            );
+            assert_eq!(review.threads()[0].comments.len(), 2);
+            assert!(!review.has_comment_refresh_banner());
+
+            after.threads[0].comments.extend([review_comment, external]);
             let order = review.comments.refresh.begin_graphql(now);
             review.finish_auto_comment_read(
                 order,
@@ -1319,6 +1339,100 @@ fn acknowledged_send_is_not_reported_as_external_after_its_read_fails(cx: &mut T
             review.reload_checked_comments(cx);
             assert!(!review.has_comment_refresh_banner());
         })
+    });
+}
+
+#[gpui::test]
+fn editing_applies_the_waiting_read_only_after_discard(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_fixture_with_deletable_reply(&fixture);
+    let file = fixture.temp.0.join("comments.json");
+    let page = fs::read_to_string(&file).unwrap();
+    fs::write(
+        &file,
+        page.replace(
+            r#""fullDatabaseId":"18","viewerCanDelete":true"#,
+            r#""fullDatabaseId":"18","viewerCanUpdate":true,"viewerCanDelete":true"#,
+        ),
+    )
+    .unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "posted-edit-17");
+    set_posted_input(cx, &review, "unsaved text");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut latest = review.comments.threads.as_deref().unwrap().clone();
+            latest.threads[0].comments[1].body = "Updated elsewhere".into();
+            let order = review
+                .comments
+                .refresh
+                .begin_graphql(cx.background_executor().now());
+            review.finish_auto_comment_read(
+                order,
+                std::time::SystemTime::now(),
+                (latest, HashMap::new()),
+                cx,
+            );
+            review.start_posted_edit(18, cx);
+            assert!(review.has_comment_refresh_banner());
+            assert_eq!(review.posted_editor_id(), Some(17));
+            assert!(review.cancel_discard("keep-editing", cx));
+            assert!(review.has_comment_refresh_banner());
+            assert_eq!(review.threads()[0].comments[1].body, "Another comment");
+            review.start_posted_edit(18, cx);
+        })
+    });
+    cx.update(|window, cx| review.update(cx, |review, cx| review.discard_changes(window, cx)));
+    draw(cx);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.has_comment_refresh_banner());
+        assert_eq!(review.posted_editor_id(), Some(18));
+        assert_eq!(
+            review.comments.writing.compose.as_ref().unwrap().original,
+            "Updated elsewhere"
+        );
+    });
+}
+
+#[gpui::test]
+fn delete_uses_the_waiting_read_and_reports_a_missing_target_without_send(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_comment_fixture(&fixture, "ok");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut latest = review.comments.threads.as_deref().unwrap().clone();
+            latest.threads.clear();
+            let order = review
+                .comments
+                .refresh
+                .begin_graphql(cx.background_executor().now());
+            review.finish_auto_comment_read(
+                order,
+                std::time::SystemTime::now(),
+                (latest, HashMap::new()),
+                cx,
+            );
+            assert!(review.has_comment_refresh_banner());
+        })
+    });
+    click(cx, &review, "posted-delete-17");
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_none());
+    assert!(cx.debug_bounds("review-send-notice").is_some());
+    assert!(!fixture.temp.0.join("mutation-started").exists());
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        assert!(!review.has_comment_refresh_banner());
+        assert!(review.threads().is_empty());
+        assert_eq!(
+            review.comments.writing.hint,
+            Some("comments.refresh_deleted")
+        );
     });
 }
 
@@ -5022,19 +5136,25 @@ fn section_reveals_the_block_for_an_anchor_taller_than_the_viewport(cx: &mut Tes
     cx.simulate_resize(size(px(900.0), px(650.0)));
     wait_for_review(cx, &review);
 
-    for end in [12, 60] {
+    for (end, refreshing) in [(12, false), (60, true)] {
         cx.update(|_, cx| {
             review.update(cx, |review, cx| {
                 let mut thread = review.threads()[0].clone();
                 let anchor = thread.anchor.as_mut().unwrap();
                 anchor.start = Some((Side::Right, 10));
                 anchor.end = end;
-                let mut section = Section {
-                    thread,
-                    now: fixture.head.clone(),
-                    content: None,
-                    refresh_scroll: None,
-                    _task: Task::ready(()),
+                let mut section = if refreshing {
+                    let mut latest = review.comments.threads.as_deref().unwrap().clone();
+                    latest.threads[0] = thread;
+                    review.refresh_comment_view(&latest, cx);
+                    review.comments.section.take().unwrap()
+                } else {
+                    Section {
+                        thread,
+                        now: fixture.head.clone(),
+                        content: None,
+                        _task: Task::ready(()),
+                    }
                 };
                 let old = Text::new("context\n".repeat(120).into_bytes());
                 let new = Text::new(format!("changed\n{}", "context\n".repeat(119)).into_bytes());

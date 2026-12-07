@@ -54,6 +54,7 @@ pub(super) struct Refresh {
     etags: Etags,
     rebuild_validators: bool,
     incomplete: u8,
+    reported_incomplete: bool,
     failures: u32,
     logged: HashSet<String>,
     checked: Option<Checked>,
@@ -91,7 +92,12 @@ impl Refresh {
     pub(super) fn clear_comment_etags(&mut self) {
         self.etags.comment_pages.clear();
         self.rebuild_validators = true;
+        self.reset_incomplete();
+    }
+
+    fn reset_incomplete(&mut self) {
         self.incomplete = 0;
+        self.reported_incomplete = false;
     }
 
     fn accept_pages(&mut self, check: CommentsCheck) {
@@ -131,16 +137,16 @@ impl Refresh {
     }
 
     fn accept_etags_after_read(&mut self, complete: bool, pages: Option<CommentsCheck>) -> bool {
-        self.incomplete = if complete {
-            0
+        if complete {
+            self.reset_incomplete();
         } else {
-            self.incomplete.saturating_add(1)
-        };
+            self.incomplete = self.incomplete.saturating_add(1);
+        }
         if let Some(pages) = pages
             && (complete || self.incomplete >= 3)
         {
             self.accept_pages(pages);
-            return !complete;
+            return !complete && !std::mem::replace(&mut self.reported_incomplete, true);
         }
         false
     }
@@ -164,10 +170,31 @@ impl Refresh {
     }
 
     fn own_comment(&self, comment: &Comment) -> bool {
-        self.own_replies.contains(&comment.id)
-            || comment
-                .review_database_id
-                .is_some_and(|id| self.own_reviews.contains(&id))
+        !comment.pending
+            && (self.own_replies.contains(&comment.id)
+                || comment
+                    .review_database_id
+                    .is_some_and(|id| self.own_reviews.contains(&id)))
+    }
+
+    fn acknowledge_visible_posts(&mut self, threads: &Threads) {
+        for comment in threads.threads.iter().flat_map(|thread| &thread.comments) {
+            if !comment.pending {
+                self.own_replies.remove(&comment.id);
+                if let Some(id) = comment.review_database_id {
+                    self.own_reviews.remove(&id);
+                }
+            }
+        }
+    }
+
+    fn record_attempt_result(&mut self, failed: bool) {
+        if failed {
+            self.failures = self.failures.saturating_add(1);
+        } else {
+            self.failures = 0;
+            self.logged.clear();
+        }
     }
 }
 
@@ -210,6 +237,9 @@ impl Review {
             order: refresh.order,
             activation_owed: refresh.activation_owed,
             logged: std::mem::take(&mut refresh.logged),
+            own_write: refresh.own_write,
+            own_reviews: std::mem::take(&mut refresh.own_reviews),
+            own_replies: std::mem::take(&mut refresh.own_replies),
             ..Refresh::default()
         };
     }
@@ -470,7 +500,7 @@ impl Review {
                         this.finish_auto_comment_read(read_order, started, read, cx);
                     }
                     Err(error) => {
-                        this.comments.refresh.incomplete = 0;
+                        this.comments.refresh.reset_incomplete();
                         this.log_refresh_failure(&error);
                         failed = true;
                     }
@@ -485,11 +515,7 @@ impl Review {
         let refresh = &mut self.comments.refresh;
         refresh.task = None;
         refresh.running = None;
-        refresh.failures = if failed {
-            refresh.failures.saturating_add(1)
-        } else {
-            0
-        };
+        refresh.record_attempt_result(failed);
         refresh.next_poll = Some(cx.background_executor().now() + refresh.interval(base));
         self.schedule_comment_refresh(cx);
         cx.notify();
@@ -554,7 +580,13 @@ impl Review {
             return;
         }
         refresh.read_succeeded(order);
-        let own_write = refresh.own_write;
+        let own_write = refresh.own_write
+            || read
+                .0
+                .threads
+                .iter()
+                .flat_map(|thread| &thread.comments)
+                .any(|comment| refresh.own_comment(comment));
         let mut changes =
             self.comments
                 .threads
@@ -611,8 +643,7 @@ impl Review {
     ) {
         self.comments.refresh.installed(order);
         self.comments.refresh.own_write = false;
-        self.comments.refresh.own_reviews.clear();
-        self.comments.refresh.own_replies.clear();
+        self.comments.refresh.acknowledge_visible_posts(&threads);
         self.comments.posted.deferred_read = false;
         self.comments.read_failed = false;
         self.record_installed_comment_read(started);
@@ -647,7 +678,7 @@ impl Review {
         cx.notify();
     }
 
-    pub(super) fn apply_checked_edit_target(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn apply_checked_posted_target(&mut self, id: u64, cx: &mut Context<Self>) {
         let Some(read) = self
             .comments
             .refresh
@@ -660,7 +691,11 @@ impl Review {
         let before = super::edit::posted_comment(self.threads(), id);
         let after = super::edit::posted_comment(&read.0.threads, id);
         let changed = match (before, after) {
-            (Some((_, old)), Some((_, new))) => !super::edit::same_body(&old.body, &new.body),
+            (Some((_, old)), Some((_, new))) => {
+                !super::edit::same_body(&old.body, &new.body)
+                    || old.minimized != new.minimized
+                    || old.minimized_reason != new.minimized_reason
+            }
             (Some((thread, _)), None) => {
                 read.0.complete
                     && !read
@@ -839,6 +874,17 @@ mod tests {
     use super::*;
     use hunk_review_core::comments::{CommentPageCheck, Thread};
 
+    #[test]
+    fn recovery_allows_an_error_to_be_logged_again() {
+        let mut refresh = Refresh::default();
+        assert!(refresh.logged.insert("timeout".into()));
+        refresh.record_attempt_result(true);
+        assert!(!refresh.logged.insert("timeout".into()));
+        refresh.record_attempt_result(false);
+        assert_eq!(refresh.failures, 0);
+        assert!(refresh.logged.insert("timeout".into()));
+    }
+
     fn page(
         number: usize,
         has_comments: bool,
@@ -878,7 +924,7 @@ mod tests {
         assert_eq!(refresh.etags.known_comment_pages, Some(2));
         assert_eq!(refresh.etags.comment_pages[&1], "old");
         assert_eq!(refresh.etags.comment_pages[&2], "full");
-        assert!(refresh.accept_etags_after_read(false, Some(changes)));
+        assert!(!refresh.accept_etags_after_read(false, Some(changes)));
         refresh.clear_comment_etags();
         assert!(refresh.etags.comment_pages.is_empty());
         assert_eq!(refresh.etags.known_comment_pages, Some(2));

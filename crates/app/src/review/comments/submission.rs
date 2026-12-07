@@ -622,6 +622,7 @@ impl Review {
                     && !lock_notice.is_some_and(|(_, key)| key == "comments.drafts_locked")
             }
             "comments.draft_missing" => self.composer_draft_missing(),
+            "comments.refresh_deleted" | "comments.thread_removed" => true,
             "comments.checking_sent" => {
                 self.comments
                     .writing

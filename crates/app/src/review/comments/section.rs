@@ -42,7 +42,6 @@ pub(super) struct Section {
     thread: Thread,
     now: String,
     content: Option<SectionContent>,
-    refresh_scroll: Option<crate::scroll_anchor::ScrollAnchor>,
     _task: Task<()>,
 }
 
@@ -360,7 +359,6 @@ impl Review {
             thread,
             now,
             content: None,
-            refresh_scroll: None,
             _task: cx.spawn(async move |this, cx| {
                 let (loaded, history) = task.await;
                 let _ =
@@ -397,19 +395,7 @@ impl Review {
                     section.thread = thread.clone();
                     self.comments.section = Some(section);
                 } else if self.timeline.is_some() {
-                    let scroll = section.refresh_scroll.take().or_else(|| {
-                        let SectionView::Diff(view) = &section.content.as_ref()?.view else {
-                            return None;
-                        };
-                        Some(crate::scroll_anchor::ScrollAnchor::new(
-                            &view.diff(cx).rows,
-                            view.top_diff_row(cx),
-                        ))
-                    });
                     self.begin_comment_section(thread.clone(), cx);
-                    if let Some(section) = &mut self.comments.section {
-                        section.refresh_scroll = scroll;
-                    }
                 } else {
                     // Keep the thread and its comparison together until the timeline is usable.
                     self.comments.section = Some(section);
@@ -577,8 +563,6 @@ impl Section {
         blocks: Rc<RefCell<DiffBlocks>>,
         cx: &mut Context<Review>,
     ) {
-        let refresh_scroll = self.refresh_scroll.take();
-        let restore_scroll = refresh_scroll.is_some();
         let (version, view, pr_diff) = match loaded {
             LoadedView::Binary { version } => (version, SectionView::Binary, None),
             LoadedView::Diff {
@@ -586,16 +570,12 @@ impl Section {
                 diff,
                 pr_diff,
             } => {
-                let row = refresh_scroll.as_ref().map_or_else(
-                    || {
-                        self.thread
-                            .anchor
-                            .as_ref()
-                            .and_then(|anchor| diff.row_of_old(anchor.range().start + 1))
-                            .unwrap_or(0)
-                    },
-                    |anchor| anchor.restore_position(&diff.rows),
-                );
+                let row = self
+                    .thread
+                    .anchor
+                    .as_ref()
+                    .and_then(|anchor| diff.row_of_old(anchor.range().start + 1))
+                    .unwrap_or(0);
                 let view = cx.new(|cx| {
                     let mut view = SplitDiff::new(diff, cx);
                     view.show_hunks(false, cx);
@@ -628,7 +608,7 @@ impl Section {
             view,
             pr_diff,
             history,
-            initial_scroll_done: Rc::new(Cell::new(restore_scroll)),
+            initial_scroll_done: Rc::default(),
         });
     }
 
