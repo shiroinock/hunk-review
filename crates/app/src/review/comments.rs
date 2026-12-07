@@ -357,7 +357,9 @@ impl Review {
                 }
                 this.comments.read_task = None;
                 if this.comments.refresh.read_is_stale(read_order) {
-                    this.finish_posted_verification(None, cx);
+                    if this.comments.posted.verifying() {
+                        this.read_comments_for_drafts(cx);
+                    }
                     this.schedule_comment_refresh(cx);
                     cx.notify();
                     return;

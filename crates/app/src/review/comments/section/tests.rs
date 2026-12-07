@@ -1404,7 +1404,7 @@ fn delayed_send_receipts_are_kept_until_each_post_appears(cx: &mut TestAppContex
             review.finish_auto_comment_read(
                 order,
                 std::time::SystemTime::now(),
-                (after, HashMap::new()),
+                (after.clone(), HashMap::new()),
                 cx,
             );
             assert!(!review.comments.read_failed);
@@ -1417,6 +1417,23 @@ fn delayed_send_receipts_are_kept_until_each_post_appears(cx: &mut TestAppContex
                 cx,
             );
             assert_eq!(review.threads()[0].comments.len(), 4);
+            assert_eq!(review.comment_refresh_changes().unwrap().new_comments, 1);
+            let order = review.comments.refresh.begin_graphql(now);
+            review.install_manual_comment_read(
+                order,
+                std::time::SystemTime::now(),
+                after.clone(),
+                HashMap::new(),
+                cx,
+            );
+            assert_eq!(review.comment_refresh_changes().unwrap().new_comments, 1);
+            let order = review.comments.refresh.begin_graphql(now);
+            review.finish_auto_comment_read(
+                order,
+                std::time::SystemTime::now(),
+                (after, HashMap::new()),
+                cx,
+            );
             assert_eq!(review.comment_refresh_changes().unwrap().new_comments, 1);
             review.reload_checked_comments(cx);
             assert!(!review.has_comment_refresh_banner());
@@ -1625,7 +1642,21 @@ fn installed_read_moves_deleted_editor_to_fixed_panel_and_reconciles_drafts(
     let page = posted_comment_fixture(&fixture, "ok");
     let (review, cx) = writing_window(cx, &fixture);
     wait_for_review(cx, &review);
-    click(cx, &review, "comment-thread-0");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.select_outside_for_test(cx);
+            review.open_comment_section(review.threads()[0].clone(), cx);
+        })
+    });
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let review = review.read(cx);
+        let State::Ready(ready) = &review.state else {
+            unreachable!()
+        };
+        assert!(ready.selected_outside().is_some());
+        assert!(review.in_comment_section());
+    });
     click(cx, &review, "posted-edit-17");
 
     let response = page
@@ -4231,11 +4262,17 @@ fn resizing_blocks_preserves_the_fractional_scroll_position(cx: &mut TestAppCont
         assert_eq!(handle.offset(), point(px(-5.0), px(-5.0 * ROW - 7.0)));
         assert!(scroll.0.borrow().deferred_scroll_to_item.is_none());
 
-        // When the top is inside a comment, refresh anchors the next visible
-        // source row instead of keeping that offset into the comment panel.
+        // Adding replies below the visible part of the same comment keeps the
+        // offset inside that comment, even during refresh.
         handle.set_offset(point(px(-5.0), px(-ROW - 7.0)));
         view.blocks().borrow_mut().anchor_refresh_scroll = true;
         view.set_blocks(revision + 1, vec![block(5.0 * ROW)], cx);
+        assert_eq!(handle.offset(), point(px(-5.0), px(-ROW - 7.0)));
+
+        // If that comment disappears, preserve the next visible source row.
+        let mut replacement = block(7.0 * ROW);
+        replacement.id = "replacement".into();
+        view.set_blocks(revision + 2, vec![replacement], cx);
         assert_eq!(handle.offset(), point(px(-5.0), px(-3.0 * ROW - 7.0)));
     });
 }

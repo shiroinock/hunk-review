@@ -295,7 +295,18 @@ impl DiffView {
         }
         let old_top = queued.map_or_else(|| top_row(scroll), |item| item.item_index);
         let (line, inside_block) = layout.line_at(old_top);
-        let refresh_scroll = (layout.anchor_refresh_scroll && queued.is_none()).then(|| {
+        let anchoring = layout.anchor_refresh_scroll && queued.is_none();
+        let new_top = if inside_block {
+            let index = layout.slots.partition_point(|slot| slot.end <= old_top);
+            let old = &layout.slots[index];
+            slots
+                .iter()
+                .find(|slot| slot.id == old.id && (!anchoring || slot.line == old.line))
+                .map(|slot| (slot.start + old_top - old.start).min(slot.end - 1))
+        } else {
+            None
+        };
+        let refresh_scroll = (anchoring && new_top.is_none()).then(|| {
             let next_line = line + usize::from(inside_block);
             let diff = self.diff(cx);
             let row = match self {
@@ -309,16 +320,6 @@ impl DiffView {
                 .unwrap_or(old_line);
             (layout.display_row(old_line), new_line)
         });
-        let new_top = if inside_block {
-            let index = layout.slots.partition_point(|slot| slot.end <= old_top);
-            let old = &layout.slots[index];
-            slots
-                .iter()
-                .find(|slot| slot.id == old.id)
-                .map(|slot| (slot.start + old_top - old.start).min(slot.end - 1))
-        } else {
-            None
-        };
         layout.revision = Some(revision);
         layout.installed_width = layout.width;
         layout.slots = slots;
@@ -2178,11 +2179,10 @@ impl Render for Review {
                                             .child(self.hover_input(cx)),
                                     )
                                     .children(
-                                        ready
-                                            .selected_outside()
-                                            .is_none()
-                                            .then(|| self.fallback_composer(cx))
-                                            .flatten(),
+                                        (ready.selected_outside().is_none()
+                                            || self.in_comment_section())
+                                        .then(|| self.fallback_composer(cx))
+                                        .flatten(),
                                     )
                                     .children(self.fallback_delete_confirmation(cx)),
                             )

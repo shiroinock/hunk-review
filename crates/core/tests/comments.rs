@@ -319,6 +319,8 @@ fn gh_read_with_pending_omits_empty_and_unreadable_threads_on_all_pages() {
     let second = parse_page(second_page.to_string().as_bytes()).unwrap();
     assert_eq!(second.truncated, ["VALID"]);
     assert!(!second.threads.complete);
+    assert!(second.threads.unread_thread_comments.contains("UNREADABLE"));
+    assert!(second.threads.comments_may_be_missing("UNREADABLE"));
     fake.response(1, 0, first_page, "");
     fake.response(2, 0, second_page, "");
 
@@ -326,6 +328,7 @@ fn gh_read_with_pending_omits_empty_and_unreadable_threads_on_all_pages() {
     assert!(!result.complete);
     assert_eq!(result.threads.len(), 1);
     assert_eq!(result.threads[0].id, "VALID");
+    assert!(result.unread_thread_comments.contains("UNREADABLE"));
 }
 
 #[test]

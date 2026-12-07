@@ -158,7 +158,7 @@ impl Refresh {
         if self
             .checked
             .as_ref()
-            .is_some_and(|checked| checked.order <= order)
+            .is_some_and(|checked| checked.read.is_some() && checked.order <= order)
         {
             self.checked = None;
         }
@@ -167,6 +167,12 @@ impl Refresh {
     fn read_succeeded(&mut self, order: u64) {
         if self.activation_owed.is_some_and(|owed| order > owed) {
             self.activation_owed = None;
+        }
+    }
+
+    fn update_checked_time(&mut self, time: SystemTime) {
+        if let Some(checked) = &mut self.checked {
+            checked.time = time;
         }
     }
 
@@ -518,6 +524,9 @@ impl Review {
         refresh.task = None;
         refresh.running = None;
         refresh.record_attempt_result(failed);
+        if !failed {
+            refresh.update_checked_time(SystemTime::now());
+        }
         refresh.next_poll = Some(cx.background_executor().now() + refresh.interval(base));
         self.schedule_comment_refresh(cx);
         cx.notify();
@@ -558,10 +567,20 @@ impl Review {
             return;
         }
         self.install_refreshed_threads(order, started, (threads, versions), cx);
-        if let Some(checked) = self.comments.refresh.checked.take()
-            && let Some(read) = checked.read
+        let refresh = &mut self.comments.refresh;
+        refresh.update_checked_time(SystemTime::now());
+        if refresh
+            .checked
+            .as_ref()
+            .is_some_and(|checked| checked.read.is_some())
+            && let Some(checked) = refresh.checked.take()
         {
-            self.finish_auto_comment_read(checked.order, checked.started, read, cx);
+            self.finish_auto_comment_read(
+                checked.order,
+                checked.started,
+                checked.read.unwrap(),
+                cx,
+            );
         }
     }
 
@@ -627,13 +646,17 @@ impl Review {
             Some(read)
         };
         let refresh = &mut self.comments.refresh;
-        refresh.checked = (changes.updated || changes.new_comments > 0).then_some(Checked {
-            order,
-            started,
-            read,
-            changes,
-            time,
-        });
+        if changes.updated || changes.new_comments > 0 {
+            refresh.checked = Some(Checked {
+                order,
+                started,
+                read,
+                changes,
+                time,
+            });
+        } else {
+            refresh.update_checked_time(time);
+        }
     }
 
     fn install_refreshed_threads(
@@ -829,6 +852,7 @@ fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Thr
                 .iter()
                 .map(|comment| comment.id.clone())
                 .collect();
+            let received_count = thread.comments.len();
             thread.comments.extend(
                 previous
                     .comments
@@ -837,6 +861,18 @@ fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Thr
                     .cloned(),
             );
             hunk_review_core::comments::sort_comments(&mut thread.comments, true);
+            // The visible topology stays uncertain if the previous read did not
+            // supply exactly one comment for each missing node.
+            if thread.unread_comments > 0
+                && thread.comments.len() - received_count == thread.unread_comments
+            {
+                thread.rootless = if thread.comments.iter().any(|comment| !comment.is_reply) {
+                    hunk_review_core::comments::Rootless::Rooted
+                } else {
+                    hunk_review_core::comments::Rootless::Rootless
+                };
+                thread.unread_comments = 0;
+            }
             thread.commit = thread
                 .comments
                 .first()
@@ -877,6 +913,31 @@ mod tests {
         refresh.record_attempt_result(false);
         assert_eq!(refresh.failures, 0);
         assert!(refresh.logged.insert("timeout".into()));
+    }
+
+    #[test]
+    fn successful_checks_update_the_time_on_an_already_applied_notice() {
+        let original = SystemTime::UNIX_EPOCH;
+        let next = original + ACTIVATION_GAP;
+        let changes = ThreadChanges {
+            new_comments: 1,
+            updated: false,
+        };
+        let mut refresh = Refresh {
+            checked: Some(Checked {
+                order: 1,
+                started: original,
+                read: None,
+                changes,
+                time: original,
+            }),
+            ..Refresh::default()
+        };
+        refresh.installed(2);
+        refresh.update_checked_time(next);
+        let checked = refresh.checked.unwrap();
+        assert_eq!(checked.changes, changes);
+        assert_eq!(checked.time, next);
     }
 
     fn page(
@@ -1014,6 +1075,7 @@ mod tests {
         );
         let mut unread = thread("a", &["middle", "late"], false);
         unread.rootless = hunk_review_core::comments::Rootless::Unknown;
+        unread.unread_comments = 2;
         let mut response = read(false, vec![unread, thread("b", &["root"], false)]);
         response.unread_thread_comments.insert("c".into());
         let partial = preserve_unread_comments(Some(&before), response.clone());
@@ -1035,6 +1097,16 @@ mod tests {
             ["root", "early", "middle", "late"]
         );
         assert_eq!(partial.threads[1].comments.len(), 1);
+        assert_eq!(
+            partial.threads[0].rootless,
+            hunk_review_core::comments::Rootless::Rooted
+        );
+        response.threads[0].unread_comments = 3;
+        let still_partial = preserve_unread_comments(Some(&before), response.clone());
+        assert_eq!(
+            still_partial.threads[0].rootless,
+            hunk_review_core::comments::Rootless::Unknown
+        );
         response.missing_threads = true;
         assert_eq!(
             preserve_unread_comments(Some(&before), response)
