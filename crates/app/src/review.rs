@@ -28,7 +28,7 @@ use lievre_gpui::core::syntax::{Language, Span, Syntax};
 use lievre_gpui::tokens::{radius, space, text, weight};
 use lievre_gpui::ui::button::{Button, Size};
 use lievre_gpui::ui::code_view::ROW;
-use lievre_gpui::ui::diff::{Block as DiffBlock, DIVIDER, GUTTER};
+use lievre_gpui::ui::diff::{Block as DiffBlock, BlockSide, DIVIDER, GUTTER};
 use lievre_gpui::ui::file_list::{FileList, FileListGroup, FileListItem, FileListRow};
 use lievre_gpui::ui::segmented::SegmentedControl;
 use lievre_gpui::ui::split::{Side, SplitDiff, SplitDiffEvent};
@@ -70,7 +70,8 @@ pub enum DiffView {
 
 #[derive(Default)]
 pub struct DiffBlocks {
-    thread_blocks: Vec<DiffBlock>,
+    thread_rows: Vec<(gpui::ElementId, usize, BlockSide)>,
+    has_posted_controls: bool,
     split_headers: Option<(SharedString, SharedString)>,
     comment_gutter: Option<bool>,
     revision: Option<u64>,

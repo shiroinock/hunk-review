@@ -21,6 +21,7 @@ use super::write::Destination;
 use super::{DiffView, Review, State, TabId};
 
 pub(super) const ACTION_CONTEXT: &str = "PostedCommentAction";
+const EDITOR_CONTEXT: &str = "PostedCommentEditor";
 
 #[derive(Default)]
 pub(super) struct PostedComments {
@@ -115,6 +116,12 @@ fn deletion_confirmed(threads: &Threads, id: u64, thread: &str) -> bool {
 }
 
 impl Review {
+    pub(super) fn has_posted_controls(&self) -> bool {
+        self.posted_editor_id().is_some()
+            || self.comments.posted.delete.is_some()
+            || self.comments.posted.delete_panel_focus.is_some()
+    }
+
     pub(super) fn restart_deferred_posted_read(&mut self, cx: &mut Context<Self>) {
         if !self.comments.posted.busy() && std::mem::take(&mut self.comments.posted.deferred_read) {
             self.read_comments_for_drafts(cx);
@@ -312,13 +319,21 @@ impl Review {
             && self.cancel_posted_delete(cx)
     }
 
-    fn close_posted_delete(&mut self) {
+    pub(super) fn close_posted_delete(&mut self) {
         let posted = &mut self.comments.posted;
         if posted.delete.take().is_some() {
             posted.restore_delete_focus = true;
             posted.delete_failure_notice = None;
         }
         self.comments.posted.focus_delete = false;
+    }
+
+    pub(super) fn posted_editor_has_focus(&self, window: &Window) -> bool {
+        self.posted_editor_id().is_some()
+            && window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains(EDITOR_CONTEXT))
     }
 
     fn show_posted_delete_failure(&mut self, error: &SendError, cx: &mut Context<Self>) {
@@ -723,7 +738,7 @@ impl PostedControls {
         Some(
             div()
                 .id("posted-editor")
-                .key_context(ACTION_CONTEXT)
+                .key_context("PostedCommentAction PostedCommentEditor")
                 .debug_selector(|| "posted-editor".into())
                 .flex()
                 .flex_col()

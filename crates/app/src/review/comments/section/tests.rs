@@ -735,6 +735,116 @@ fn activate_focused(cx: &mut VisualTestContext, key: &'static str) {
 }
 
 #[gpui::test]
+fn held_comment_rows_refresh_posted_controls_and_focus_during_placement(cx: &mut TestAppContext) {
+    use super::super::edit::Mutation;
+
+    let fixture = Fixture::new();
+    posted_comment_fixture(&fixture, "ok");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "timeline-comment-3");
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.invalidate_comment_placement();
+            review.comments.placement_task = Some(gpui::Task::ready(()));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let edit = cx.debug_bounds("posted-edit-17").unwrap().center();
+    cx.simulate_click(edit, Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("posted-editor").is_some());
+    cx.update(|window, cx| {
+        let review = review.read(cx);
+        assert!(review.comment_placement_is_loading());
+        let input = &review.comments.writing.compose.as_ref().unwrap().input;
+        assert!(input.read(cx).focus_handle(cx).is_focused(window));
+    });
+
+    set_posted_input(cx, &review, "edited body");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.finish_posted_mutation(
+                Mutation::Edit {
+                    id: 17,
+                    body: "edited body".into(),
+                },
+                Ok(()),
+                cx,
+            );
+            review.cancel_comment_read();
+            review.comments.placement_task = Some(gpui::Task::ready(()));
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("posted-editor").is_none());
+    assert!(cx.debug_bounds("comment-inline-visible").is_some());
+
+    let delete = cx.debug_bounds("posted-delete-17").unwrap().center();
+    cx.simulate_click(delete, Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+    draw(cx);
+    activate_focused(cx, "enter");
+    draw(cx);
+    assert!(
+        cx.debug_bounds("posted-delete-confirmation").is_none(),
+        "Cancel must receive focus while placement waits"
+    );
+    assert!(!fixture.temp.0.join("mutation-started").exists());
+
+    let delete = cx.debug_bounds("posted-delete-17").unwrap().center();
+    cx.simulate_click(delete, Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.finish_posted_mutation(
+                Mutation::Delete {
+                    id: 17,
+                    thread: "visible".into(),
+                },
+                Ok(()),
+                cx,
+            );
+            review.cancel_comment_read();
+            review.comments.placement_task = Some(gpui::Task::ready(()));
+        })
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_none());
+    assert!(cx.debug_bounds("comment-inline-visible").is_none());
+}
+
+#[gpui::test]
+fn posted_link_focus_does_not_consume_review_navigation(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_second_file();
+    posted_comment_fixture(&fixture, "ok");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| review.update(cx, |review, cx| review.open_file(1, cx)));
+    wait_for_review(cx, &review);
+    click(cx, &review, "timeline-comment-3");
+    focus_posted_control(cx, "posted-edit-17");
+    cx.update(|window, cx| {
+        let review = review.read(cx);
+        assert!(review.write_handles_keys("space", window, cx));
+        assert!(!review.write_handles_keys("j", window, cx));
+        assert!(!review.write_handles_keys("k", window, cx));
+    });
+    cx.simulate_keystrokes("ctrl-tab");
+    wait_for_review(cx, &review);
+    cx.update(|_, cx| {
+        let State::Ready(ready) = &review.read(cx).state else {
+            unreachable!()
+        };
+        assert_eq!(ready.active_tab(), Some(TabId::Pr(1)));
+    });
+}
+
+#[gpui::test]
 fn posted_editor_and_delete_confirmation_buttons_own_space_and_enter(cx: &mut TestAppContext) {
     for key in ["space", "enter"] {
         let fixture = Fixture::new();
@@ -1237,10 +1347,12 @@ fn escape_from_posted_editor_leaves_another_delete_confirmation_open(cx: &mut Te
     click(cx, &review, "posted-edit-17");
     click(cx, &review, "posted-delete-18");
     set_posted_input(cx, &review, "unsaved edit");
+    focus_posted_control(cx, "posted-save");
     cx.simulate_keystrokes("escape");
     draw(cx);
     assert!(cx.debug_bounds("discard-panel").is_some());
     assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+    set_posted_input(cx, &review, "unsaved edit");
     cx.simulate_keystrokes("escape");
     draw(cx);
     assert!(cx.debug_bounds("discard-panel").is_none());
@@ -1250,6 +1362,29 @@ fn escape_from_posted_editor_leaves_another_delete_confirmation_open(cx: &mut Te
     draw(cx);
     assert!(cx.debug_bounds("posted-editor").is_none());
     assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+}
+
+#[gpui::test]
+fn closing_a_dirty_editor_does_not_restart_a_deferred_comment_read(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_fixture_with_deletable_reply(&fixture);
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "posted-edit-17");
+    set_posted_input(cx, &review, "unsaved edit");
+    click(cx, &review, "posted-delete-18");
+
+    cx.update(|window, cx| {
+        review.update(cx, |review, cx| {
+            review.comments.posted.deferred_read = true;
+            let generation = review.comments.read_generation;
+            assert!(!review.write_close(cx));
+            review.discard_changes(window, cx);
+            assert_eq!(review.comments.read_generation, generation);
+            assert!(review.comments.read_task.is_none());
+        })
+    });
 }
 
 #[gpui::test]

@@ -599,7 +599,13 @@ impl Review {
             writing.pending_focus = None;
             writing.discard = None;
             self.comments.posted.edit_error = None;
-            self.write_changed(cx);
+            if transition != WriteTransition::CloseWindow {
+                self.write_changed(cx);
+            }
+        }
+        if transition == WriteTransition::CloseWindow {
+            self.close_posted_delete();
+            return true;
         }
         if !self.comments.posted.busy() {
             if transition != WriteTransition::CancelInput
@@ -627,7 +633,7 @@ impl Review {
             .map(|compose| &compose.input)
             .or_else(|| writing.send.as_ref().map(|send| &send.input))
             .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
-            || (!matches!(key, "escape" | "esc")
+            || (matches!(key, "enter" | "space" | " ")
                 && window
                     .context_stack()
                     .iter()
@@ -711,11 +717,11 @@ impl Review {
         self.comments.writing.send = None;
         self.comments.writing.pending_focus = None;
         self.comments.posted.edit_error = None;
-        self.write_changed(cx);
         if discard.transition == WriteTransition::CloseWindow {
-            self.cancel_posted_delete(cx);
+            self.close_posted_delete();
             window.remove_window();
         } else {
+            self.write_changed(cx);
             if posted {
                 self.restart_deferred_posted_read(cx);
             }
@@ -819,6 +825,10 @@ impl Review {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.posted_editor_has_focus(window) {
+            self.cancel_compose(cx);
+            return true;
+        }
         if self.cancel_visible_posted_delete(window, cx) {
             return true;
         }
