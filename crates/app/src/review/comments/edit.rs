@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div, px,
+    AnyElement, AnyWindowHandle, App, Context, Entity, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, StatefulInteractiveElement, Styled, Task, WeakEntity, Window, div,
+    px,
 };
 use hunk_review_core::comments::{
     Comment, GhSink, ReviewSink, Rootless, SendError, Thread, Threads,
@@ -17,7 +18,7 @@ use lievre_gpui::ui::textarea::Textarea;
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
 use super::write::Destination;
-use super::{Review, State};
+use super::{DiffView, Review, State, TabId};
 
 pub(super) const ACTION_CONTEXT: &str = "PostedCommentAction";
 
@@ -28,6 +29,9 @@ pub(super) struct PostedComments {
     pub(super) deferred_read: bool,
     delete: Option<DeleteConfirmation>,
     focus_delete: bool,
+    delete_failure_notice: Option<String>,
+    delete_panel_focus: Option<(String, FocusHandle)>,
+    restore_delete_focus: bool,
     pub(super) focus_editor: bool,
     pub(super) edit_error: Option<String>,
 }
@@ -60,6 +64,8 @@ struct DeleteConfirmation {
     thread: String,
     question: String,
     cancel: FocusHandle,
+    window: AnyWindowHandle,
+    tab: Option<TabId>,
     error: Option<String>,
 }
 
@@ -168,7 +174,7 @@ impl Review {
             .map(|confirm| confirm.id)
     }
 
-    fn start_posted_delete(&mut self, id: u64, cx: &mut Context<Self>) {
+    fn start_posted_delete(&mut self, id: u64, window: &Window, cx: &mut Context<Self>) {
         if self.posted_editor_id() == Some(id) || self.posted_change_blocked(cx) {
             return;
         }
@@ -182,13 +188,22 @@ impl Review {
             .threads
             .as_ref()
             .map_or("", |threads| threads.viewer.as_str());
+        let thread = thread.id.clone();
+        let tab = match &self.state {
+            State::Ready(ready) => ready.active_tab(),
+            _ => None,
+        };
         let old = self.comments.posted.delete.replace(DeleteConfirmation {
             id,
-            thread: thread.id.clone(),
+            thread: thread.clone(),
             question: delete_question(comment.author.as_deref(), viewer),
             cancel: cx.focus_handle().tab_stop(true),
+            window: window.window_handle(),
+            tab,
             error: None,
         });
+        self.comments.posted.delete_panel_focus = Some((thread, cx.focus_handle()));
+        self.comments.posted.delete_failure_notice = None;
         if old.is_some() {
             self.restart_deferred_posted_read(cx);
         }
@@ -201,7 +216,45 @@ impl Review {
             && let Some(confirm) = &self.comments.posted.delete
         {
             let cancel = confirm.cancel.clone();
-            window.defer(cx, move |window, cx| window.focus(&cancel, cx));
+            let review = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                if cancel.is_rendered(window) {
+                    window.focus(&cancel, cx);
+                } else {
+                    let _ =
+                        review.update(cx, |review, cx| {
+                            let posted = &mut review.comments.posted;
+                            if let Some(confirm) = posted.delete.as_ref().filter(|confirm| {
+                                confirm.cancel == cancel && confirm.error.is_some()
+                            }) {
+                                posted.delete_failure_notice.clone_from(&confirm.error);
+                                cx.notify();
+                            }
+                        });
+                }
+            });
+        }
+        if std::mem::take(&mut self.comments.posted.restore_delete_focus)
+            && let Some((_, panel)) = &self.comments.posted.delete_panel_focus
+            && panel.is_rendered(window)
+            && panel.contains_focused(window, cx)
+        {
+            let panel = panel.clone();
+            let diff = self
+                .section_diff_view()
+                .cloned()
+                .or_else(|| self.shown())
+                .map(|view| match view {
+                    DiffView::Unified(view, ..) => view.focus_handle(cx),
+                    DiffView::Split(view, ..) => view.focus_handle(cx),
+                });
+            window.defer(cx, move |window, cx| {
+                if panel.is_rendered(window) {
+                    window.focus(&panel, cx);
+                } else if let Some(diff) = diff.filter(|diff| diff.is_rendered(window)) {
+                    window.focus(&diff, cx);
+                }
+            });
         }
         if std::mem::take(&mut self.comments.posted.focus_editor)
             && let Some(compose) = &self.comments.writing.compose
@@ -226,8 +279,67 @@ impl Review {
     }
 
     fn close_posted_delete(&mut self) {
-        self.comments.posted.delete = None;
+        let posted = &mut self.comments.posted;
+        if let Some(confirm) = posted.delete.take() {
+            posted.restore_delete_focus = true;
+            if posted.focus_delete && confirm.error.is_some() {
+                posted.delete_failure_notice = confirm.error;
+            }
+        }
         self.comments.posted.focus_delete = false;
+    }
+
+    fn show_posted_delete_failure(&mut self, error: &SendError, cx: &mut Context<Self>) {
+        let tab = match &self.state {
+            State::Ready(ready) => ready.active_tab(),
+            _ => None,
+        };
+        let posted = &mut self.comments.posted;
+        let Some(confirm) = &mut posted.delete else {
+            return;
+        };
+        let error = redact(&error.to_string());
+        confirm.error = Some(error.clone());
+        let visible = confirm.tab == tab
+            && posted
+                .delete_panel_focus
+                .as_ref()
+                .is_some_and(|(_, panel)| {
+                    confirm
+                        .window
+                        .update(cx, |_, window, _| panel.is_rendered(window))
+                        .unwrap_or(false)
+                });
+        if visible {
+            posted.focus_delete = true;
+        } else {
+            posted.delete_failure_notice = Some(error);
+        }
+    }
+
+    pub(super) fn retain_failed_delete(&self) -> bool {
+        let posted = &self.comments.posted;
+        posted.delete_failure_notice.is_some()
+            && posted
+                .delete
+                .as_ref()
+                .is_some_and(|confirm| confirm.error.is_some())
+    }
+
+    pub(super) fn delete_failure_notice(&self, cx: &App) -> Option<AnyElement> {
+        self.comments
+            .posted
+            .delete_failure_notice
+            .as_deref()
+            .map(|error| {
+                failure(
+                    "posted-delete-notice",
+                    t("comments.delete_failed"),
+                    error,
+                    cx,
+                )
+                .into_any_element()
+            })
     }
 
     pub(super) fn save_posted_comment(&mut self, id: u64, cx: &mut Context<Self>) {
@@ -259,6 +371,7 @@ impl Review {
         {
             confirm.error = None;
             let thread = confirm.thread.clone();
+            self.comments.posted.delete_failure_notice = None;
             self.send_posted_mutation(Mutation::Delete { id, thread }, cx);
         }
     }
@@ -370,9 +483,8 @@ impl Review {
                 Mutation::Delete { id, thread } => {
                     if threads.is_some_and(|threads| deletion_confirmed(threads, id, &thread)) {
                         self.close_posted_delete();
-                    } else if let Some(confirm) = &mut self.comments.posted.delete {
-                        confirm.error = Some(redact(&error.to_string()));
-                        self.comments.posted.focus_delete = true;
+                    } else {
+                        self.show_posted_delete_failure(&error, cx);
                     }
                 }
             }
@@ -443,6 +555,7 @@ pub(super) struct PostedControls {
     delete: Option<DeleteConfirmation>,
     waiting: bool,
     sending_edit: bool,
+    pub(super) panel_focus: Option<FocusHandle>,
 }
 
 #[derive(Clone)]
@@ -480,6 +593,13 @@ impl Review {
                 .cloned(),
             waiting: self.posted_changes_wait(),
             sending_edit: self.comments.posted.sending_edit(),
+            panel_focus: self
+                .comments
+                .posted
+                .delete_panel_focus
+                .as_ref()
+                .filter(|(id, _)| *id == thread.id)
+                .map(|(_, focus)| focus.clone()),
         }
     }
 }
@@ -529,10 +649,10 @@ impl PostedControls {
                     self.waiting,
                     None,
                     cx,
+                    move |_, _, cx| {
+                        let _ = review.update(cx, |review, cx| review.start_posted_edit(id, cx));
+                    },
                 )
-                .on_click(move |_, _, cx| {
-                    let _ = review.update(cx, |review, cx| review.start_posted_edit(id, cx));
-                })
             }))
             .children(delete.map(|id| {
                 let review = review.clone();
@@ -543,10 +663,11 @@ impl PostedControls {
                     self.waiting,
                     None,
                     cx,
+                    move |_, window, cx| {
+                        let _ = review
+                            .update(cx, |review, cx| review.start_posted_delete(id, window, cx));
+                    },
                 )
-                .on_click(move |_, _, cx| {
-                    let _ = review.update(cx, |review, cx| review.start_posted_delete(id, cx));
-                })
             }))
     }
 
@@ -632,6 +753,7 @@ impl PostedControls {
         let id = confirm.id;
         let cancel = review.clone();
         let delete = review.clone();
+        let panel_focus = self.panel_focus.clone();
         Some(
             div()
                 .id("posted-delete-confirmation")
@@ -661,20 +783,18 @@ impl PostedControls {
                         .flex()
                         .items_center()
                         .gap(px(space::S3))
-                        .child(
-                            action_link(
-                                "posted-delete-cancel".to_owned(),
-                                t("comments.cancel"),
-                                false,
-                                self.waiting,
-                                Some(&confirm.cancel),
-                                cx,
-                            )
-                            .on_click(move |_, _, cx| {
+                        .child(action_link(
+                            "posted-delete-cancel".to_owned(),
+                            t("comments.cancel"),
+                            false,
+                            self.waiting,
+                            Some(&confirm.cancel),
+                            cx,
+                            move |_, _, cx| {
                                 let _ =
                                     cancel.update(cx, |review, cx| review.cancel_posted_delete(cx));
-                            }),
-                        )
+                            },
+                        ))
                         .child(
                             div()
                                 .id("posted-delete-confirm")
@@ -684,7 +804,13 @@ impl PostedControls {
                                         .size(Size::Sm)
                                         .variant(Variant::Danger)
                                         .disabled(self.waiting)
-                                        .on_click(move |_, _, cx| {
+                                        .on_click(move |_, window, cx| {
+                                            if let Some(panel) = panel_focus
+                                                .as_ref()
+                                                .filter(|panel| panel.is_rendered(window))
+                                            {
+                                                window.focus(panel, cx);
+                                            }
                                             let _ = delete.update(cx, |review, cx| {
                                                 review.confirm_posted_delete(id, cx)
                                             });
@@ -704,6 +830,7 @@ fn action_link(
     disabled: bool,
     focus: Option<&FocusHandle>,
     cx: &App,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let p = *cx.palette();
     let color = hsla(if disabled {
@@ -732,6 +859,7 @@ fn action_link(
                 .key_context(ACTION_CONTEXT)
                 .cursor_pointer()
                 .hover(|style| style.underline())
+                .on_click(on_click)
         })
         .child(label)
 }

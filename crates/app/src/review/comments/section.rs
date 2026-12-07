@@ -1215,6 +1215,10 @@ fn thread_panel_element(
         .w_full()
         .min_w_0()
         .when(inline, inline_panel_text_style)
+        .when_some(
+            controls.posted.panel_focus.as_ref().filter(|_| !measure),
+            |panel, focus| panel.track_focus(focus).tab_group(),
+        )
         .bg(hsla(p.surface))
         .border_t_1()
         .border_color(hsla(p.border));

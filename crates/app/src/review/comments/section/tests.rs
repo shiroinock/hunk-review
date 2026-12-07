@@ -1310,6 +1310,96 @@ fn posted_delete_allows_navigation_but_removes_the_comment_even_if_the_read_fail
 }
 
 #[gpui::test]
+fn posted_delete_failure_is_reported_after_moving_to_another_file(cx: &mut TestAppContext) {
+    for result in ["rejected", "unknown"] {
+        let fixture = Fixture::build(true, true, false);
+        posted_comment_fixture(&fixture, result);
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        click(cx, &review, "comment-thread-0");
+        click(cx, &review, "posted-delete-17");
+        let focus = cx.update(|window, cx| {
+            review.update(cx, |review, cx| {
+                review.confirm_posted_delete(17, cx);
+                review.open_file(1, cx);
+                let focus = review.focus.as_ref().unwrap().0.clone();
+                window.focus(&focus, cx);
+                focus
+            })
+        });
+        wait_for_review(cx, &review);
+        assert!(cx.debug_bounds("posted-delete-confirmation").is_none());
+        assert!(
+            cx.debug_bounds("posted-delete-notice").is_some(),
+            "{result}"
+        );
+        assert!(cx.update(|window, _| focus.is_focused(window)));
+        click(cx, &review, "comment-thread-0");
+        assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+        assert!(
+            cx.debug_bounds("posted-delete-failed").is_some(),
+            "{result}"
+        );
+    }
+}
+
+#[gpui::test]
+fn posted_delete_restores_tab_order_to_the_surviving_thread(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_fixture_with_deletable_reply(&fixture);
+    fs::write(fixture.temp.0.join("fail-read"), "").unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "posted-delete-18");
+    click(cx, &review, "posted-delete-confirm");
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_none());
+    cx.update(|window, cx| {
+        let review = review.read(cx);
+        let controls = review.posted_controls(&review.threads()[0], cx);
+        assert!(controls.panel_focus.unwrap().is_focused(window));
+    });
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    activate_focused(cx, "enter");
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("posted-editor").is_some());
+}
+
+#[gpui::test]
+fn posted_delete_confirmation_ignores_disabled_clicks_and_survives_send_cancel(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_comment_fixture(&fixture, "ok");
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "send-review-control");
+    click(cx, &review, "posted-delete-17");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comments.writing.send_task = Some(gpui::Task::ready(()));
+            review.write_changed(cx);
+        })
+    });
+    draw(cx);
+    let cancel = cx.debug_bounds("posted-delete-cancel").unwrap().center();
+    cx.simulate_click(cancel, Default::default());
+    draw(cx);
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.comments.writing.send_task = None;
+            review.cancel_send(cx);
+        })
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("send-confirmation").is_none());
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+}
+
+#[gpui::test]
 fn posted_edit_keeps_text_entered_after_saving(cx: &mut TestAppContext) {
     let fixture = Fixture::with_file_comment(true);
     posted_comment_fixture(&fixture, "ok");

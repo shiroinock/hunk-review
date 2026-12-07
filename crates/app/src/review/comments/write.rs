@@ -37,7 +37,7 @@ enum WriteTransition {
     Navigate,
     PostedChange,
     CloseWindow,
-    CancelComposer,
+    CancelInput,
 }
 
 #[derive(Default)]
@@ -602,7 +602,9 @@ impl Review {
             self.write_changed(cx);
         }
         if !self.comments.posted.busy() {
-            if transition != WriteTransition::CancelComposer {
+            if transition != WriteTransition::CancelInput
+                && !(transition == WriteTransition::Navigate && self.retain_failed_delete())
+            {
                 self.cancel_posted_delete(cx);
             }
             if posted {
@@ -689,7 +691,7 @@ impl Review {
     fn discard_waits(&self, transition: WriteTransition) -> bool {
         let posted = &self.comments.posted;
         match transition {
-            WriteTransition::Navigate | WriteTransition::CancelComposer => posted.sending_edit(),
+            WriteTransition::Navigate | WriteTransition::CancelInput => posted.sending_edit(),
             WriteTransition::PostedChange => posted.busy(),
             WriteTransition::CloseWindow => posted.sending(),
         }
@@ -791,12 +793,11 @@ impl Review {
         if self.cancel_discard("cancel-compose", cx) {
             return;
         }
-        self.guard_write_with(
-            "cancel-compose",
-            |_, _| {},
-            WriteTransition::CancelComposer,
-            cx,
-        );
+        self.guard_cancel_input("cancel-compose", cx);
+    }
+
+    pub(super) fn guard_cancel_input(&mut self, key: &'static str, cx: &mut Context<Self>) {
+        self.guard_write_with(key, |_, _| {}, WriteTransition::CancelInput, cx);
     }
 
     pub(super) fn cancel_discard(&mut self, repeated: &str, cx: &mut Context<Self>) -> bool {

@@ -349,7 +349,7 @@ impl Review {
         if self.cancel_discard("cancel-send", cx) {
             return;
         }
-        self.guard_write("cancel-send", |_, _| {}, cx);
+        self.guard_cancel_input("cancel-send", cx);
     }
 
     fn can_choose_review_event(&self, summary: &str) -> bool {
@@ -580,6 +580,7 @@ impl Review {
     }
 
     pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let delete_failure = self.delete_failure_notice(cx);
         let notice = self.comments.writing.notice.as_ref();
         let lock_notice = self
             .comments
@@ -632,6 +633,7 @@ impl Review {
             && !unconfirmed_save_failed
             && notice.is_none()
             && hint.is_none()
+            && delete_failure.is_none()
         {
             return None;
         }
@@ -673,6 +675,7 @@ impl Review {
                 }))
                 .children(unconfirmed_save_failed.then(|| t("comments.draft_error")))
                 .children(hint.map(t))
+                .children(delete_failure)
                 .children(notice.map(|notice| {
                     div().flex().gap(px(space::S2)).child(t(notice.0)).children(
                         notice
