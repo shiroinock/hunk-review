@@ -1129,7 +1129,7 @@ impl Review {
         if let Some(root) = self
             .threads()
             .iter()
-            .find(|thread| thread.id == id && thread.can_reply)
+            .find(|thread| thread.id == id && thread.can_reply && !thread.root_pending())
             .and_then(thread_root)
         {
             self.open_composer(

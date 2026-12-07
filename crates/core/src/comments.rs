@@ -97,7 +97,14 @@ pub struct Thread {
 }
 
 impl Thread {
+    pub fn root_pending(&self) -> bool {
+        self.comments.first().is_some_and(|comment| comment.pending)
+    }
+
     pub fn can_toggle_resolution(&self) -> bool {
+        if self.root_pending() {
+            return false;
+        }
         if self.resolved {
             self.can_unresolve
         } else {
@@ -120,6 +127,21 @@ pub struct Threads {
     pub pending_review: bool,
     pub complete: bool,
     pub threads: Vec<Thread>,
+}
+
+impl Threads {
+    /// Counts of resolved and unresolved submitted threads, in that order.
+    pub fn resolution_counts(&self) -> (usize, usize) {
+        self.threads
+            .iter()
+            .filter(|thread| !thread.root_pending())
+            .fold((0, 0), |(resolved, unresolved), thread| {
+                (
+                    resolved + usize::from(thread.resolved),
+                    unresolved + usize::from(!thread.resolved),
+                )
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1414,15 +1436,11 @@ pub fn place_with_anchors(
             anchor
         })
         .collect();
-    let resolved = threads
-        .threads
-        .iter()
-        .filter(|thread| thread.resolved)
-        .count();
+    let (resolved, unresolved) = threads.resolution_counts();
     Ok((
         Placement {
             threads: placed,
-            unresolved: threads.threads.len() - resolved,
+            unresolved,
             resolved,
         },
         AnchorBlobs(anchors),

@@ -2317,6 +2317,30 @@ fn threads(threads: Vec<Thread>) -> Threads {
 }
 
 #[test]
+fn placement_keeps_pending_root_indices_but_excludes_them_from_counts() {
+    let fixture = Fixture::new();
+    let submitted = thread(&fixture.head, Side::Right);
+    let mut pending = submitted.clone();
+    pending.comments[0].pending = true;
+    pending.can_resolve = true;
+    assert!(!pending.can_toggle_resolution());
+    let mut resolved = submitted.clone();
+    resolved.resolved = true;
+    let threads = threads(vec![pending, submitted, resolved]);
+    let placed = place(
+        &threads,
+        &fixture.timeline(&fixture.head),
+        &fixture.review(&fixture.head),
+        &fixture.base,
+        &[(&fixture.head, b"file.txt")],
+    )
+    .unwrap();
+    assert_eq!(placed.threads.len(), 3);
+    assert_eq!(placed.threads[0].columns, [true]);
+    assert_eq!((placed.unresolved, placed.resolved), (1, 1));
+}
+
+#[test]
 fn places_by_blob_and_tracks_only_changes_to_the_mapped_lines() {
     let fixture = Fixture::new();
     let right = thread(&fixture.head, Side::Right);
