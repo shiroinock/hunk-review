@@ -804,6 +804,7 @@ esac
         [
             ("pr-1".into(), "長期間未使用".into()),
             ("1".into(), "ref の掃除".into()),
+            ("pr-2".into(), "長期間未使用".into()),
             ("pr-3".into(), "終了".into()),
             ("3".into(), "ref の掃除".into()),
         ]
@@ -812,7 +813,7 @@ esac
     assert!(!worktree(7).with_extension("lock").exists());
     assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_some());
     assert!(repo.rev_parse(&runner, &git, &head_ref(3)).is_some());
-    assert_eq!(clean(false), dry_run);
+    assert_eq!(clean(false), [&dry_run[..2], &dry_run[3..]].concat());
     assert!(!one.exists() && !worktree(3).exists() && legacy.exists());
     assert!(worktree(2).exists() && worktree(4).exists() && worktree(6).exists());
     assert!(worktree(7).exists());
@@ -1291,13 +1292,30 @@ esac
         )
         .is_empty()
     );
-    let planned = clean(&settings, true);
+    let mut planned = clean(&settings, true);
     assert!(
         mark_paths
             .iter()
             .all(|path| planned.contains(path) && path.exists())
     );
     assert!(worktree(1).is_dir());
+    for number in [5, 6] {
+        let mark = mark_file(&f.dirs, number);
+        let skipped = [
+            repo.git_dir.join(viewed_ref(number, head)),
+            repo.git_dir.join(head_ref(number)),
+            mark.clone(),
+            mark.with_extension("lock"),
+            fs::canonicalize(worktree(number).with_extension("lock")).unwrap(),
+        ];
+        for path in skipped {
+            let position = planned
+                .iter()
+                .position(|candidate| *candidate == path)
+                .unwrap();
+            planned.remove(position);
+        }
+    }
     assert_eq!(clean(&settings, false), planned);
     assert!(!worktree(1).exists());
     for number in [1, 3, 7, 10, 11] {
@@ -1356,7 +1374,7 @@ esac
     }
     let lock = Repo::worktree_path(&f.dirs, &review_pr(5)).with_extension("lock");
     fs::create_dir_all(lock.parent().unwrap()).unwrap();
-    let busy = File::create(lock).unwrap();
+    let busy = File::create(&lock).unwrap();
     busy.set_modified(old).unwrap();
     busy.lock().unwrap();
     let clean = |dry_run| {
@@ -1376,14 +1394,195 @@ esac
         .unwrap();
         reports
     };
-    let planned = [repo.git_dir.join(head_ref(1)), path(1)];
-    assert_eq!(clean(true), planned);
+    let draft_lock = path(1).with_extension("json.lock");
+    let recent_draft_lock = path(4).with_extension("json.lock");
+    fs::remove_file(&recent_draft_lock).unwrap();
+    let mut open_drafts = Drafts::load(&f.dirs, &review_pr(1)).unwrap();
+    open_drafts.begin_write().unwrap();
+    assert!(open_drafts.writable());
+    assert!(clean(false).is_empty());
+    assert!(path(1).exists() && draft_lock.exists());
+    let planned = [repo.git_dir.join(head_ref(1)), path(1), draft_lock.clone()];
+    let busy_paths = [
+        path(5),
+        path(5).with_extension("json.lock"),
+        fs::canonicalize(lock).unwrap(),
+    ];
+    assert_eq!(clean(true), [busy_paths.as_slice(), &planned].concat());
     assert!(path(1).exists());
+    drop(open_drafts);
     assert_eq!(clean(false), planned);
     assert!(!path(1).exists());
+    assert!(!draft_lock.exists());
+    assert!(!recent_draft_lock.exists());
     assert!(repo.rev_parse(&runner, &git, &head_ref(1)).is_none());
     for number in 2..=5 {
         assert!(path(number).exists());
+    }
+}
+
+#[test]
+fn cleanup_removes_an_idle_worktree_while_preserving_a_locked_draft() {
+    use hunk_review_core::drafts::Drafts;
+    use std::fs::{self, File};
+    use std::time::{Duration, SystemTime};
+
+    let f = fixture();
+    let runner = Runner::new(&f.dirs).unwrap();
+    let git = Git::new(&runner).unwrap();
+    let pr = review_pr(1);
+    let worktree = Repo::worktree_path(&f.dirs, &pr);
+    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_767_225_600);
+    let old = now - Duration::from_secs(2 * 86_400);
+    fs::create_dir_all(&worktree).unwrap();
+    File::create(worktree.with_extension("lock"))
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let mut drafts = Drafts::load(&f.dirs, &pr).unwrap();
+    drafts.set_review_body("Keep this summary");
+    drafts.save().unwrap();
+    let draft = f.dirs.state.join("drafts/example.com/o/r/pr-1.json");
+    File::open(&draft).unwrap().set_modified(old).unwrap();
+    let gh = cleanup_gh(
+        &f,
+        r#"echo '{"state":"CLOSED","closedAt":"2025-11-01T00:00:00Z"}'"#,
+    );
+    run(
+        &f.dirs,
+        &Cleanup {
+            unused_days: 0,
+            closed: true,
+        },
+        &runner,
+        &git,
+        Some(&gh),
+        RunOptions {
+            now,
+            dry_run: false,
+        },
+        |_, _| {},
+    )
+    .unwrap();
+    assert!(!worktree.exists());
+    assert!(draft.is_file());
+    let mut reader = Drafts::load(&f.dirs, &pr).unwrap();
+    reader.begin_write().unwrap();
+    assert!(!reader.writable());
+}
+
+#[test]
+fn cleanup_removes_only_unlocked_draft_locks_without_drafts() {
+    use hunk_review_core::drafts::Drafts;
+
+    let (f, runner, git, _) = mark_fixture();
+    let path = |number| {
+        f.dirs
+            .state
+            .join(format!("drafts/example.com/o/r/pr-{number}.json.lock"))
+    };
+    let mut first = Drafts::load(&f.dirs, &review_pr(1)).unwrap();
+    first.begin_write().unwrap();
+    assert!(first.owns_lock());
+    let mut second = Drafts::load(&f.dirs, &review_pr(2)).unwrap();
+    second.begin_write().unwrap();
+    assert!(second.owns_lock());
+    let mut third = Drafts::load(&f.dirs, &review_pr(3)).unwrap();
+    third.save().unwrap();
+    drop(third);
+    drop(first);
+    let clean = |dry_run, closed| {
+        let mut reports = Vec::new();
+        run(
+            &f.dirs,
+            &Cleanup {
+                unused_days: 0,
+                closed,
+            },
+            &runner,
+            &git,
+            None,
+            RunOptions {
+                now: std::time::SystemTime::now(),
+                dry_run,
+            },
+            |path, reason| {
+                if path.extension().is_some_and(|ext| ext == "lock") {
+                    assert_eq!(
+                        reason,
+                        hunk_review_core::i18n::t("cleanup.unused_draft_lock")
+                    );
+                    if dry_run && path.ends_with("pr-1.json.lock") {
+                        let file = std::fs::File::open(path).unwrap();
+                        file.try_lock().unwrap();
+                    }
+                    if !dry_run {
+                        assert!(!path.exists());
+                    }
+                    reports.push(path.to_owned());
+                }
+            },
+        )
+        .unwrap();
+        reports.sort();
+        reports
+    };
+    assert_eq!(clean(true, false), [path(1), path(2)]);
+    assert_eq!(clean(true, true), [path(1), path(2)]);
+    let log = std::fs::read_to_string(f.dirs.log().join("hunk-review.log")).unwrap();
+    assert_eq!(
+        log.matches(hunk_review_core::i18n::t("cleanup.dry_run"))
+            .count(),
+        2
+    );
+    assert!(path(1).exists());
+    assert_eq!(clean(false, false), [path(1)]);
+    assert!(!path(1).exists());
+    assert!(path(2).exists());
+    drop(second);
+    assert_eq!(clean(false, true), [path(2)]);
+    assert!(!path(2).exists());
+    assert!(path(3).is_file());
+    assert!(path(3).with_extension("").is_file());
+}
+
+#[test]
+fn orphan_draft_cleanup_keeps_scanning_after_an_unremovable_lock() {
+    use std::fs::{self, File, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let (f, runner, git, _) = mark_fixture();
+    let root = f.dirs.state.join("drafts/example.com/o");
+    let blocked_repo = root.join("a");
+    let other_repo = root.join("z");
+    for repo in [&blocked_repo, &other_repo] {
+        fs::create_dir_all(repo).unwrap();
+        File::create(repo.join("pr-1.json.lock")).unwrap();
+    }
+    fs::set_permissions(&blocked_repo, Permissions::from_mode(0o500)).unwrap();
+    let result = run(
+        &f.dirs,
+        &Cleanup {
+            unused_days: 0,
+            closed: true,
+        },
+        &runner,
+        &git,
+        None,
+        RunOptions {
+            now: std::time::SystemTime::now(),
+            dry_run: false,
+        },
+        |_, _| {},
+    );
+    fs::set_permissions(&blocked_repo, Permissions::from_mode(0o700)).unwrap();
+    assert!(!other_repo.join("pr-1.json.lock").exists());
+    if blocked_repo.join("pr-1.json.lock").exists() {
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("pr-1.json.lock"));
+    } else {
+        // A privileged test runner can unlink from a read-only directory.
+        result.unwrap();
     }
 }
 

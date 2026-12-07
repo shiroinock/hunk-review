@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::hunk::{Block, FileChange, LineKind, Mode, Text, parse_hunk_header};
 use crate::i18n::{t, t_args};
@@ -48,6 +49,7 @@ impl CommentAnchor {
 pub struct Comment {
     pub id: String,
     pub database_id: Option<u64>,
+    pub review_database_id: Option<u64>,
     pub author: Option<String>,
     pub body: String,
     pub created_at: String,
@@ -250,8 +252,8 @@ pub trait ReviewSink {
         event: ReviewEvent,
         body: &str,
         comments: &[NewComment],
-    ) -> Result<(), SendError>;
-    fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> Result<(), SendError>;
+    ) -> Result<Option<u64>, SendError>;
+    fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> Result<Option<String>, SendError>;
     fn edit(&self, pr: &PrRef, comment: u64, body: &str) -> Result<(), SendError>;
     fn delete(&self, pr: &PrRef, comment: u64) -> Result<(), SendError>;
     fn compare(&self, pr: &PrRef, base: &str, head: &str) -> Result<CompareStatus>;
@@ -280,7 +282,7 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String) {
             pageInfo { hasNextPage }
             nodes {
               id fullDatabaseId state author { login } body createdAt originalCommit { oid }
-              diffHunk replyTo { fullDatabaseId }
+              diffHunk replyTo { fullDatabaseId } pullRequestReview { fullDatabaseId }
               viewerCanUpdate viewerCanDelete lastEditedAt isMinimized minimizedReason
             }
           }
@@ -399,7 +401,7 @@ impl ReviewSink for GhSink<'_> {
         event: ReviewEvent,
         body: &str,
         comments: &[NewComment],
-    ) -> Result<(), SendError> {
+    ) -> Result<Option<u64>, SendError> {
         let comments: Vec<_> = comments
             .iter()
             .map(|comment| {
@@ -419,21 +421,33 @@ impl ReviewSink for GhSink<'_> {
                 value
             })
             .collect();
-        self.post(
+        let response = self.post(
             pr,
             "reviews",
             serde_json::json!({
                 "commit_id": commit, "event": event, "body": body, "comments": comments,
             }),
-        )
+        )?;
+        Ok(serde_json::from_slice::<Value>(&response)
+            .ok()
+            .and_then(|value| value.get("id")?.as_u64()))
     }
 
-    fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> Result<(), SendError> {
-        self.post(
+    fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> Result<Option<String>, SendError> {
+        let response = self.post(
             pr,
             &format!("comments/{reply_to}/replies"),
             serde_json::json!({"body": body}),
-        )
+        )?;
+        Ok(serde_json::from_slice::<Value>(&response)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("node_id")?
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .map(str::to_owned)
+            }))
     }
 
     fn edit(&self, pr: &PrRef, comment: u64, body: &str) -> Result<(), SendError> {
@@ -443,10 +457,12 @@ impl ReviewSink for GhSink<'_> {
             &format!("comments/{comment}"),
             Some(serde_json::json!({"body": body})),
         )
+        .map(|_| ())
     }
 
     fn delete(&self, pr: &PrRef, comment: u64) -> Result<(), SendError> {
         self.mutate(pr, "DELETE", &format!("comments/{comment}"), None)
+            .map(|_| ())
     }
 
     fn compare(&self, pr: &PrRef, base: &str, head: &str) -> Result<CompareStatus> {
@@ -529,7 +545,12 @@ impl GhSink<'_> {
         ])
     }
 
-    fn post(&self, pr: &PrRef, endpoint: &str, input: serde_json::Value) -> Result<(), SendError> {
+    fn post(
+        &self,
+        pr: &PrRef,
+        endpoint: &str,
+        input: serde_json::Value,
+    ) -> Result<Vec<u8>, SendError> {
         self.mutate(
             pr,
             "POST",
@@ -544,7 +565,7 @@ impl GhSink<'_> {
         method: &str,
         endpoint: &str,
         input: Option<serde_json::Value>,
-    ) -> Result<(), SendError> {
+    ) -> Result<Vec<u8>, SendError> {
         let other = |error: anyhow::Error| {
             SendError::Other(anyhow::anyhow!("{}", redact(&format!("{error:#}"))))
         };
@@ -567,7 +588,7 @@ impl GhSink<'_> {
                 },
             })?;
         if output.status.success() {
-            return Ok(());
+            return Ok(output.stdout);
         }
         let message = command_failure(&command.label, output.status, &output.stderr).to_string();
         match http_status(&output.stderr) {
@@ -779,7 +800,7 @@ struct OriginalCommit {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Reply {
+struct WireDatabaseId {
     full_database_id: Option<String>,
 }
 
@@ -795,7 +816,8 @@ struct WireComment {
     created_at: String,
     original_commit: Option<OriginalCommit>,
     diff_hunk: String,
-    reply_to: Option<Reply>,
+    reply_to: Option<WireDatabaseId>,
+    pull_request_review: Option<WireDatabaseId>,
     viewer_can_update: Option<bool>,
     viewer_can_delete: Option<bool>,
     last_edited_at: Option<String>,
@@ -808,6 +830,9 @@ impl From<WireComment> for Comment {
         Self {
             id: comment.id,
             database_id: comment.full_database_id.and_then(|id| id.parse().ok()),
+            review_database_id: comment
+                .pull_request_review
+                .and_then(|review| review.full_database_id?.parse().ok()),
             author: comment.author.map(|author| author.login),
             body: comment.body,
             created_at: comment.created_at,

@@ -1,12 +1,15 @@
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
+use std::time::SystemTime;
 
 use gpui::{
-    AnyElement, App, AppContext, AvailableSpace, Context, Entity, Focusable, InteractiveElement,
-    IntoElement, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, px, size,
+    AnyElement, App, AppContext, AvailableSpace, Context, Entity, EntityId, Focusable, Global,
+    InteractiveElement, IntoElement, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px, size,
 };
-use hunk_review_core::comments::{CommentAnchor, Rootless, Side, Thread};
-use hunk_review_core::drafts::{Draft, Drafts};
+use hunk_review_core::comments::{CommentAnchor, Rootless, Side, Thread, Threads};
+use hunk_review_core::drafts::{Draft, Drafts, DraftsLocked};
 use hunk_review_core::i18n::{t, t_args};
 use hunk_review_core::timeline::{CommitState, TimelineEntry};
 use lievre_gpui::tokens::{space, text};
@@ -25,16 +28,36 @@ type DiscardAction = Box<dyn FnOnce(&mut Review, &mut Context<Review>)>;
 #[derive(Default)]
 pub(super) struct Writing {
     pub drafts: Option<Drafts>,
-    pub load_attempted: bool,
+    pub(super) check_loaded_drafts: bool,
+    confirmation_read_queued: bool,
+    confirmation_timer: Option<(SystemTime, Task<()>)>,
+    confirmation_timer_after: Option<SystemTime>,
+    pub(super) draft_lock_retry: Option<Task<()>>,
+    reconciled_dirty: bool,
+    draft_reconcile_observer_registered: bool,
+    last_confirmation_threads: Weak<Threads>,
+    comment_read_started: Option<(u64, SystemTime)>,
+    send_read_after: Option<u64>,
+    read_only_release_registered: bool,
     pub compose: Option<Composer>,
     pub(super) discard: Option<(String, DiscardAction)>,
     pub pending_focus: Option<(Entity<Textarea>, String)>,
     pub send: Option<super::submission::Confirmation>,
     pub send_task: Option<Task<()>>,
     pub notice: Option<(&'static str, Option<String>)>,
+    pub(super) unconfirmed_save_failed: bool,
     /// Why the last key press or click did nothing. Shown beside `notice`, never over
     /// it, and only while the reason still holds (see `send_notice`).
     pub hint: Option<&'static str>,
+}
+
+#[derive(Default)]
+struct ReadOnlyDraftWindows(HashSet<EntityId>);
+impl Global for ReadOnlyDraftWindows {}
+
+pub(super) fn reply_drafts_enabled(review: EntityId, cx: &App) -> bool {
+    cx.try_global::<ReadOnlyDraftWindows>()
+        .is_none_or(|state| !state.0.contains(&review))
 }
 
 #[derive(Clone)]
@@ -102,18 +125,344 @@ impl Review {
         self.comments.writing.compose.is_some() || self.comments.writing.send.is_some()
     }
 
+    pub(super) fn composer_draft_missing(&self) -> bool {
+        self.comments
+            .writing
+            .compose
+            .as_ref()
+            .and_then(|composer| composer.edit.as_deref())
+            .is_some_and(|id| !self.drafts().any(|draft| draft.id() == id))
+    }
+
     pub(in crate::review) fn load_drafts(&mut self) {
         let writing = &mut self.comments.writing;
-        if !writing.load_attempted {
-            writing.load_attempted = true;
-            match Drafts::load(&self.session.dirs, &self.pr) {
-                Ok(drafts) => writing.drafts = Some(drafts),
-                Err(error) => {
-                    super::warn_comments(&self.session, "comments.draft_error_detail", &error);
-                    writing.notice = Some(("comments.draft_error", None));
-                }
+        if let Some(drafts) = &mut writing.drafts {
+            drafts.check_writer_lock();
+            if drafts.owns_lock() {
+                writing.check_loaded_drafts = drafts.has_unconfirmed();
+                writing.confirmation_read_queued |= has_overdue_confirmation(drafts);
+                return;
             }
         }
+        match Drafts::load(&self.session.dirs, &self.pr) {
+            Ok(mut drafts) => {
+                if let Some(previous) = &writing.drafts {
+                    drafts.update_writer_from(previous);
+                }
+                writing.check_loaded_drafts = drafts.has_unconfirmed();
+                writing.confirmation_read_queued |= has_overdue_confirmation(&drafts);
+                writing.reconciled_dirty = false;
+                writing.drafts = Some(drafts);
+            }
+            Err(error) => {
+                super::warn_comments(&self.session, "comments.draft_error_detail", &error);
+                writing.notice = Some(("comments.draft_error", None));
+            }
+        }
+    }
+
+    pub(super) fn drafts_writable(&self) -> bool {
+        self.comments
+            .writing
+            .drafts
+            .as_ref()
+            .is_some_and(Drafts::writable)
+    }
+
+    pub(super) fn begin_drafts_write(&mut self, cx: &mut Context<Self>) -> bool {
+        self.begin_drafts_write_or_retry(cx, |_, _| {})
+    }
+
+    pub(super) fn begin_drafts_write_or_retry(
+        &mut self,
+        cx: &mut Context<Self>,
+        retry: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+    ) -> bool {
+        if self.draft_lock_retry_blocks_write(cx) {
+            return false;
+        }
+        let writing = &mut self.comments.writing;
+        let Some(drafts) = writing.drafts.as_mut() else {
+            return false;
+        };
+        let was_read_only = !drafts.writable();
+        let was_waiting = drafts.review_is_unconfirmed();
+        let result = drafts.begin_write_now();
+        if result.is_ok() && !drafts.owns_lock() {
+            writing.hint = None;
+            let mut drafts = drafts.clone();
+            let generation = self.generation;
+            let task = cx.background_executor().spawn(async move {
+                let result = drafts.begin_write();
+                (drafts, result)
+            });
+            writing.draft_lock_retry = Some(cx.spawn(async move |this, cx| {
+                let (drafts, result) = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    let writing = &mut this.comments.writing;
+                    writing.draft_lock_retry = None;
+                    if this.generation != generation {
+                        let Some(current) = &mut writing.drafts else {
+                            return;
+                        };
+                        if current.pr() != drafts.pr() || (result.is_ok() && !drafts.owns_lock()) {
+                            this.write_changed(cx);
+                            return;
+                        }
+                        let reloaded = result.is_ok() && !current.same_snapshot(&drafts);
+                        if reloaded {
+                            writing.drafts = Some(drafts);
+                        } else {
+                            current.update_writer_from(&drafts);
+                        }
+                        this.finish_drafts_write(
+                            result.map(|was_reloaded| was_reloaded || reloaded),
+                            was_read_only,
+                            was_waiting,
+                            cx,
+                        );
+                        return;
+                    }
+                    if matches!(result, Ok(true)) {
+                        writing.drafts = Some(drafts);
+                    } else if let Some(current) = &mut writing.drafts {
+                        current.update_writer_from(&drafts);
+                    }
+                    if this.finish_drafts_write(result, was_read_only, was_waiting, cx) {
+                        retry(this, cx);
+                    }
+                });
+            }));
+            self.write_changed(cx);
+            return false;
+        }
+        self.finish_drafts_write(result, was_read_only, was_waiting, cx)
+    }
+
+    fn finish_drafts_write(
+        &mut self,
+        result: anyhow::Result<bool>,
+        was_read_only: bool,
+        was_waiting: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let writing = &mut self.comments.writing;
+        let drafts = writing.drafts.as_ref().unwrap();
+        let reloaded = match result {
+            Ok(reloaded) => reloaded,
+            Err(error) => {
+                super::warn_comments(&self.session, "comments.draft_error_detail", &error);
+                writing.notice = Some(("comments.draft_error", None));
+                self.write_changed(cx);
+                return false;
+            }
+        };
+        if was_read_only && writing.notice == Some(("comments.draft_error", None)) {
+            writing.notice = None;
+        }
+        if !drafts.owns_lock() {
+            self.write_changed(cx);
+            return false;
+        }
+        let restored = reloaded && was_waiting && !drafts.review_is_unconfirmed();
+        if reloaded {
+            writing.reconciled_dirty = false;
+            writing.check_loaded_drafts = drafts.has_unconfirmed();
+            writing.send_read_after = Some(self.comments.read_generation);
+        }
+        self.write_changed(cx);
+        if reloaded && !self.reloading && self.pending_version.is_none() {
+            self.read_comments_for_drafts(cx);
+        }
+        if restored {
+            self.restore_reconciled_review(cx);
+        }
+        self.reconcile_drafts(cx);
+        !self.comments.writing.reconciled_dirty
+            || self.persist_drafts(self.comments.writing.drafts.clone().unwrap(), Ok(()), cx)
+    }
+
+    fn comment_read_started(&self) -> Option<SystemTime> {
+        if self.comments.read_task.is_some()
+            || self.comments.read_failed
+            || self.comments.resolve_read_pending
+            || !self.comments.resolving.is_empty()
+        {
+            return None;
+        }
+        self.comments
+            .threads
+            .as_ref()
+            .filter(|threads| threads.complete && !threads.pending_review)?;
+        // A read started elsewhere may confirm a match, but its timing cannot
+        // prove that the grace period elapsed.
+        Some(
+            self.comments
+                .writing
+                .comment_read_started
+                .filter(|(generation, _)| *generation == self.comments.read_generation)
+                .map_or(SystemTime::UNIX_EPOCH, |(_, started)| started),
+        )
+    }
+
+    pub(super) fn read_comments_for_drafts(&mut self, cx: &mut Context<Self>) {
+        let started = SystemTime::now();
+        let previous = self.comments.read_generation;
+        self.read_comments(cx);
+        if self.comments.read_generation != previous && self.comments.read_task.is_some() {
+            self.comments.writing.comment_read_started =
+                Some((self.comments.read_generation, started));
+        }
+    }
+
+    pub(super) fn waiting_for_send_baseline(&self) -> bool {
+        self.comments.writing.send_read_after.is_some()
+    }
+
+    fn refresh_send_baseline(&mut self, cx: &mut Context<Self>) {
+        let Some(after) = self.comments.writing.send_read_after else {
+            return;
+        };
+        let generation = self.comments.read_generation;
+        let fresh_read = self
+            .comments
+            .writing
+            .comment_read_started
+            .is_some_and(|(read, _)| read == generation && read > after);
+        if fresh_read {
+            if self.comments.read_task.is_none() && !self.comments.read_failed {
+                self.comments.writing.send_read_after = None;
+                cx.notify();
+            }
+        } else if !self.reloading
+            && self.pending_version.is_none()
+            && self.comments.read_task.is_none()
+            && !self.comments.resolve_read_pending
+            && self.comments.resolving.is_empty()
+        {
+            self.read_comments_for_drafts(cx);
+        }
+    }
+
+    pub(super) fn refresh_unconfirmed_drafts(&mut self, cx: &mut Context<Self>) {
+        let started = self
+            .comment_read_started()
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if self
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .is_some_and(|drafts| drafts.needs_confirmation_read(started))
+        {
+            self.comments.writing.check_loaded_drafts = true;
+            if self.comments.read_task.is_none() {
+                self.read_comments_for_drafts(cx);
+            } else if !self
+                .comments
+                .writing
+                .comment_read_started
+                .is_some_and(|(generation, _)| generation == self.comments.read_generation)
+            {
+                self.comments.writing.confirmation_read_queued = true;
+            }
+        }
+    }
+
+    fn schedule_confirmation_read(&mut self, cx: &mut Context<Self>) {
+        let writing = &mut self.comments.writing;
+        let after = *writing
+            .confirmation_timer_after
+            .get_or_insert_with(SystemTime::now);
+        let deadline = writing
+            .drafts
+            .as_ref()
+            .and_then(|drafts| drafts.next_confirmation_deadline(after));
+        if writing
+            .confirmation_timer
+            .as_ref()
+            .map(|(deadline, _)| *deadline)
+            == deadline
+        {
+            return;
+        }
+        writing.confirmation_timer = deadline.map(|deadline| {
+            let delay = deadline
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            let timer = cx.background_executor().timer(delay);
+            let task = cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |this, cx| {
+                    let writing = &mut this.comments.writing;
+                    writing.confirmation_timer = None;
+                    writing.confirmation_timer_after = Some(deadline);
+                    if writing.drafts.as_ref().is_some_and(Drafts::has_unconfirmed) {
+                        writing.confirmation_read_queued = true;
+                        writing.check_loaded_drafts = true;
+                        this.reconcile_drafts(cx);
+                    }
+                    cx.notify();
+                });
+            });
+            (deadline, task)
+        });
+    }
+
+    fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
+        if self.comments.writing.send_task.is_some() || self.waiting_for_send_baseline() {
+            return;
+        }
+        if self.comments.writing.confirmation_read_queued
+            && self.comments.read_task.is_none()
+            && !self.comments.resolve_read_pending
+            && self.comments.resolving.is_empty()
+        {
+            self.comments.writing.confirmation_read_queued = false;
+            if self
+                .comments
+                .writing
+                .drafts
+                .as_ref()
+                .is_some_and(Drafts::has_unconfirmed)
+            {
+                self.read_comments_for_drafts(cx);
+            }
+        }
+        let Some(read_at) = self.comment_read_started() else {
+            return;
+        };
+        let threads = self.comments.threads.as_ref().unwrap();
+        self.comments.writing.check_loaded_drafts = false;
+        self.comments.writing.last_confirmation_threads = Arc::downgrade(threads);
+        if let Some(drafts) = self.comments.writing.drafts.as_mut()
+            && (drafts.has_unconfirmed() || drafts.has_confirmation_to_revisit())
+        {
+            let was_waiting = drafts.review_is_unconfirmed();
+            if drafts.reconcile_at(threads, read_at) {
+                self.comments.writing.reconciled_dirty = true;
+                if was_waiting && !drafts.review_is_unconfirmed() {
+                    self.restore_reconciled_review(cx);
+                }
+                self.write_changed(cx);
+            }
+        }
+    }
+
+    fn should_reconcile_drafts(&self) -> bool {
+        let writing = &self.comments.writing;
+        writing.check_loaded_drafts
+            || (writing
+                .drafts
+                .as_ref()
+                .is_some_and(Drafts::has_confirmation_to_revisit)
+                && self.comments.threads.as_ref().is_some_and(|threads| {
+                    threads.complete
+                        && !writing
+                            .last_confirmation_threads
+                            .upgrade()
+                            .is_some_and(|previous| Arc::ptr_eq(&previous, threads))
+                }))
     }
 
     /// Forget the last reason; called when work that makes writing wait starts.
@@ -124,8 +473,18 @@ impl Review {
     /// A send, a reload or a version switch is running, so writing waits.
     pub(in crate::review) fn writes_wait(&self) -> bool {
         self.comments.writing.send_task.is_some()
+            || self.comments.writing.draft_lock_retry.is_some()
             || self.reloading
             || self.pending_version.is_some()
+    }
+
+    pub(super) fn draft_lock_retry_blocks_write(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.comments.writing.draft_lock_retry.is_some() {
+            self.transient_notice("comments.busy", cx);
+            true
+        } else {
+            false
+        }
     }
 
     /// Say why a key press or click did nothing, instead of ignoring it.
@@ -224,9 +583,19 @@ impl Review {
                     }
                 }
             }
+            let review = cx.weak_entity();
             window.defer(cx, move |window, cx| {
                 input.update(cx, |input, cx| input.set_text(initial, window, cx));
                 window.focus(&input.read(cx).focus_handle(cx), cx);
+                let _ = review.update(cx, |review, cx| {
+                    if let Some(send) = &mut review.comments.writing.send
+                        && send.input == input
+                        && send.restoring_summary
+                    {
+                        send.restoring_summary = false;
+                        cx.notify();
+                    }
+                });
             });
         }
     }
@@ -332,7 +701,7 @@ impl Review {
         edit: Option<(String, String)>,
         cx: &mut Context<Self>,
     ) {
-        if self.comments.writing.drafts.is_none() {
+        if self.draft_lock_retry_blocks_write(cx) || !self.drafts_writable() {
             return;
         }
         if self.writes_wait() {
@@ -353,6 +722,13 @@ impl Review {
             },
             cx,
         ) {
+            return;
+        }
+        let retry_destination = destination.clone();
+        let retry_edit = edit.clone();
+        if !self.begin_drafts_write_or_retry(cx, move |this, cx| {
+            this.open_composer(retry_destination, retry_edit, cx);
+        }) {
             return;
         }
         let (edit, original) = edit.map_or((None, String::new()), |(id, body)| (Some(id), body));
@@ -381,6 +757,13 @@ impl Review {
     }
 
     fn save_composer(&mut self, cx: &mut Context<Self>) {
+        if self.draft_lock_retry_blocks_write(cx) {
+            return;
+        }
+        if !self.drafts_writable() {
+            self.transient_notice("comments.drafts_locked", cx);
+            return;
+        }
         let writing = &self.comments.writing;
         let (Some(compose), Some(mut drafts)) = (&writing.compose, writing.drafts.clone()) else {
             return;
@@ -390,7 +773,14 @@ impl Review {
             return;
         }
         let result = if let Some(id) = &compose.edit {
-            drafts.edit(id, body);
+            if drafts.unconfirmed(id).is_some() {
+                self.transient_notice("comments.checking_sent", cx);
+                return;
+            }
+            if !drafts.edit(id, body) {
+                self.transient_notice("comments.draft_missing", cx);
+                return;
+            }
             Ok(())
         } else {
             match &compose.destination {
@@ -408,6 +798,9 @@ impl Review {
     }
 
     pub(super) fn delete_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.draft_lock_retry_blocks_write(cx) || !self.drafts_writable() {
+            return;
+        }
         let writing = &self.comments.writing;
         if writing.send_task.is_some() {
             self.transient_notice("comments.busy", cx);
@@ -420,27 +813,46 @@ impl Review {
         {
             return;
         }
-        if let Some(mut drafts) = writing.drafts.clone()
+        let retry_id = id.to_owned();
+        if self.begin_drafts_write_or_retry(cx, move |this, cx| this.delete_draft(&retry_id, cx))
+            && let Some(mut drafts) = self.comments.writing.drafts.clone()
             && drafts.remove(id)
         {
             self.persist_drafts(drafts, Ok(()), cx);
         }
     }
 
-    fn persist_drafts(
+    pub(super) fn persist_drafts(
         &mut self,
-        drafts: Drafts,
+        mut drafts: Drafts,
         change: anyhow::Result<()>,
         cx: &mut Context<Self>,
     ) -> bool {
         let saved = match change.and_then(|()| drafts.save()) {
             Ok(()) => {
                 self.comments.writing.drafts = Some(drafts);
+                self.comments.writing.reconciled_dirty = false;
+                self.comments.writing.unconfirmed_save_failed = false;
+                if matches!(
+                    self.comments.writing.notice,
+                    Some(("comments.draft_error", _))
+                ) {
+                    self.comments.writing.notice = None;
+                }
                 true
             }
             Err(error) => {
-                super::warn_comments(&self.session, "comments.draft_error_detail", &error);
-                self.comments.writing.notice = Some(("comments.draft_error", None));
+                if let Some(current) = &mut self.comments.writing.drafts {
+                    current.update_writer_from(&drafts);
+                }
+                if error.is::<DraftsLocked>() {
+                    if self.comments.writing.notice == Some(("comments.draft_error", None)) {
+                        self.comments.writing.notice = None;
+                    }
+                } else {
+                    super::warn_comments(&self.session, "comments.draft_error_detail", &error);
+                    self.comments.writing.notice = Some(("comments.draft_error", None));
+                }
                 false
             }
         };
@@ -457,7 +869,50 @@ impl Review {
         })
     }
 
-    pub(in crate::review) fn sync_comment_gutter(&self, cx: &mut Context<Self>) {
+    pub(in crate::review) fn sync_comment_gutter(&mut self, cx: &mut Context<Self>) {
+        // Comment reads notify the review when they finish. Also check once
+        // after mounting in case the first response arrived before rendering.
+        if !self.comments.writing.draft_reconcile_observer_registered {
+            self.comments.writing.draft_reconcile_observer_registered = true;
+            cx.observe_self(|this, cx| {
+                this.refresh_send_baseline(cx);
+                if this.should_reconcile_drafts() {
+                    this.reconcile_drafts(cx);
+                }
+                this.schedule_confirmation_read(cx);
+            })
+            .detach();
+            let review = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = review.update(cx, |this, cx| {
+                    this.refresh_send_baseline(cx);
+                    if this.should_reconcile_drafts() {
+                        this.reconcile_drafts(cx);
+                    }
+                    this.schedule_confirmation_read(cx);
+                });
+            });
+        }
+        let review = cx.entity_id();
+        let writable = self.drafts_writable();
+        // Both the block's measurement and the panel render use this window state.
+        if reply_drafts_enabled(review, cx) != writable {
+            let windows = &mut cx.default_global::<ReadOnlyDraftWindows>().0;
+            if writable {
+                windows.remove(&review);
+            } else {
+                windows.insert(review);
+                if !self.comments.writing.read_only_release_registered {
+                    self.comments.writing.read_only_release_registered = true;
+                    cx.on_release(move |_, cx| {
+                        cx.global_mut::<ReadOnlyDraftWindows>().0.remove(&review);
+                    })
+                    .detach();
+                }
+            }
+            *self.comments.panel_heights.get_mut() = Default::default();
+            self.comments.block_revision += 1;
+        }
         let State::Ready(ready) = &self.state else {
             return;
         };
@@ -476,7 +931,8 @@ impl Review {
         let compared = self.comment_comparison_hunk(file);
         let raw = &ready.opened.files[file].raw;
         let renamed = raw.has_old() && raw.old_path != raw.path();
-        let enabled = !self.gone(ready.opened.shown_head())
+        let enabled = writable
+            && !self.gone(ready.opened.shown_head())
             && std::str::from_utf8(raw.path()).is_ok_and(|path| {
                 (0..shown.hunks.len()).any(|hunk| {
                     range::gutter_rows(&normal.diff, shown, hunk, compared == Some(hunk))
@@ -505,6 +961,9 @@ impl Review {
         gutter: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if self.draft_lock_retry_blocks_write(cx) || !self.drafts_writable() {
+            return;
+        }
         let destination = if self.in_comment_section() {
             self.section_line_destination(cx)
         } else {
@@ -664,6 +1123,9 @@ impl Review {
     }
 
     pub(super) fn start_reply(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.draft_lock_retry_blocks_write(cx) {
+            return;
+        }
         if let Some(root) = self
             .threads()
             .iter()
@@ -681,7 +1143,30 @@ impl Review {
         }
     }
 
-    fn edit_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn edit_draft(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.draft_lock_retry_blocks_write(cx) || !self.drafts_writable() {
+            return;
+        }
+        if self.writes_wait() {
+            self.transient_notice("comments.busy", cx);
+            return;
+        }
+        let retry_id = id.to_owned();
+        if !self.begin_drafts_write_or_retry(cx, move |this, cx| this.edit_draft(&retry_id, cx)) {
+            return;
+        }
+        if self
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .unwrap()
+            .unconfirmed(id)
+            .is_some()
+        {
+            self.transient_notice("comments.checking_sent", cx);
+            return;
+        }
         let Some(draft) = self.drafts().find(|draft| draft.id() == id) else {
             return;
         };
@@ -733,7 +1218,13 @@ impl Review {
         let id: SharedString = draft.id().to_owned().into();
         let edit_id = id.clone();
         let delete_id = id.clone();
-        let busy = self.comments.writing.send_task.is_some();
+        let busy = self.comments.writing.send_task.is_some() || !self.drafts_writable();
+        let unconfirmed = self
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .is_some_and(|drafts| drafts.unconfirmed(draft.id()).is_some());
         let gone = matches!(draft, Draft::Comment { commit, .. } if self.gone(commit));
         panel(cx)
             .id(id)
@@ -756,7 +1247,7 @@ impl Review {
                 div()
                     .flex()
                     .gap(px(space::S2))
-                    .children((editable && !gone).then(|| {
+                    .children((editable && !gone && !unconfirmed).then(|| {
                         Button::new("edit-draft", t("comments.edit"))
                             .size(Size::Sm)
                             .disabled(busy)
@@ -792,7 +1283,10 @@ impl Review {
                         .child(
                             Button::new("add-draft", t("comments.add_draft"))
                                 .size(Size::Sm)
-                                .disabled(compose.input.read(cx).text().trim().is_empty())
+                                .disabled(
+                                    !self.drafts_writable()
+                                        || compose.input.read(cx).text().trim().is_empty(),
+                                )
                                 .on_click(cx.listener(|this, _, _, cx| this.save_composer(cx))),
                         )
                         .child(
@@ -1070,4 +1564,8 @@ impl Review {
     pub(crate) fn capture_cancel_compose(&mut self, cx: &mut Context<Self>) {
         self.cancel_compose(cx);
     }
+}
+
+fn has_overdue_confirmation(drafts: &Drafts) -> bool {
+    drafts.has_overdue_confirmation(SystemTime::now())
 }

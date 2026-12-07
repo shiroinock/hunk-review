@@ -1256,7 +1256,10 @@ fn thread_panel_element(
                 }
             })
     });
-    let reply = (thread.can_reply && super::write::thread_root(thread).is_some()).then(|| {
+    let reply = (thread.can_reply
+        && super::write::reply_drafts_enabled(review.entity_id(), cx)
+        && super::write::thread_root(thread).is_some())
+    .then(|| {
         let id = id.clone();
         let review = review.clone();
         Button::new("reply", t("comments.reply"))
