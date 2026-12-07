@@ -190,6 +190,7 @@ GitHub の Web 画面や既存のエディタの PR レビュー機能では、�
 #### コメント
 
 - 差分の行を選んで溝の `+` か `a` で書く。入力欄の Add to draft（macOS は `⌘Enter`、Linux は `Ctrl+Enter`）で手元に保存する。スレッドの Reply からも返信を下書きに追加できる。書いた版で Edit・Delete を使える。
+- 送信済みのコメントは、権限があれば見出しの Edit・Delete から変更できる。`Tab` で移動し、`Enter` で押す。Save または削除の確認を押すと、その場で GitHub に送る。
 - ヘッダーの Draft に全版の下書き数が出る。Send を開いて Comment・Approve・Request changes を選び、必要なまとめを書いて Send を押す。送れない下書きは確かめの段から削除できる。GitHub に自分の未送信レビューがある間は、先に GitHub で送るか削除する。
 - GitHub への読み書きは `gh` コマンドに任せる
 - 送れたか分からない失敗（`Unknown`）の下書きは確認待ちになり、Send の対象から外れる。再読み込み時に GitHub のコメントと自動で照合する。確認待ちの間は Approve と Request changes を止め、まとめとレビューの種類を保持する。

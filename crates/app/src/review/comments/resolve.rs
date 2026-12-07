@@ -8,11 +8,9 @@ use super::{Review, State, warn_comments};
 
 impl Review {
     pub(super) fn toggle_resolved_thread(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self
-            .threads()
-            .iter()
-            .any(|thread| thread.id == id && thread.resolved)
-        {
+        if self.threads().iter().any(|thread| {
+            thread.id == id && thread.resolved && !self.posted_controls(thread, cx).active()
+        }) {
             if !self.comments.expanded_resolved.remove(id) {
                 self.comments.expanded_resolved.insert(id.to_owned());
             }
@@ -31,6 +29,8 @@ impl Review {
         if thread.resolved == resolved
             || !thread.can_toggle_resolution()
             || self.comments.resolving.contains_key(id)
+            || self.comments.posted.busy()
+            || self.posted_controls(thread, cx).active()
         {
             return;
         }

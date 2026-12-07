@@ -193,10 +193,7 @@ impl Review {
             && !self.comments.read_failed
             && !self.pending_review()
             && self.drafts_writable()
-            && self.comments.writing.send_task.is_none()
-            && self.comments.writing.draft_lock_retry.is_none()
-            && !self.reloading
-            && self.pending_version.is_none()
+            && !self.writes_wait()
     }
 
     fn comments_refresh_in_progress(&self) -> bool {
@@ -335,7 +332,7 @@ impl Review {
     fn clear_unconfirmed_review(&mut self, cx: &mut Context<Self>) {
         if !self.draft_lock_retry_blocks_write(cx)
             && self.drafts_writable()
-            && self.comments.writing.send_task.is_none()
+            && !self.writes_wait()
             && self.begin_drafts_write_or_retry(cx, Self::clear_unconfirmed_review)
             && let Some(drafts) = &self.comments.writing.drafts
             && drafts.review_is_unconfirmed()

@@ -22,6 +22,7 @@ use super::versions::short_sha;
 use super::{DiffView, FileState, Review, Session, State, TabId};
 
 mod blocks;
+mod edit;
 mod range;
 mod resolve;
 mod section;
@@ -31,6 +32,7 @@ mod write;
 #[derive(Default)]
 pub(super) struct ReviewComments {
     writing: write::Writing,
+    posted: edit::PostedComments,
     read_generation: u64,
     read_task: Option<Task<()>>,
     threads: Option<Arc<Threads>>,
@@ -297,6 +299,11 @@ impl Review {
     }
 
     pub(super) fn read_comments(&mut self, cx: &mut Context<Self>) {
+        if self.comments.posted.sending()
+            || (self.comments.posted.verifying() && self.comments.read_task.is_some())
+        {
+            return;
+        }
         if self
             .comments
             .resolving
@@ -328,8 +335,9 @@ impl Review {
                     return;
                 }
                 this.comments.read_task = None;
+                let install = this.finish_posted_read(&result, cx);
                 match result {
-                    Ok((threads, versions)) => {
+                    Ok((threads, versions)) if install => {
                         this.comments.read_failed = false;
                         if !this.update_comment_threads(threads, cx)
                             && this.comments.comment_versions != versions
@@ -339,6 +347,7 @@ impl Review {
                         }
                         this.comments.comment_versions = versions;
                     }
+                    Ok(_) => this.comments.read_failed = false,
                     Err(error) => {
                         this.comments.read_failed = true;
                         warn_comments(&this.session, "comments.error", &error);

@@ -15,6 +15,7 @@ use crate::review::{FileState, comment_measurement_width};
 const ACTION_HEIGHT: f32 = 32.0;
 const SUMMARY_HEIGHT: f32 = ACTION_HEIGHT + 1.0;
 pub(super) const PANEL_MAX_HEIGHT: f32 = 184.0;
+pub(super) const POSTED_PANEL_MAX_HEIGHT: f32 = 20.0 * ROW;
 pub(super) const INLINE_PANEL_MAX_HEIGHT: f32 = 15.0 * ROW;
 const CACHED_HEIGHTS_PER_PANEL: usize = 8;
 
@@ -130,6 +131,7 @@ pub(super) struct ThreadControls {
     pub pending: bool,
     pub collapsed: bool,
     pub inline: bool,
+    pub posted: super::edit::PostedControls,
 }
 
 fn block_id(thread: &Thread) -> ElementId {
@@ -143,11 +145,17 @@ impl Review {
         inline: bool,
         cx: &Context<Self>,
     ) -> ThreadControls {
+        let posted = self.posted_controls(thread, cx);
         ThreadControls {
             review: cx.weak_entity(),
-            pending: self.comments.resolving.contains_key(&thread.id),
-            collapsed: thread.resolved && !self.comments.expanded_resolved.contains(&thread.id),
+            pending: self.comments.resolving.contains_key(&thread.id)
+                || self.comments.posted.busy()
+                || posted.active(),
+            collapsed: thread.resolved
+                && !posted.active()
+                && !self.comments.expanded_resolved.contains(&thread.id),
             inline,
+            posted,
         }
     }
 
@@ -169,15 +177,33 @@ impl Review {
             collapsed: controls.collapsed,
             typography,
         };
-        let mut cache = self.comments.panel_heights.borrow_mut();
-        let (content, height) = cache.height(thread, history, key, || {
+        let mut measure = || {
             if controls.collapsed {
                 return SUMMARY_HEIGHT;
             }
             let measured =
                 thread_panel_height(thread, history, controls.clone(), width, window, cx);
-            ((f32::from(measured) / ROW).ceil() * ROW).min(INLINE_PANEL_MAX_HEIGHT)
-        });
+            let max = if controls.posted.active() {
+                POSTED_PANEL_MAX_HEIGHT
+            } else {
+                INLINE_PANEL_MAX_HEIGHT
+            };
+            ((f32::from(measured) / ROW).ceil() * ROW).min(max)
+        };
+        let (content, height) = if controls.posted.active() {
+            (
+                Rc::new(PanelContent {
+                    thread: thread.clone(),
+                    history: history.cloned(),
+                }),
+                measure(),
+            )
+        } else {
+            self.comments
+                .panel_heights
+                .borrow_mut()
+                .height(thread, history, key, measure)
+        };
         let id = block_id(thread);
         Block {
             after,
