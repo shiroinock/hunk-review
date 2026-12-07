@@ -21,7 +21,8 @@ jobs:
   # macOS minutes. The jobs keep the names nix(aarch64-linux) and nix(aarch64-darwin) because
   # required checks are named after them; those checks are green without an ARM or macOS build or
   # tests (the x86_64-linux job runs the tests). The macOS build is checked by hand with
-  # `nix build` before merging.
+  # `nix build` before merging a PR made by a person; Renovate PRs that merge on a green CI are not
+  # checked on macOS.
   nix:
     name: nix(${{ matrix.system }})
     strategy:
