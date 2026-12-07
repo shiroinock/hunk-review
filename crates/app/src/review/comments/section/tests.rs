@@ -686,21 +686,30 @@ fn posted_edit_and_delete_eligibility_and_keyboard_order(cx: &mut TestAppContext
         cx.update(|window, _| delete.is_focused(window)),
         "Tab from Edit must select Delete"
     );
-    activate_focused(cx);
+    activate_focused(cx, "space");
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("posted-edit-17").is_none());
     assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
     draw(cx);
-    activate_focused(cx);
+    activate_focused(cx, "enter");
     draw(cx);
     assert!(cx.debug_bounds("posted-delete-confirmation").is_none());
     assert!(!fixture.temp.0.join("mutation-started").exists());
     focus_posted_control(cx, "posted-delete-17");
     cx.simulate_keystrokes("shift-tab");
     draw(cx);
-    activate_focused(cx);
+    activate_focused(cx, "space");
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("posted-editor").is_some());
+    cx.update(|_, cx| {
+        let State::Ready(ready) = &review.read(cx).state else {
+            unreachable!()
+        };
+        assert!(
+            !ready.viewed(0)[0],
+            "Space on comment actions must not mark a hunk viewed"
+        );
+    });
 }
 
 fn focus_posted_control(cx: &mut VisualTestContext, selector: &'static str) -> gpui::FocusHandle {
@@ -715,10 +724,10 @@ fn focus_posted_control(cx: &mut VisualTestContext, selector: &'static str) -> g
     cx.update(|window, cx| window.focused(cx).unwrap())
 }
 
-fn activate_focused(cx: &mut VisualTestContext) {
-    cx.simulate_keystrokes("enter");
+fn activate_focused(cx: &mut VisualTestContext, key: &'static str) {
+    cx.simulate_keystrokes(key);
     cx.simulate_event(gpui::KeyUpEvent {
-        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
     });
 }
 
@@ -957,7 +966,7 @@ fn posted_read_held_by_editor_does_not_age_drafts_and_retries_on_close(cx: &mut 
     wait_for_review(cx, &review);
     cx.update(|_, cx| {
         let review = review.read(cx);
-        assert!(review.comments.read_failed);
+        assert!(!review.comments.read_failed);
         assert!(review.comments.posted.deferred_read);
         assert_eq!(review.threads()[0].comments[0].database_id, Some(17));
         assert!(
@@ -980,6 +989,86 @@ fn posted_read_held_by_editor_does_not_age_drafts_and_retries_on_close(cx: &mut 
         assert_eq!(review.threads()[0].comments[0].database_id, Some(18));
         assert_eq!(review.drafts().count(), 0);
     });
+}
+
+#[gpui::test]
+fn discard_keeps_text_and_the_pending_transition_while_a_delete_is_sending(
+    cx: &mut TestAppContext,
+) {
+    for transition in ["reload", "version", "send"] {
+        let fixture = Fixture::with_file_comment(true);
+        let page = posted_comment_fixture(&fixture, "ok").replace(
+            r#""replyTo":null}]"#,
+            r#""replyTo":null},{"id":"second","fullDatabaseId":"18","viewerCanDelete":true,"author":{"login":"viewer"},"body":"Another comment","createdAt":"2026-12-04T00:01:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"17"}}]"#,
+        );
+        let root = &fixture.temp.0;
+        fs::write(root.join("comments.json"), page).unwrap();
+        let gh = root.join("bin/gh");
+        let script = fs::read_to_string(&gh)
+            .unwrap()
+            .replace("pulls/comments/17", "pulls/comments/18");
+        fs::write(&gh, script).unwrap();
+        fs::write(root.join("fail-read"), "").unwrap();
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        click(cx, &review, "comment-thread-0");
+        click(cx, &review, "posted-edit-17");
+        set_posted_input(cx, &review, "unsaved text");
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| match transition {
+                "reload" => review.reload(cx),
+                "version" => review.view_version(&fixture.commented, cx),
+                _ => review.open_send(cx),
+            })
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("discard-panel").is_some());
+        click(cx, &review, "posted-delete-18");
+        cx.update(|window, cx| {
+            review.update(cx, |review, cx| {
+                review.confirm_posted_delete(18, cx);
+                assert!(review.comments.posted.sending());
+                review.discard_changes(window, cx);
+                assert!(review.comments.writing.discard.is_some());
+                let compose = review.comments.writing.compose.as_ref().unwrap();
+                assert_eq!(compose.input.read(cx).text(), "unsaved text");
+                assert!(!review.reloading);
+                assert!(review.pending_version.is_none());
+            })
+        });
+        wait_for_review(cx, &review);
+        assert!(cx.debug_bounds("discard-panel").is_some());
+        if transition == "version" {
+            cx.update(|window, cx| {
+                review.update(cx, |review, cx| {
+                    review.discard_changes(window, cx);
+                    assert!(review.pending_version.is_some());
+                    assert!(review.comments.writing.compose.is_none());
+                })
+            });
+            wait_for_review(cx, &review);
+        }
+    }
+}
+
+#[gpui::test]
+fn posted_edit_leaves_a_minimized_comments_expansion_state_untouched(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    let page = posted_comment_fixture(&fixture, "ok").replace(
+        r#""viewerCanUpdate":true"#,
+        r#""viewerCanUpdate":true,"isMinimized":true"#,
+    );
+    fs::write(fixture.temp.0.join("comments.json"), page).unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    assert!(cx.debug_bounds("comment-detail-0").is_none());
+    click(cx, &review, "posted-edit-17");
+    click(cx, &review, "comment-hidden-toggle-0");
+    assert!(cx.debug_bounds("posted-editor").is_some());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("comment-detail-0").is_none());
 }
 
 #[gpui::test]

@@ -228,7 +228,7 @@ impl Review {
         if self.draft_lock_retry_blocks_write(cx)
             || !self.send_available()
             || self.comments.writing.send.is_some()
-            || !self.guard_write("open-send", Self::open_send, cx)
+            || !self.guard_posted_transition("open-send", Self::open_send, cx)
         {
             return;
         }
@@ -403,6 +403,9 @@ impl Review {
     }
 
     pub(super) fn submit_review(&mut self, cx: &mut Context<Self>) {
+        if self.comments.posted.deferred_read {
+            return;
+        }
         if !self.send_available() {
             if self.writes_wait() {
                 self.transient_notice("comments.busy", cx);
@@ -695,6 +698,7 @@ impl Review {
         let unconfirmed_drafts = drafts.has_unconfirmed_drafts();
         let refreshing_comments = self.comments_refresh_in_progress();
         let disabled = !self.send_available()
+            || self.comments.posted.deferred_read
             || self.waiting_for_send_baseline()
             || refreshing_comments
             || send.scope.is_none()
@@ -723,6 +727,13 @@ impl Review {
                 .gap(px(space::S2))
                 .p(px(space::S3))
                 .bg(hsla(p.surface))
+                .children(self.comments.posted.deferred_read.then(|| {
+                    div()
+                        .id("send-after-posted-control")
+                        .debug_selector(|| "send-after-posted-control".into())
+                        .text_color(hsla(p.muted))
+                        .child(t("comments.send_after_posted_control"))
+                }))
                 .children(self.waiting_for_send_baseline().then(|| {
                     div()
                         .id("send-fresh-read")

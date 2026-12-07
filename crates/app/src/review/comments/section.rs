@@ -1343,6 +1343,7 @@ fn thread_panel_element(
             });
             show_body = editing || expanded_hidden.is_some_and(|expanded| expanded.contains(&key));
             let actions = (!show_body).then(|| posted.actions(comment, &review, cx));
+            let database_id = comment.database_id;
             let review = review.clone();
             let button = Button::new(
                 "hidden-toggle",
@@ -1354,8 +1355,12 @@ fn thread_panel_element(
             )
             .variant(Variant::Ghost)
             .size(Size::Sm)
+            .disabled(editing)
             .on_click(move |_, _, cx| {
                 let _ = review.update(cx, |review, cx| {
+                    if database_id.is_some() && review.posted_editor_id() == database_id {
+                        return;
+                    }
                     if anonymous_list.as_ref().is_none_or(|list| {
                         review
                             .threads()

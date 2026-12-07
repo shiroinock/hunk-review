@@ -159,6 +159,7 @@
   "comments.reviews_latest": "{sha}（最新）をレビュー",
   "comments.send": "送る",
   "comments.send_fresh_read": "送信前のコメントの読み直しを待っています",
+  "comments.send_after_posted_control": "送信前にコメントの編集欄か削除の確認を閉じてください",
   "comments.send_count": "{count} 件送る",
   "comments.send_failed": "送信に失敗しました",
   "comments.send_review": "レビューを送る",

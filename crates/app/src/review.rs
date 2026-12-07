@@ -934,6 +934,7 @@ impl Review {
                 this.timings
                     .push((t("review.open_pr").into(), start.elapsed()));
                 this.reloading = false;
+                this.invalidate_thread_controls();
                 if restart_worker {
                     this.worker = None;
                 }
@@ -1146,12 +1147,13 @@ impl Review {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.posted_transition_waits(cx) || !self.guard_write("reload", Self::reload, cx) {
+        if !self.guard_posted_transition("reload", Self::reload, cx) {
             return;
         }
         if !self.reloading {
             drop(self.catchup_task.take());
             self.reloading = true;
+            self.invalidate_thread_controls();
             self.clear_hint();
             self.cancel_version();
             self.version_error = None;
@@ -2055,7 +2057,7 @@ impl Render for Review {
                     cx.stop_propagation();
                     return;
                 }
-                if this.write_handles_keys(window, cx) {
+                if this.write_handles_keys(&stroke.key, window, cx) {
                     return;
                 }
                 if matches!(stroke.key.as_str(), "escape" | "esc") && this.escape_writing(cx) {

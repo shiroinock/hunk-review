@@ -350,7 +350,7 @@ impl Review {
                     }
                     Ok(_) => {
                         this.comments.posted.deferred_read = true;
-                        this.comments.read_failed = true;
+                        this.comments.read_failed = false;
                     }
                     Err(error) => {
                         this.comments.read_failed = true;
@@ -361,6 +361,10 @@ impl Review {
                 cx.notify();
             });
         }));
+    }
+
+    pub(super) fn invalidate_thread_controls(&mut self) {
+        self.comments.block_revision += 1;
     }
 
     /// Update thread details and report whether the placement was invalidated.

@@ -19,6 +19,8 @@ use lievre_gpui::ui::{ActiveTheme, hsla};
 use super::write::Destination;
 use super::{Review, State};
 
+pub(super) const ACTION_CONTEXT: &str = "PostedCommentAction";
+
 #[derive(Default)]
 pub(super) struct PostedComments {
     task: Option<(bool, Task<()>)>,
@@ -149,7 +151,7 @@ impl Review {
             return;
         };
         let body = comment.body.clone();
-        if self.guard_write(
+        if self.guard_posted_transition(
             format!("edit-posted-{id}"),
             move |this, cx| this.start_posted_edit(id, cx),
             cx,
@@ -418,12 +420,13 @@ fn remove_posted_comment(threads: &mut Threads, thread_id: &str, id: u64) {
             {
                 thread.comments[..=index].rotate_right(1);
             }
-            thread.commit = thread
-                .root()
-                .and_then(|root| root.original_commit.as_deref())
-                .filter(|oid| hunk_review_core::pr::is_oid(oid))
-                .map(str::to_ascii_lowercase);
         }
+        thread.commit = thread
+            .comments
+            .first()
+            .and_then(|root| root.original_commit.as_deref())
+            .filter(|oid| hunk_review_core::pr::is_oid(oid))
+            .map(str::to_ascii_lowercase);
         !thread.comments.is_empty()
     });
 }
@@ -722,6 +725,7 @@ fn action_link(
                 link.focusable()
             };
             link.tab_stop(true)
+                .key_context(ACTION_CONTEXT)
                 .cursor_pointer()
                 .hover(|style| style.underline())
         })
