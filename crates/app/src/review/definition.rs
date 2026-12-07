@@ -193,6 +193,25 @@ impl Ready {
 }
 
 impl Review {
+    #[cfg(test)]
+    pub(super) fn select_outside_for_test(&mut self, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &mut self.state else {
+            unreachable!()
+        };
+        let path = PathBuf::from("outside.txt");
+        let source = ready.active_tab().unwrap();
+        let view = cx.new(|cx| CodeView::new("Outside the diff", None, cx));
+        let subscription = cx.subscribe(&view, |_, _, _, _| {});
+        ready.outside.push(OutsideTab {
+            path: path.clone(),
+            view,
+            source,
+            _subscription: subscription,
+        });
+        ready.selected_outside = Some(path);
+        cx.notify();
+    }
+
     pub(super) fn start_lsp(&mut self, cx: &mut Context<Self>) {
         if !self.lsp_enabled || self.worker.is_some() || self.viewing.is_some() {
             return;

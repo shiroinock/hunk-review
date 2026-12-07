@@ -931,6 +931,25 @@ impl Drafts {
             .any(|entry| entry.unconfirmed.is_some())
     }
 
+    /// Identify returned comments assignable to drafts still awaiting confirmation.
+    pub fn unconfirmed_comment_ids<'a>(&self, threads: &'a Threads) -> HashSet<&'a str> {
+        if !self.has_unconfirmed_drafts() {
+            return HashSet::new();
+        }
+        let entries = &self.document.drafts;
+        let matches = confirmation_matches(entries, threads);
+        matches
+            .comments
+            .iter()
+            .zip(&matches.assignments)
+            .filter_map(|(observed, assignment)| {
+                let (index, _, _) = &matches.candidates[(*assignment)?];
+                let id = observed.comment.id.as_str();
+                (entries[*index].unconfirmed.is_some() && !id.is_empty()).then_some(id)
+            })
+            .collect()
+    }
+
     pub fn has_incomplete_confirmation(&self) -> bool {
         self.document
             .drafts
@@ -1287,7 +1306,13 @@ impl Drafts {
     }
 }
 
-fn match_unconfirmed(entries: &mut [Entry], threads: &Threads) -> (HashSet<String>, bool) {
+struct ConfirmationMatches<'a> {
+    comments: Vec<ObservedComment<'a>>,
+    candidates: Vec<(usize, CommentTime, Vec<usize>)>,
+    assignments: Vec<Option<usize>>,
+}
+
+fn confirmation_matches<'a>(entries: &[Entry], threads: &'a Threads) -> ConfirmationMatches<'a> {
     let mut comments: Vec<_> = threads
         .threads
         .iter()
@@ -1363,6 +1388,19 @@ fn match_unconfirmed(entries: &mut [Entry], threads: &Threads) -> (HashSet<Strin
     for draft in 0..candidates.len() {
         assign_comment(draft, &candidates, &mut assignments, &mut HashSet::new());
     }
+    ConfirmationMatches {
+        comments,
+        candidates,
+        assignments,
+    }
+}
+
+fn match_unconfirmed(entries: &mut [Entry], threads: &Threads) -> (HashSet<String>, bool) {
+    let ConfirmationMatches {
+        comments,
+        candidates,
+        assignments,
+    } = confirmation_matches(entries, threads);
     let matched: HashSet<_> = assignments
         .iter()
         .flatten()
@@ -1423,6 +1461,8 @@ mod tests {
             viewer: "viewer".into(),
             author: None,
             complete: true,
+            missing_threads: false,
+            unread_thread_comments: Default::default(),
             pending_review: false,
             threads: vec![Thread {
                 comments: vec![
@@ -1488,6 +1528,8 @@ mod tests {
             viewer: "viewer".into(),
             author: None,
             complete: true,
+            missing_threads: false,
+            unread_thread_comments: Default::default(),
             pending_review: false,
             threads: vec![Thread {
                 truncated: true,
@@ -1633,7 +1675,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             drop(DraftLock(holder));
         });
-        let claim = try_draft_lock(&path, Duration::from_millis(100));
+        // The window is wide so a loaded builder (nix build runs the tests in parallel) still
+        // releases inside it; the claim returns as soon as the lock is free.
+        let claim = try_draft_lock(&path, Duration::from_secs(5));
         release.join().unwrap();
         assert!(matches!(claim.unwrap(), LockAttempt::Held(_)));
     }

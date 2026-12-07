@@ -406,7 +406,9 @@ impl Review {
         }
         if let Some(mut reveal) = self.comments.reveal.take() {
             if let Some(thread) = find(&reveal.thread.id) {
-                if !same_anchor(&reveal.thread, thread) {
+                let has_controls =
+                    self.posted_controls(thread, cx).active() || self.composing_reply_to(thread);
+                if !same_anchor(&reveal.thread, thread) && (reveal.pending || !has_controls) {
                     reveal.target = None;
                     reveal.pending = true;
                 }
@@ -510,6 +512,7 @@ impl Review {
         };
         let revision = self.comments.block_revision;
         if view.blocks_are_current(revision) {
+            view.blocks().borrow_mut().anchor_refresh_scroll = false;
             return;
         }
         let block = section
@@ -536,6 +539,7 @@ impl Review {
             cx,
         );
         view.set_blocks(revision, blocks, cx);
+        view.blocks().borrow_mut().anchor_refresh_scroll = false;
     }
 }
 
@@ -716,9 +720,15 @@ impl Section {
                     )),
             );
         let Some(content) = &self.content else {
+            let controls = review.thread_controls(&self.thread, false, cx);
             return root
                 .child("…")
-                .children(review.fallback_composer(cx))
+                .children(
+                    controls
+                        .posted
+                        .active()
+                        .then(|| thread_panel(&self.thread, None, controls, cx)),
+                )
                 .into_any_element();
         };
         let diff = match &content.view {
@@ -770,7 +780,6 @@ impl Section {
                     .into_iter()
                     .flatten(),
             )
-            .children(review.fallback_composer(cx))
             .into_any_element()
     }
 }
@@ -1225,6 +1234,7 @@ fn thread_panel_element(
     let id = thread.id.clone();
     let review = controls.review;
     let posted = controls.posted;
+    let replying = controls.replying;
     let toggle = |action: &'static str, label: gpui::SharedString| {
         let selector = format!("comment-{action}-{id}");
         let id = id.clone();
@@ -1236,7 +1246,7 @@ fn thread_panel_element(
             .child(
                 Button::new(action, label)
                     .size(Size::Sm)
-                    .disabled(posted.active())
+                    .disabled(posted.active() || replying)
                     .on_click(move |_, _, cx| {
                         let _ =
                             review.update(cx, |review, cx| review.toggle_resolved_thread(&id, cx));
@@ -1283,7 +1293,7 @@ fn thread_panel_element(
     let reply = (thread.can_reply
         && !thread.root_pending()
         && super::write::reply_drafts_enabled(review.entity_id(), cx)
-        && super::write::thread_root(thread).is_some())
+        && controls.reply_root.is_some())
     .then(|| {
         let id = id.clone();
         let review = review.clone();
@@ -1337,6 +1347,8 @@ fn thread_panel_element(
             .flex_col()
             .gap(px(space::S1));
         let editing = posted.editing(comment);
+        let replying_here =
+            replying && comment.database_id.is_some() && comment.database_id == controls.reply_root;
         let mut show_body = true;
         if comment.minimized {
             let key = (id.clone(), HiddenCommentId::new(comment, index));
@@ -1345,7 +1357,9 @@ fn thread_panel_element(
                     anonymous_comments.get_or_insert_with(|| Rc::new(thread.comments.clone())),
                 )
             });
-            show_body = editing || expanded_hidden.is_some_and(|expanded| expanded.contains(&key));
+            show_body = editing
+                || replying_here
+                || expanded_hidden.is_some_and(|expanded| expanded.contains(&key));
             let actions = (!show_body).then(|| posted.actions(comment, &review, cx));
             let database_id = comment.database_id;
             let review = review.clone();
@@ -1359,7 +1373,7 @@ fn thread_panel_element(
             )
             .variant(Variant::Ghost)
             .size(Size::Sm)
-            .disabled(editing)
+            .disabled(editing || replying_here)
             .on_click(move |_, _, cx| {
                 let _ = review.update(cx, |review, cx| {
                     if database_id.is_some() && review.posted_editor_id() == database_id {

@@ -319,6 +319,8 @@ fn gh_read_with_pending_omits_empty_and_unreadable_threads_on_all_pages() {
     let second = parse_page(second_page.to_string().as_bytes()).unwrap();
     assert_eq!(second.truncated, ["VALID"]);
     assert!(!second.threads.complete);
+    assert!(second.threads.unread_thread_comments.contains("UNREADABLE"));
+    assert!(second.threads.comments_may_be_missing("UNREADABLE"));
     fake.response(1, 0, first_page, "");
     fake.response(2, 0, second_page, "");
 
@@ -326,6 +328,7 @@ fn gh_read_with_pending_omits_empty_and_unreadable_threads_on_all_pages() {
     assert!(!result.complete);
     assert_eq!(result.threads.len(), 1);
     assert_eq!(result.threads[0].id, "VALID");
+    assert!(result.unread_thread_comments.contains("UNREADABLE"));
 }
 
 #[test]
@@ -354,7 +357,7 @@ fn gh_selects_substitutes_and_combines_page_completeness() {
     for page in [
         response(std::slice::from_ref(&unknown), None),
         response(&[Value::Null], None),
-        response(&[missing], None),
+        response(std::slice::from_ref(&missing), None),
         errors,
     ] {
         assert!(
@@ -370,11 +373,18 @@ fn gh_selects_substitutes_and_combines_page_completeness() {
         response(std::slice::from_ref(&complete), Some("next")),
         "",
     );
-    fake.response(2, 0, response(&[unknown], Some("last")), "");
+    fake.response(
+        2,
+        0,
+        response(&[unknown, missing, Value::Null], Some("last")),
+        "",
+    );
     fake.response(3, 0, response(&[complete], None), "");
 
     let result = fake.sink().threads_with_pending(&pr()).unwrap();
     assert!(!result.complete);
+    assert!(result.missing_threads);
+    assert_eq!(result.unread_thread_comments, ["MISSING".to_owned()].into());
     assert!(result.pending_review);
     assert_eq!(result.threads[0].rootless, Rootless::Rootless);
     assert_eq!(result.threads[1].rootless, Rootless::Unknown);
@@ -387,6 +397,40 @@ fn gh_selects_substitutes_and_combines_page_completeness() {
     }
     assert!(fake.get("2.args").contains("cursor=next"));
     assert!(fake.get("3.args").contains("cursor=last"));
+}
+
+#[test]
+fn gh_reads_a_comment_by_id_and_uses_the_http_status_line() {
+    let fake = FakeGh::new();
+    fake.raw_response(
+        1,
+        0,
+        "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"body\":\"exact\\r\\nbody\"}",
+        "",
+    );
+    fake.raw_response(2, 1, "HTTP/1.1 404 Not Found\r\n\r\n", "gh: HTTP 404");
+    fake.raw_response(3, 1, "HTTP/2.0 503 Unavailable\n\n", "gh: HTTP 404");
+    fake.raw_response(4, 1, "", "gh: HTTP 404");
+    fake.raw_response(5, 0, "HTTP/2.0 200 OK\n\n{}", "");
+    let sink = fake.sink();
+    assert_eq!(
+        sink.comment(&pr(), 42).unwrap().as_deref(),
+        Some("exact\r\nbody")
+    );
+    assert_eq!(sink.comment(&pr(), 42).unwrap(), None);
+    for _ in 0..3 {
+        assert!(sink.comment(&pr(), 42).is_err());
+    }
+    assert_eq!(
+        fake.get("1.args").lines().collect::<Vec<_>>(),
+        [
+            "api",
+            "--hostname",
+            "example.test",
+            "-i",
+            "repos/owner/repo/pulls/comments/42"
+        ]
+    );
 }
 
 #[test]
@@ -2361,6 +2405,8 @@ fn threads(threads: Vec<Thread>) -> Threads {
         author: None,
         pending_review: false,
         complete: true,
+        missing_threads: false,
+        unread_thread_comments: Default::default(),
         threads,
     }
 }

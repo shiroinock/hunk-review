@@ -71,6 +71,21 @@ impl Comment {
     }
 }
 
+pub fn sort_comments(comments: &mut [Comment], prefer_root: bool) {
+    let root = prefer_root
+        .then(|| comments.iter().position(|comment| !comment.is_reply))
+        .flatten();
+    if let Some(root) = root {
+        comments[..=root].rotate_right(1);
+    }
+    comments[usize::from(root.is_some())..].sort_by_cached_key(Comment::timestamp);
+    if root.is_none()
+        && let Some(substitute) = comments.iter().position(|comment| !comment.pending)
+    {
+        comments[..=substitute].rotate_right(1);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rootless {
     #[default]
@@ -136,10 +151,21 @@ pub struct Threads {
     pub author: Option<String>,
     pub pending_review: bool,
     pub complete: bool,
+    /// Some thread nodes were null, so their IDs could not be read.
+    pub missing_threads: bool,
+    /// Known thread IDs omitted because their comment connection or all its nodes were unreadable.
+    pub unread_thread_comments: HashSet<String>,
     pub threads: Vec<Thread>,
 }
 
 impl Threads {
+    pub fn comments_may_be_missing(&self, thread: &str) -> bool {
+        match self.threads.iter().find(|candidate| candidate.id == thread) {
+            Some(candidate) => candidate.truncated || candidate.rootless == Rootless::Unknown,
+            None => self.missing_threads || self.unread_thread_comments.contains(thread),
+        }
+    }
+
     /// Counts of resolved and unresolved submitted threads, in that order.
     pub fn resolution_counts(&self) -> (usize, usize) {
         self.threads
@@ -269,7 +295,22 @@ pub trait ReviewSink {
         Ok(threads)
     }
     fn threads_with_pending(&self, pr: &PrRef) -> Result<Threads>;
+    /// Refresh callers handle warnings and retry limits at the window level.
+    fn threads_for_refresh(&self, pr: &PrRef) -> Result<Threads> {
+        self.threads_with_pending(pr)
+    }
     fn changed(&self, pr: &PrRef, etags: &Etags) -> Changed;
+    /// Report head before reading the comment pages so a slow page cannot delay it.
+    fn changed_with_head(
+        &self,
+        pr: &PrRef,
+        etags: &Etags,
+        report_head: &mut dyn FnMut(Result<HeadCheck>),
+    ) -> Result<CommentsCheck> {
+        let changed = self.changed(pr, etags);
+        report_head(changed.head);
+        changed.comments
+    }
     fn head(&self, pr: &PrRef, etag: Option<&str>) -> Result<HeadCheck>;
     fn preflight(&self, pr: &PrRef) -> Result<Preflight>;
     fn submit(
@@ -283,6 +324,7 @@ pub trait ReviewSink {
     fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> Result<Option<String>, SendError>;
     fn edit(&self, pr: &PrRef, comment: u64, body: &str) -> Result<(), SendError>;
     fn delete(&self, pr: &PrRef, comment: u64) -> Result<(), SendError>;
+    fn comment(&self, pr: &PrRef, comment: u64) -> Result<Option<String>>;
     fn compare(&self, pr: &PrRef, base: &str, head: &str) -> Result<CompareStatus>;
     fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> Result<bool>;
 }
@@ -343,11 +385,11 @@ mutation($threadId: ID!) {
 }
 "#;
 
-impl ReviewSink for GhSink<'_> {
-    fn threads_with_pending(&self, pr: &PrRef) -> Result<Threads> {
+impl GhSink<'_> {
+    fn review_threads(&self, pr: &PrRef, report_warnings: bool) -> Result<Threads> {
         let pr = pr.canonical()?;
         let command = self.graphql(&pr, &QUERY.replace("PR_FIELDS", PR_FIELDS));
-        let mut warned = HashSet::new();
+        let mut warned = report_warnings.then(HashSet::new);
         let Page {
             mut threads,
             mut next,
@@ -363,10 +405,24 @@ impl ReviewSink for GhSink<'_> {
             )?;
             threads.pending_review |= page.threads.pending_review;
             threads.complete &= page.threads.complete;
+            threads.missing_threads |= page.threads.missing_threads;
+            threads
+                .unread_thread_comments
+                .extend(page.threads.unread_thread_comments);
             threads.threads.extend(page.threads.threads);
             next = page.next;
         }
         Ok(threads)
+    }
+}
+
+impl ReviewSink for GhSink<'_> {
+    fn threads_with_pending(&self, pr: &PrRef) -> Result<Threads> {
+        self.review_threads(pr, true)
+    }
+
+    fn threads_for_refresh(&self, pr: &PrRef) -> Result<Threads> {
+        self.review_threads(pr, false)
     }
 
     fn changed(&self, pr: &PrRef, etags: &Etags) -> Changed {
@@ -378,10 +434,21 @@ impl ReviewSink for GhSink<'_> {
         }
     }
 
+    fn changed_with_head(
+        &self,
+        pr: &PrRef,
+        etags: &Etags,
+        report_head: &mut dyn FnMut(Result<HeadCheck>),
+    ) -> Result<CommentsCheck> {
+        report_head(self.head(pr, etags.head.as_deref()));
+        self.check_comment_pages(&pr.canonical()?, etags)
+    }
+
     fn head(&self, pr: &PrRef, etag: Option<&str>) -> Result<HeadCheck> {
         let pr = pr.canonical()?;
         let endpoint = format!("repos/{}/{}/pulls/{}", pr.owner, pr.repo, pr.number);
-        match self.get(&pr, &endpoint, etag)? {
+        match self.get(&pr, &endpoint, etag, false)? {
+            ConditionalGet::Missing => unreachable!("missing responses are disabled"),
             ConditionalGet::NotModified => Ok(HeadCheck::NotModified),
             ConditionalGet::Updated { body, etag } => {
                 let oid = body["head"]["sha"]
@@ -490,6 +557,19 @@ impl ReviewSink for GhSink<'_> {
     fn delete(&self, pr: &PrRef, comment: u64) -> Result<(), SendError> {
         self.mutate(pr, "DELETE", &format!("comments/{comment}"), None)
             .map(|_| ())
+    }
+
+    fn comment(&self, pr: &PrRef, comment: u64) -> Result<Option<String>> {
+        let pr = pr.canonical()?;
+        let endpoint = format!("repos/{}/{}/pulls/comments/{comment}", pr.owner, pr.repo);
+        match self.get(&pr, &endpoint, None, true)? {
+            ConditionalGet::Missing => Ok(None),
+            ConditionalGet::Updated { body, .. } => body["body"]
+                .as_str()
+                .map(|body| Some(body.to_owned()))
+                .context(t("comments.invalid_rest_reply")),
+            ConditionalGet::NotModified => unreachable!("no conditional validator was sent"),
+        }
     }
 
     fn compare(&self, pr: &PrRef, base: &str, head: &str) -> Result<CompareStatus> {
@@ -637,7 +717,8 @@ impl GhSink<'_> {
             );
             let cached = known.and_then(|_| etags.comment_pages.get(&number));
             let was_known = known.is_some_and(|count| number <= count);
-            let (page, short) = match self.get(pr, &endpoint, cached.map(String::as_str))? {
+            let (page, short) = match self.get(pr, &endpoint, cached.map(String::as_str), false)? {
+                ConditionalGet::Missing => unreachable!("missing responses are disabled"),
                 ConditionalGet::NotModified => (
                     CommentPageCheck {
                         number,
@@ -687,7 +768,13 @@ impl GhSink<'_> {
         })
     }
 
-    fn get(&self, pr: &PrRef, endpoint: &str, etag: Option<&str>) -> Result<ConditionalGet> {
+    fn get(
+        &self,
+        pr: &PrRef,
+        endpoint: &str,
+        etag: Option<&str>,
+        allow_missing: bool,
+    ) -> Result<ConditionalGet> {
         let mut command = self.api(pr, "gh api REST").arg("-i");
         if let Some(etag) = etag {
             command = command.arg("-H").arg(format!("If-None-Match: {etag}"));
@@ -709,6 +796,9 @@ impl GhSink<'_> {
         if status == Some("304") {
             ensure!(etag.is_some(), t("comments.unexpected_304"));
             return Ok(ConditionalGet::NotModified);
+        }
+        if status == Some("404") && allow_missing {
+            return Ok(ConditionalGet::Missing);
         }
         if !output.status.success() {
             return Err(command_failure(
@@ -741,7 +831,7 @@ impl GhSink<'_> {
         anyhow::bail!(t("comments.invalid_rest_reply"))
     }
 
-    fn page(&self, command: &Command, warned: &mut HashSet<String>) -> Result<Page> {
+    fn page(&self, command: &Command, warned: &mut Option<HashSet<String>>) -> Result<Page> {
         let output = self
             .runner
             .run_output_timeout(command, GH_TIMEOUT)
@@ -755,6 +845,9 @@ impl GhSink<'_> {
             ));
         }
         let page = parsed?;
+        let Some(warned) = warned else {
+            return Ok(page);
+        };
         for error in &page.errors {
             let message = error.get("message").and_then(serde_json::Value::as_str);
             let message = message.map_or_else(|| error.to_string(), str::to_owned);
@@ -780,6 +873,7 @@ const COMMENTS_PER_PAGE: usize = 100;
 const MAX_COMMENT_PAGES: usize = 100;
 
 enum ConditionalGet {
+    Missing,
     NotModified,
     Updated {
         body: serde_json::Value,
@@ -980,15 +1074,19 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
     };
     let mut truncated = Vec::new();
     let mut warnings = Vec::new();
+    let mut missing_threads = false;
+    let mut unread_thread_comments = HashSet::new();
     let threads = nodes
         .into_iter()
         .filter_map(|thread| {
             let Some(thread) = thread else {
+                missing_threads = true;
                 warnings.push(t("comments.null_thread").to_owned());
                 return None;
             };
             let Some(connection) = thread.comments else {
                 warnings.push(t_args("comments.null_connection", &[("id", &thread.id)]));
+                unread_thread_comments.insert(thread.id);
                 return None;
             };
             let is_truncated = connection.page_info.has_next_page;
@@ -1016,6 +1114,9 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 .map(Comment::from)
                 .collect();
             if comments.is_empty() {
+                if has_null_comment {
+                    unread_thread_comments.insert(thread.id);
+                }
                 return None;
             }
             if is_truncated {
@@ -1030,16 +1131,7 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
             } else {
                 Rootless::Rootless
             };
-            let root = root.filter(|_| rootless == Rootless::Rooted);
-            if let Some(root) = root {
-                comments[..=root].rotate_right(1);
-            }
-            comments[usize::from(root.is_some())..].sort_by_cached_key(Comment::timestamp);
-            if root.is_none()
-                && let Some(substitute) = comments.iter().position(|comment| !comment.pending)
-            {
-                comments[..=substitute].rotate_right(1);
-            }
+            sort_comments(&mut comments, rootless == Rootless::Rooted);
             let commit = comments
                 .first()
                 .and_then(|comment| comment.original_commit.as_deref())
@@ -1069,6 +1161,8 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 .filter(|login| !login.eq_ignore_ascii_case("ghost")),
             pending_review,
             complete: response.errors.is_empty() && warnings.is_empty(),
+            missing_threads,
+            unread_thread_comments,
             threads,
         },
         next,

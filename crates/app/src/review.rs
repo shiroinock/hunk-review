@@ -81,6 +81,7 @@ pub struct DiffBlocks {
     last_width: Rc<Cell<Option<Pixels>>>,
     observed_width: Option<Pixels>,
     resize_task: Option<Task<()>>,
+    anchor_refresh_scroll: bool,
 }
 
 #[derive(Default)]
@@ -109,6 +110,7 @@ impl DiffBlocks {
     fn clear_width_observation(&mut self) {
         self.observed_width = None;
         self.resize_task = None;
+        self.anchor_refresh_scroll = false;
     }
 
     fn display_row(&self, line: usize) -> usize {
@@ -294,16 +296,31 @@ impl DiffView {
         }
         let old_top = queued.map_or_else(|| top_row(scroll), |item| item.item_index);
         let (line, inside_block) = layout.line_at(old_top);
+        let anchoring = layout.anchor_refresh_scroll && queued.is_none();
         let new_top = if inside_block {
             let index = layout.slots.partition_point(|slot| slot.end <= old_top);
             let old = &layout.slots[index];
             slots
                 .iter()
-                .find(|slot| slot.id == old.id)
+                .find(|slot| slot.id == old.id && (!anchoring || slot.line == old.line))
                 .map(|slot| (slot.start + old_top - old.start).min(slot.end - 1))
         } else {
             None
         };
+        let refresh_scroll = (anchoring && new_top.is_none()).then(|| {
+            let next_line = line + usize::from(inside_block);
+            let diff = self.diff(cx);
+            let row = match self {
+                Self::Unified(..) => next_line.min(diff.rows.len().saturating_sub(1)),
+                Self::Split(view, ..) => split_top_to_diff_row(view.read(cx).rows(), next_line),
+            };
+            let anchor = ScrollAnchor::new(&diff.rows, row);
+            let old_line = self.paired_row(row, cx).unwrap_or(line);
+            let new_line = self
+                .paired_row(anchor.restore_position(&diff.rows), cx)
+                .unwrap_or(old_line);
+            (layout.display_row(old_line), new_line)
+        });
         layout.revision = Some(revision);
         layout.installed_width = layout.width;
         layout.slots = slots;
@@ -314,7 +331,11 @@ impl DiffView {
             } else {
                 let handle = scroll.0.borrow().base_handle.clone();
                 let mut offset = handle.offset();
-                offset.y -= px((new_top as f32 - old_top as f32) * ROW);
+                let (old_row, new_row) = refresh_scroll
+                    .map_or((old_top, new_top), |(old_row, line)| {
+                        (old_row, layout.display_row(line))
+                    });
+                offset.y -= px((new_row as f32 - old_row as f32) * ROW);
                 handle.set_offset(offset);
             }
         }
@@ -1064,6 +1085,7 @@ impl Review {
             catchup: HashMap::new(),
             catchup_pending: BTreeSet::new(),
         }));
+        self.reset_comment_refresh();
         self.invalidate_comment_targets();
         if version_changed {
             self.leave_comment_view(cx);
@@ -1154,6 +1176,7 @@ impl Review {
         if !self.reloading {
             drop(self.catchup_task.take());
             self.reloading = true;
+            self.cancel_auto_comment_read();
             self.invalidate_thread_controls();
             self.clear_hint();
             self.cancel_version();
@@ -1949,7 +1972,6 @@ impl Review {
             .children(self.buried_pill(cx))
             .child(div().flex_1().min_h_0().child(body))
             .children(self.revealed_thread(cx))
-            .children(self.fallback_composer(cx))
             .into_any_element()
     }
 
@@ -1987,6 +2009,8 @@ fn file_name(path: &str) -> String {
 
 impl Render for Review {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.observe_comment_refresh(window, cx);
+        self.schedule_comment_refresh(cx);
         self.sync_comparison(cx);
         self.sync_comment_gutter(cx);
         self.sync_comment_placement(cx);
@@ -2071,15 +2095,20 @@ impl Render for Review {
                 if state.typing {
                     return;
                 }
+                let command =
+                    keys::resolve(Key::from(stroke.key.as_str()), stroke.modifiers, state);
+                if command == Some(keys::Command::ReloadComments) {
+                    this.run_command(keys::Command::ReloadComments, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 this.clear_comparison_notice(cx);
                 if !matches!(stroke.key.as_str(), "space" | " ") {
                     this.clear_comparison_feedback(cx);
                 }
                 this.clear_note(cx);
                 this.clear_all_hover(cx);
-                if let Some(command) =
-                    keys::resolve(Key::from(stroke.key.as_str()), stroke.modifiers, state)
-                {
+                if let Some(command) = command {
                     this.run_command(command, cx);
                     cx.stop_propagation();
                 }
@@ -2134,6 +2163,7 @@ impl Render for Review {
                                     .gap(px(space::S3))
                                     .p(px(space::S4))
                                     .child(header)
+                                    .children(self.comment_refresh_banners(cx))
                                     .children((!self.in_comment_section()).then_some(tabs))
                                     .children(self.comments_warning(cx))
                                     .children(self.resolve_warning(cx))
@@ -2148,7 +2178,14 @@ impl Render for Review {
                                             .min_h_0()
                                             .child(body)
                                             .child(self.hover_input(cx)),
-                                    ),
+                                    )
+                                    .children(
+                                        (ready.selected_outside().is_none()
+                                            || self.in_comment_section())
+                                        .then(|| self.fallback_composer(cx))
+                                        .flatten(),
+                                    )
+                                    .children(self.fallback_delete_confirmation(cx)),
                             )
                             .child(status),
                     )

@@ -16,7 +16,6 @@ use lievre_gpui::ui::button::{Button, Size, Variant};
 use lievre_gpui::ui::textarea::{Textarea, TextareaEvent};
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
-use super::write::thread_root;
 use super::{Review, Session, State, range, short_sha};
 
 pub(super) struct Confirmation {
@@ -203,7 +202,10 @@ impl Review {
     }
 
     fn reply_roots(&self) -> HashSet<u64> {
-        self.threads().iter().filter_map(thread_root).collect()
+        self.threads()
+            .iter()
+            .filter_map(|thread| self.reply_root(thread))
+            .collect()
     }
 
     fn send_versions(&self, head: &str) -> Vec<String> {
@@ -403,10 +405,6 @@ impl Review {
     }
 
     pub(super) fn submit_review(&mut self, cx: &mut Context<Self>) {
-        if self.comments.posted.deferred_read {
-            self.transient_notice("comments.send_after_posted_control", cx);
-            return;
-        }
         if !self.send_available() {
             if self.writes_wait() {
                 self.transient_notice("comments.busy", cx);
@@ -492,11 +490,14 @@ impl Review {
         let mut drafts = self.comments.writing.drafts.clone().unwrap();
         let comment_baseline = self
             .comments
-            .threads
-            .as_deref()
+            .refresh
+            .raw_threads
+            .as_ref()
+            .or(self.comments.threads.as_deref())
             .map(CommentBaseline::from_threads);
         let roots = self.reply_roots();
         let session = self.session.clone();
+        self.cancel_auto_comment_read();
         let task = cx.background_executor().spawn(async move {
             let sink = GhSink {
                 runner: &session.runner,
@@ -529,6 +530,15 @@ impl Review {
         result: SendResult,
         cx: &mut Context<Self>,
     ) {
+        if result.sent > 0 || result.reviews_sent > 0 {
+            self.note_send_receipts(&result);
+        } else if matches!(
+            &result.stopped,
+            Some(Stopped::Send(SendError::Unknown { .. }))
+        ) && drafts.has_unconfirmed()
+        {
+            self.note_comment_write();
+        }
         if let Some(error) = &result.unconfirmed_save_error
             && !error.is::<DraftsLocked>()
         {
@@ -581,7 +591,12 @@ impl Review {
 
     pub(in crate::review) fn send_notice(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let delete_failure = self.delete_failure_notice(cx);
-        let notice = self.comments.writing.notice.as_ref();
+        let notice = self
+            .comments
+            .writing
+            .notice
+            .as_ref()
+            .filter(|notice| notice.0 != "comments.head_moved" || !self.refresh_has_new_head());
         let lock_notice = self
             .comments
             .writing
@@ -605,12 +620,15 @@ impl Review {
         // holding, so work that starts later clears it (see `clear_hint`).
         let hint = self.comments.writing.hint.filter(|hint| match *hint {
             "comments.busy" => self.writes_wait() || self.comments_refresh_in_progress(),
-            "comments.send_after_posted_control" => self.comments.posted.deferred_read,
             "comments.drafts_locked" => {
                 !self.drafts_writable()
                     && !lock_notice.is_some_and(|(_, key)| key == "comments.drafts_locked")
             }
             "comments.draft_missing" => self.composer_draft_missing(),
+            "comments.refresh_deleted"
+            | "comments.thread_removed"
+            | "comments.delete_changed"
+            | "comments.edit_changed" => true,
             "comments.checking_sent" => {
                 self.comments
                     .writing
@@ -704,7 +722,6 @@ impl Review {
         let unconfirmed_drafts = drafts.has_unconfirmed_drafts();
         let refreshing_comments = self.comments_refresh_in_progress();
         let disabled = !self.send_available()
-            || self.comments.posted.deferred_read
             || self.waiting_for_send_baseline()
             || refreshing_comments
             || send.scope.is_none()
@@ -733,18 +750,6 @@ impl Review {
                 .gap(px(space::S2))
                 .p(px(space::S3))
                 .bg(hsla(p.surface))
-                .children(
-                    (self.comments.posted.deferred_read
-                        && self.comments.writing.hint
-                            != Some("comments.send_after_posted_control"))
-                    .then(|| {
-                        div()
-                            .id("send-after-posted-control")
-                            .debug_selector(|| "send-after-posted-control".into())
-                            .text_color(hsla(p.muted))
-                            .child(t("comments.send_after_posted_control"))
-                    }),
-                )
                 .children(self.waiting_for_send_baseline().then(|| {
                     div()
                         .id("send-fresh-read")

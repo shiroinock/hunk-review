@@ -118,6 +118,8 @@ pub(super) struct ThreadControls {
     pub pending: bool,
     pub collapsed: bool,
     pub inline: bool,
+    pub replying: bool,
+    pub reply_root: Option<u64>,
     pub posted: super::edit::PostedControls,
 }
 
@@ -133,6 +135,7 @@ impl Review {
         cx: &Context<Self>,
     ) -> ThreadControls {
         let posted = self.posted_controls(thread, cx);
+        let replying = self.composing_reply_to(thread);
         ThreadControls {
             review: cx.weak_entity(),
             pending: self.comments.resolving.contains_key(&thread.id)
@@ -140,8 +143,11 @@ impl Review {
                 || posted.active(),
             collapsed: thread.resolved
                 && !posted.active()
+                && !replying
                 && !self.comments.expanded_resolved.contains(&thread.id),
             inline,
+            replying,
+            reply_root: self.reply_root(thread),
             posted,
         }
     }
@@ -284,7 +290,8 @@ impl Review {
             return;
         }
         let revision = self.comments.block_revision;
-        if !view.blocks_are_current(revision) {
+        let current = view.blocks_are_current(revision);
+        if !current {
             let mut blocks = if waiting {
                 // Keep the installed anchors while refreshing their content and measuring controls.
                 let threads: HashMap<_, _> = self
@@ -319,6 +326,9 @@ impl Review {
             view.blocks().borrow_mut().has_posted_controls = posted;
             self.writing_blocks(file, view, &mut blocks, window, cx);
             view.set_blocks(revision, blocks, cx);
+        }
+        if !waiting && !current {
+            view.blocks().borrow_mut().anchor_refresh_scroll = false;
         }
     }
 

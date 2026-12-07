@@ -96,6 +96,27 @@ pub(super) struct Composer {
     _events: Subscription,
 }
 
+#[derive(Clone, Copy)]
+enum ReplyDestinationIssue {
+    ThreadRemoved,
+    CommentDeleted,
+    Unconfirmed,
+}
+
+impl ReplyDestinationIssue {
+    fn message(self) -> &'static str {
+        match self {
+            Self::ThreadRemoved => "comments.thread_removed",
+            Self::CommentDeleted => "comments.refresh_deleted",
+            Self::Unconfirmed => "comments.reply_target_unconfirmed",
+        }
+    }
+
+    fn is_missing(self) -> bool {
+        !matches!(self, Self::Unconfirmed)
+    }
+}
+
 impl Composer {
     fn dirty(&self, cx: &App) -> bool {
         let body = self.input.read(cx).text();
@@ -147,6 +168,20 @@ pub(super) fn thread_root(thread: &Thread) -> Option<u64> {
 }
 
 impl Review {
+    pub(super) fn reply_root(&self, thread: &Thread) -> Option<u64> {
+        if thread.rootless == Rootless::Unknown {
+            let root = *self.comments.known_reply_roots.get(&thread.id)?;
+            return thread
+                .comments
+                .iter()
+                .any(|comment| {
+                    comment.database_id == Some(root) && !comment.is_reply && !comment.pending
+                })
+                .then_some(root);
+        }
+        thread_root(thread)
+    }
+
     pub(in crate::review) fn writing_is_open(&self) -> bool {
         self.comments.writing.compose.is_some() || self.comments.writing.send.is_some()
     }
@@ -311,7 +346,6 @@ impl Review {
     fn comment_read_started(&self) -> Option<SystemTime> {
         if self.comments.read_task.is_some()
             || self.comments.read_failed
-            || self.comments.posted.deferred_read
             || self.comments.resolve_read_pending
             || !self.comments.resolving.is_empty()
         {
@@ -321,8 +355,8 @@ impl Review {
             .threads
             .as_ref()
             .filter(|threads| threads.complete && !threads.pending_review)?;
-        // A read started elsewhere may confirm a match, but its timing cannot
-        // prove that the grace period elapsed.
+        // Installed reads record their start. Without a timestamp for this
+        // generation, allow matching without aging unconfirmed drafts.
         Some(
             self.comments
                 .writing
@@ -342,14 +376,15 @@ impl Review {
         }
     }
 
+    pub(super) fn record_installed_comment_read(&mut self, started: SystemTime) {
+        self.comments.writing.comment_read_started = Some((self.comments.read_generation, started));
+    }
+
     pub(super) fn waiting_for_send_baseline(&self) -> bool {
         self.comments.writing.send_read_after.is_some()
     }
 
     fn refresh_send_baseline(&mut self, cx: &mut Context<Self>) {
-        if self.comments.posted.deferred_read {
-            return;
-        }
         let Some(after) = self.comments.writing.send_read_after else {
             return;
         };
@@ -442,7 +477,6 @@ impl Review {
     fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
         if self.comments.writing.send_task.is_some()
             || self.comments.posted.busy()
-            || self.comments.posted.deferred_read
             || self.waiting_for_send_baseline()
         {
             return;
@@ -473,7 +507,13 @@ impl Review {
             && (drafts.has_unconfirmed() || drafts.has_confirmation_to_revisit())
         {
             let was_waiting = drafts.review_is_unconfirmed();
-            if drafts.reconcile_at(threads, read_at) {
+            let observed = self
+                .comments
+                .refresh
+                .raw_threads
+                .as_ref()
+                .unwrap_or(threads);
+            if drafts.reconcile_at(observed, read_at) {
                 self.comments.writing.reconciled_dirty = true;
                 if was_waiting && !drafts.review_is_unconfirmed() {
                     self.restore_reconciled_review(cx);
@@ -502,6 +542,22 @@ impl Review {
     /// Forget the last reason; called when work that makes writing wait starts.
     pub(in crate::review) fn clear_hint(&mut self) {
         self.comments.writing.hint = None;
+    }
+
+    pub(super) fn clear_comment_action_hint(&mut self) -> bool {
+        if matches!(
+            self.comments.writing.hint,
+            Some(
+                "comments.refresh_deleted"
+                    | "comments.thread_removed"
+                    | "comments.delete_changed"
+                    | "comments.edit_changed"
+            )
+        ) {
+            self.clear_hint();
+            return true;
+        }
+        false
     }
 
     /// A send, a reload or a version switch is running, so writing waits.
@@ -599,6 +655,7 @@ impl Review {
             writing.pending_focus = None;
             writing.discard = None;
             self.comments.posted.edit_error = None;
+            self.clear_comment_action_hint();
             if transition != WriteTransition::CloseWindow {
                 self.write_changed(cx);
             }
@@ -607,15 +664,11 @@ impl Review {
             self.close_posted_delete();
             return true;
         }
-        if !self.comments.posted.busy() {
-            if transition != WriteTransition::CancelInput
-                && !(transition == WriteTransition::Navigate && self.retain_failed_delete())
-            {
-                self.cancel_posted_delete(cx);
-            }
-            if posted {
-                self.restart_deferred_posted_read(cx);
-            }
+        if !self.comments.posted.busy()
+            && transition != WriteTransition::CancelInput
+            && !(transition == WriteTransition::Navigate && self.retain_failed_delete())
+        {
+            self.cancel_posted_delete(cx);
         }
         true
     }
@@ -711,20 +764,17 @@ impl Review {
             self.transient_notice("comments.busy", cx);
             return;
         }
-        let posted = self.posted_editor_id().is_some();
         let discard = self.comments.writing.discard.take().unwrap();
         self.comments.writing.compose = None;
         self.comments.writing.send = None;
         self.comments.writing.pending_focus = None;
         self.comments.posted.edit_error = None;
+        self.clear_comment_action_hint();
         if discard.transition == WriteTransition::CloseWindow {
             self.close_posted_delete();
             window.remove_window();
         } else {
             self.write_changed(cx);
-            if posted {
-                self.restart_deferred_posted_read(cx);
-            }
             (discard.action)(self, cx);
         }
     }
@@ -836,6 +886,8 @@ impl Review {
             self.cancel_compose(cx);
         } else if self.comments.writing.send.is_some() {
             self.cancel_send(cx);
+        } else if self.clear_comment_action_hint() {
+            cx.notify();
         } else {
             return false;
         }
@@ -896,6 +948,7 @@ impl Review {
         original: String,
         cx: &mut Context<Self>,
     ) {
+        self.clear_comment_action_hint();
         let input = cx.new(|cx| {
             Textarea::new(t("comments.comment"), cx)
                 .min_lines(2)
@@ -937,6 +990,13 @@ impl Review {
         let (Some(compose), Some(mut drafts)) = (&writing.compose, writing.drafts.clone()) else {
             return;
         };
+        if compose.edit.is_none()
+            && let Some(reason) = self.unavailable_reply_destination(compose)
+            && reason.is_missing()
+        {
+            self.transient_notice(reason.message(), cx);
+            return;
+        }
         let body = compose.input.read(cx).text();
         if body.trim().is_empty() || writing.discard.is_some() {
             return;
@@ -964,6 +1024,7 @@ impl Review {
         if self.persist_drafts(drafts, result, cx) {
             self.comments.writing.compose = None;
             self.comments.writing.pending_focus = None;
+            self.clear_comment_action_hint();
         }
     }
 
@@ -1300,7 +1361,7 @@ impl Review {
             .threads()
             .iter()
             .find(|thread| thread.id == id && thread.can_reply && !thread.root_pending())
-            .and_then(thread_root)
+            .and_then(|thread| self.reply_root(thread))
         {
             self.open_composer(
                 Destination::Reply {
@@ -1349,7 +1410,7 @@ impl Review {
                 let Some(thread) = self
                     .threads()
                     .iter()
-                    .find(|thread| thread_root(thread) == Some(*reply_to))
+                    .find(|thread| self.reply_root(thread) == Some(*reply_to))
                 else {
                     return;
                 };
@@ -1439,15 +1500,64 @@ impl Review {
             .into_any_element()
     }
 
+    fn unavailable_reply_destination(&self, compose: &Composer) -> Option<ReplyDestinationIssue> {
+        let Destination::Reply { thread, root } = &compose.destination else {
+            return None;
+        };
+        match self.threads().iter().find(|entry| entry.id == *thread) {
+            None => Some(ReplyDestinationIssue::ThreadRemoved),
+            Some(entry)
+                if entry.rootless == Rootless::Rooted && thread_root(entry) != Some(*root) =>
+            {
+                Some(ReplyDestinationIssue::CommentDeleted)
+            }
+            Some(entry)
+                if entry.rootless == Rootless::Rootless
+                    && !entry.truncated
+                    && self
+                        .comments
+                        .threads
+                        .as_ref()
+                        .is_some_and(|threads| threads.complete) =>
+            {
+                Some(ReplyDestinationIssue::CommentDeleted)
+            }
+            Some(entry)
+                if entry.rootless == Rootless::Unknown && self.reply_root(entry) != Some(*root) =>
+            {
+                Some(ReplyDestinationIssue::Unconfirmed)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn composing_reply_to(&self, thread: &Thread) -> bool {
+        self.comments
+            .writing
+            .compose
+            .as_ref()
+            .is_some_and(|compose| {
+                matches!(&compose.destination, Destination::Reply { thread: id, root }
+                if *id == thread.id && self.reply_root(thread) == Some(*root))
+            })
+    }
+
     fn composer_element(&self, cx: &Context<Self>) -> Option<AnyElement> {
         if self.posted_editor_id().is_some() {
             return None;
         }
         let compose = self.comments.writing.compose.as_ref()?;
+        let unavailable = self.unavailable_reply_destination(compose);
         Some(
             panel(cx)
                 .id("comment-composer")
                 .debug_selector(|| "comment-composer".into())
+                .children(unavailable.map(|reason| {
+                    div()
+                        .debug_selector(|| "reply-destination-issue".into())
+                        .text_color(hsla(cx.palette().warning))
+                        .child(t(reason.message()))
+                }))
                 .child(compose.input.clone())
                 .child(
                     div()
@@ -1458,6 +1568,9 @@ impl Review {
                                 .size(Size::Sm)
                                 .disabled(
                                     self.writes_wait()
+                                        || (unavailable
+                                            .is_some_and(ReplyDestinationIssue::is_missing)
+                                            && compose.edit.is_none())
                                         || !self.drafts_writable()
                                         || compose.input.read(cx).text().trim().is_empty(),
                                 )
@@ -1543,7 +1656,7 @@ impl Review {
             .threads()
             .iter()
             .filter_map(|thread| {
-                let root = thread_root(thread)?;
+                let root = self.reply_root(thread)?;
                 let id: gpui::ElementId = SharedString::from(thread.id.clone()).into();
                 let block = blocks.iter().find(|block| block.id == id)?;
                 Some((root, block.after, block.side))
@@ -1609,7 +1722,8 @@ impl Review {
             return;
         };
         let shown = ready.opened.shown_head();
-        let reply_point = thread_root(thread)
+        let reply_point = self
+            .reply_root(thread)
             .zip(blocks.first())
             .map(|(root, block)| (root, (block.after, block.side)));
         let reply = |root| {
@@ -1675,7 +1789,7 @@ impl Review {
         thread: &Thread,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(root) = thread_root(thread) else {
+        let Some(root) = self.reply_root(thread) else {
             return Vec::new();
         };
         self.inline_drafts()
@@ -1685,7 +1799,25 @@ impl Review {
     }
 
     pub(in crate::review) fn fallback_composer(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        self.comments.writing.compose.as_ref()?;
+        let composer = self.unplaced_composer(cx)?;
+        Some(
+            div()
+                .id("fixed-comment-composer")
+                .debug_selector(|| "fixed-comment-composer".into())
+                .flex_none()
+                .child(composer)
+                .into_any_element(),
+        )
+    }
+
+    fn unplaced_composer(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let compose = self.comments.writing.compose.as_ref()?;
+        if self.posted_editor_id().is_some() {
+            return self.deleted_posted_editor(cx);
+        }
+        if self.unavailable_reply_destination(compose).is_some() {
+            return self.composer_element(cx);
+        }
         let view = if self.in_comment_section() {
             self.section_diff_view().cloned()
         } else {
