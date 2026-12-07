@@ -1675,7 +1675,9 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
             drop(DraftLock(holder));
         });
-        let claim = try_draft_lock(&path, Duration::from_millis(100));
+        // The window is wide so a loaded builder (nix build runs the tests in parallel) still
+        // releases inside it; the claim returns as soon as the lock is free.
+        let claim = try_draft_lock(&path, Duration::from_secs(5));
         release.join().unwrap();
         assert!(matches!(claim.unwrap(), LockAttempt::Held(_)));
     }
