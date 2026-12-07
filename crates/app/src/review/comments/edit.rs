@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
@@ -26,15 +26,15 @@ const EDITOR_CONTEXT: &str = "PostedCommentEditor";
 #[derive(Default)]
 pub(super) struct PostedComments {
     task: Option<(bool, Task<()>)>,
-    verification: Option<(Mutation, SendError)>,
-    pub(super) deferred_read: bool,
+    verification: Option<(bool, Task<()>)>,
+    confirmed_missing: HashSet<u64>,
     delete: Option<DeleteConfirmation>,
     focus_delete: bool,
-    delete_failure_notice: Option<String>,
+    delete_failure_notice: Option<PostedFailure>,
     delete_panel_focus: Option<(String, FocusHandle)>,
     restore_delete_focus: bool,
     pub(super) focus_editor: bool,
-    pub(super) edit_error: Option<String>,
+    pub(super) edit_error: Option<PostedFailure>,
 }
 
 impl PostedComments {
@@ -55,7 +55,7 @@ impl PostedComments {
             || self
                 .verification
                 .as_ref()
-                .is_some_and(|(mutation, _)| matches!(mutation, Mutation::Edit { .. }))
+                .is_some_and(|(editing, _)| *editing)
     }
 }
 
@@ -67,19 +67,60 @@ struct DeleteConfirmation {
     cancel: FocusHandle,
     window: AnyWindowHandle,
     tab: Option<TabId>,
-    error: Option<String>,
+    error: Option<PostedFailure>,
 }
 
+#[derive(Clone)]
 pub(super) enum Mutation {
     Edit { id: u64, body: String },
-    Delete { id: u64, thread: String },
+    Delete { id: u64 },
 }
 
 impl Mutation {
+    fn id(&self) -> u64 {
+        match self {
+            Self::Edit { id, .. } | Self::Delete { id, .. } => *id,
+        }
+    }
+
+    fn verify_after(&self, error: &SendError) -> bool {
+        match error {
+            SendError::Rejected { status, .. } => {
+                *status == 404 && matches!(self, Self::Delete { .. })
+            }
+            SendError::Unknown { .. } => true,
+            SendError::Other(_) => false,
+        }
+    }
+
     fn send(&self, sink: &dyn ReviewSink, pr: &PrRef) -> Result<(), SendError> {
         match self {
             Self::Edit { id, body } => sink.edit(pr, *id, body),
             Self::Delete { id, .. } => sink.delete(pr, *id),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Verification {
+    mutation: Mutation,
+    reason: String,
+}
+
+#[derive(Clone)]
+pub(super) struct PostedFailure {
+    detail: String,
+    verification: Option<Verification>,
+    confirmed_present: bool,
+}
+
+impl PostedFailure {
+    fn title(&self, editing: bool) -> &'static str {
+        match (editing, self.verification.is_some()) {
+            (true, false) => "comments.edit_failed",
+            (true, true) => "comments.edit_unconfirmed",
+            (false, false) => "comments.delete_failed",
+            (false, true) => "comments.delete_unconfirmed",
         }
     }
 }
@@ -106,26 +147,11 @@ fn delete_question(author: Option<&str>, viewer: &str) -> String {
     }
 }
 
-fn deletion_confirmed(threads: &Threads, id: u64, thread: &str) -> bool {
-    threads.complete
-        && posted_comment(&threads.threads, id).is_none()
-        && !threads
-            .threads
-            .iter()
-            .any(|candidate| candidate.id == thread && candidate.truncated)
-}
-
 impl Review {
     pub(super) fn has_posted_controls(&self) -> bool {
         self.posted_editor_id().is_some()
             || self.comments.posted.delete.is_some()
             || self.comments.posted.delete_panel_focus.is_some()
-    }
-
-    pub(super) fn restart_deferred_posted_read(&mut self, cx: &mut Context<Self>) {
-        if !self.comments.posted.busy() && std::mem::take(&mut self.comments.posted.deferred_read) {
-            self.read_comments_for_drafts(cx);
-        }
     }
 
     pub(super) fn posted_editor_id(&self) -> Option<u64> {
@@ -209,7 +235,7 @@ impl Review {
             State::Ready(ready) => ready.active_tab(),
             _ => None,
         };
-        let old = self.comments.posted.delete.replace(DeleteConfirmation {
+        self.comments.posted.delete = Some(DeleteConfirmation {
             id,
             thread: thread.clone(),
             question: delete_question(comment.author.as_deref(), viewer),
@@ -220,9 +246,6 @@ impl Review {
         });
         self.comments.posted.delete_panel_focus = Some((thread, cx.focus_handle()));
         self.comments.posted.delete_failure_notice = None;
-        if old.is_some() {
-            self.restart_deferred_posted_read(cx);
-        }
         self.comments.posted.focus_delete = true;
         self.write_changed(cx);
     }
@@ -307,7 +330,6 @@ impl Review {
             self.transient_notice("comments.busy", cx);
         } else {
             self.close_posted_delete();
-            self.restart_deferred_posted_read(cx);
             self.write_changed(cx);
         }
         true
@@ -345,7 +367,7 @@ impl Review {
                 .any(|context| context.contains(EDITOR_CONTEXT))
     }
 
-    fn show_posted_delete_failure(&mut self, error: &SendError, cx: &mut Context<Self>) {
+    fn show_posted_delete_failure(&mut self, error: PostedFailure, cx: &mut Context<Self>) {
         let tab = match &self.state {
             State::Ready(ready) => ready.active_tab(),
             _ => None,
@@ -354,7 +376,6 @@ impl Review {
         let Some(confirm) = &mut posted.delete else {
             return;
         };
-        let error = redact(&error.to_string());
         confirm.error = Some(error.clone());
         let visible = confirm.tab == tab
             && posted
@@ -389,12 +410,12 @@ impl Review {
         self.comments
             .posted
             .delete_failure_notice
-            .as_deref()
+            .as_ref()
             .map(|error| {
                 failure(
                     "posted-delete-notice",
-                    t("comments.delete_failed"),
-                    error,
+                    t(error.title(false)),
+                    &error.detail,
                     cx,
                 )
                 .into_any_element()
@@ -442,6 +463,19 @@ impl Review {
         let Some(compose) = &self.comments.writing.compose else {
             return;
         };
+        if !same_body(&comment.body, &compose.original) {
+            self.transient_notice("comments.edit_changed", cx);
+            return;
+        }
+        if self
+            .comments
+            .posted
+            .edit_error
+            .as_ref()
+            .is_some_and(|error| error.verification.is_some())
+        {
+            return;
+        }
         let body = compose.input.read(cx).text();
         if !can_save(body, &compose.original) {
             return;
@@ -474,10 +508,16 @@ impl Review {
             .as_mut()
             .filter(|confirm| confirm.id == id)
         {
+            if confirm
+                .error
+                .as_ref()
+                .is_some_and(|error| error.verification.is_some())
+            {
+                return;
+            }
             confirm.error = None;
-            let thread = confirm.thread.clone();
             self.comments.posted.delete_failure_notice = None;
-            self.send_posted_mutation(Mutation::Delete { id, thread }, cx);
+            self.send_posted_mutation(Mutation::Delete { id }, cx);
         }
     }
 
@@ -518,8 +558,32 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         self.comments.posted.task = None;
-        match (mutation, result) {
-            (Mutation::Edit { id, body }, Ok(())) => {
+        match result {
+            Ok(()) => self.apply_posted_mutation(mutation, cx),
+            Err(error) => {
+                let reason = redact(&error.to_string());
+                if mutation.verify_after(&error) {
+                    self.verify_posted_mutation(Verification { mutation, reason }, cx);
+                    return;
+                }
+                self.show_posted_failure(
+                    &mutation,
+                    PostedFailure {
+                        detail: reason,
+                        verification: None,
+                        confirmed_present: false,
+                    },
+                    cx,
+                );
+            }
+        }
+        self.read_comments_for_drafts(cx);
+        self.write_changed(cx);
+    }
+
+    fn apply_posted_mutation(&mut self, mutation: Mutation, cx: &mut Context<Self>) {
+        match mutation {
+            Mutation::Edit { id, body } => {
                 self.note_comment_write();
                 self.finish_posted_editor(&body, cx);
                 if let Some(threads) = &self.comments.threads {
@@ -538,16 +602,137 @@ impl Review {
                     self.update_comment_threads(threads, cx);
                 }
             }
-            (Mutation::Delete { id, thread }, Ok(())) => {
+            Mutation::Delete { id, .. } => {
                 self.note_comment_write();
                 self.close_posted_delete();
-                if let Some(threads) = &self.comments.threads {
-                    let mut threads = (**threads).clone();
-                    remove_posted_comment(&mut threads, &thread, id);
-                    self.update_comment_threads(threads, cx);
+                self.remove_confirmed_missing(id, cx);
+            }
+        }
+    }
+
+    fn remove_confirmed_missing(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.comments.posted.confirmed_missing.insert(id);
+        if let Some(threads) = &self.comments.threads {
+            let mut threads = (**threads).clone();
+            self.exclude_confirmed_missing(&mut threads);
+            self.update_comment_threads(threads, cx);
+        }
+    }
+
+    pub(super) fn exclude_confirmed_missing(&self, threads: &mut Threads) {
+        for &id in &self.comments.posted.confirmed_missing {
+            if let Some((thread, _)) = posted_comment(&threads.threads, id) {
+                let thread = thread.id.clone();
+                remove_posted_comment(threads, &thread, id);
+            }
+        }
+    }
+
+    fn show_posted_failure(
+        &mut self,
+        mutation: &Mutation,
+        failure: PostedFailure,
+        cx: &mut Context<Self>,
+    ) {
+        match mutation {
+            Mutation::Edit { .. } => {
+                self.comments.posted.edit_error = Some(failure);
+                self.comments.posted.focus_editor = true;
+            }
+            Mutation::Delete { .. } => self.show_posted_delete_failure(failure, cx),
+        }
+    }
+
+    fn retry_posted_verification(&mut self, editing: bool, cx: &mut Context<Self>) {
+        if self.posted_change_blocked(cx) {
+            return;
+        }
+        let failure = if editing {
+            self.comments.posted.edit_error.as_ref()
+        } else {
+            self.comments
+                .posted
+                .delete
+                .as_ref()
+                .and_then(|confirm| confirm.error.as_ref())
+        };
+        if let Some(verification) = failure.and_then(|failure| failure.verification.clone()) {
+            self.verify_posted_mutation(verification, cx);
+        }
+    }
+
+    fn verify_posted_mutation(&mut self, verification: Verification, cx: &mut Context<Self>) {
+        let State::Ready(ready) = &self.state else {
+            return;
+        };
+        let pr = ready.opened.pr.clone();
+        let session = self.session.clone();
+        let id = verification.mutation.id();
+        let editing = matches!(verification.mutation, Mutation::Edit { .. });
+        self.cancel_comment_read();
+        self.cancel_auto_comment_read();
+        let task = cx.background_executor().spawn(async move {
+            GhSink {
+                runner: &session.runner,
+                gh: &session.gh,
+            }
+            .comment(&pr, id)
+        });
+        self.comments.posted.verification = Some((
+            editing,
+            cx.spawn(async move |review, cx| {
+                let result = task.await;
+                let _ = review.update(cx, |review, cx| {
+                    review.finish_posted_verification(verification, result, cx)
+                });
+            }),
+        ));
+        self.write_changed(cx);
+    }
+
+    fn finish_posted_verification(
+        &mut self,
+        verification: Verification,
+        result: anyhow::Result<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.comments.posted.verification = None;
+        match result {
+            Ok(None) => match verification.mutation {
+                Mutation::Delete { .. } => self.apply_posted_mutation(verification.mutation, cx),
+                Mutation::Edit { id, .. } => {
+                    self.comments.posted.edit_error = None;
+                    self.remove_confirmed_missing(id, cx);
+                }
+            },
+            Ok(Some(body)) => {
+                if matches!(&verification.mutation, Mutation::Edit { body: sent, .. } if same_body(sent, &body))
+                {
+                    self.apply_posted_mutation(verification.mutation, cx);
+                } else {
+                    self.show_posted_failure(
+                        &verification.mutation,
+                        PostedFailure {
+                            detail: verification.reason,
+                            verification: None,
+                            confirmed_present: true,
+                        },
+                        cx,
+                    );
                 }
             }
-            (mutation, Err(error)) => self.comments.posted.verification = Some((mutation, error)),
+            Err(error) => {
+                let mutation = verification.mutation.clone();
+                self.show_posted_failure(
+                    &mutation,
+                    PostedFailure {
+                        detail: redact(&format!("{error:#}")),
+                        verification: Some(verification),
+                        confirmed_present: false,
+                    },
+                    cx,
+                );
+            }
         }
         self.read_comments_for_drafts(cx);
         self.write_changed(cx);
@@ -567,72 +752,17 @@ impl Review {
         self.comments.writing.discard = None;
     }
 
-    /// Verify the mutation against the raw server response, before filling unread gaps.
-    pub(super) fn finish_posted_read(
-        &mut self,
-        result: &anyhow::Result<(Threads, HashMap<String, bool>)>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let threads = result.as_ref().ok().map(|(threads, _)| threads);
-        self.finish_posted_verification(threads, cx);
-        let Some(threads) = threads else {
-            return true;
-        };
-        if let Some(confirm) = &self.comments.posted.delete
-            && posted_comment(&threads.threads, confirm.id).is_none()
-        {
-            if confirm.error.is_some() && !deletion_confirmed(threads, confirm.id, &confirm.thread)
-            {
-                return false;
-            }
-            self.close_posted_delete();
-            self.write_changed(cx);
-        }
-        true
-    }
-
-    pub(super) fn finish_posted_verification(
-        &mut self,
-        threads: Option<&Threads>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((mutation, error)) = self.comments.posted.verification.take() {
-            match mutation {
-                Mutation::Edit { id, body } => {
-                    let verified = !matches!(error, SendError::Rejected { .. })
-                        && threads
-                            .and_then(|threads| posted_comment(&threads.threads, id))
-                            .is_some_and(|(_, comment)| same_body(&comment.body, &body));
-                    if verified {
-                        self.note_comment_write();
-                        self.finish_posted_editor(&body, cx);
-                    } else {
-                        self.comments.posted.edit_error = Some(redact(&error.to_string()));
-                        self.comments.posted.focus_editor = true;
-                    }
-                }
-                Mutation::Delete { id, thread } => {
-                    if threads.is_some_and(|threads| deletion_confirmed(threads, id, &thread)) {
-                        self.note_comment_write();
-                        self.close_posted_delete();
-                    } else {
-                        self.show_posted_delete_failure(&error, cx);
-                    }
-                }
-            }
-            self.write_changed(cx);
-        }
-    }
-
     pub(super) fn reconcile_posted_controls(&mut self, threads: &Threads) {
-        if let Some(confirm) = &self.comments.posted.delete {
+        if let Some(confirm) = &self.comments.posted.delete
+            && confirm
+                .error
+                .as_ref()
+                .is_none_or(|error| error.verification.is_none())
+        {
             let before = posted_comment(self.threads(), confirm.id);
             let after = posted_comment(&threads.threads, confirm.id);
             if match (before, after) {
-                (_, None) => {
-                    confirm.error.is_none()
-                        || deletion_confirmed(threads, confirm.id, &confirm.thread)
-                }
+                (_, None) => confirm.error.is_none(),
                 (Some((_, before)), Some((_, after))) => {
                     !same_body(&before.body, &after.body)
                         || before.minimized != after.minimized
@@ -678,22 +808,28 @@ impl Review {
             id,
             input: compose.input.clone(),
             can_save: false,
-            error: self.comments.posted.edit_error.clone(),
+            error: self
+                .comments
+                .posted
+                .edit_error
+                .as_ref()
+                .filter(|error| error.confirmed_present || error.verification.is_some())
+                .cloned(),
         };
         Some(
             div()
                 .id("posted-editor-deleted")
                 .debug_selector(|| "posted-editor-deleted".into())
                 .p(px(space::S3))
-                .child(
+                .children(editor.error.is_none().then(|| {
                     div()
                         .text_color(hsla(cx.palette().warning))
-                        .child(t("comments.refresh_deleted")),
-                )
+                        .child(t("comments.refresh_deleted"))
+                }))
                 .child(PostedControls::editor_content(
                     &editor,
-                    false,
-                    false,
+                    self.posted_changes_wait(),
+                    self.comments.posted.sending_edit(),
                     &cx.weak_entity(),
                     cx,
                 ))
@@ -757,7 +893,7 @@ struct PostedEditor {
     id: u64,
     input: Entity<Textarea>,
     can_save: bool,
-    error: Option<String>,
+    error: Option<PostedFailure>,
 }
 
 impl Review {
@@ -898,6 +1034,11 @@ impl PostedControls {
             }
         };
         let cancel = review.clone();
+        let retry = review.clone();
+        let checking = editor
+            .error
+            .as_ref()
+            .is_some_and(|error| error.verification.is_some());
         div()
             .id("posted-editor")
             .key_context("PostedCommentAction PostedCommentEditor")
@@ -912,11 +1053,32 @@ impl PostedControls {
                     .child(t("comments.edit_direct")),
             )
             .children(editor.error.as_ref().map(|error| {
-                failure("posted-edit-failed", t("comments.edit_failed"), error, cx).child(
-                    Button::new("retry-posted-edit", t("comments.drafts_retry"))
-                        .size(Size::Sm)
-                        .disabled(waiting || !editor.can_save)
-                        .on_click(save.clone()),
+                let selector = if checking {
+                    "posted-edit-unconfirmed"
+                } else {
+                    "posted-edit-failed"
+                };
+                failure(selector, t(error.title(true)), &error.detail, cx).child(
+                    div()
+                        .id("retry-posted-edit-control")
+                        .debug_selector(|| "retry-posted-edit".into())
+                        .child(
+                            Button::new("retry-posted-edit", t("comments.drafts_retry"))
+                                .size(Size::Sm)
+                                .disabled(waiting || (!checking && !editor.can_save))
+                                .on_click({
+                                    let save = save.clone();
+                                    move |event, window, cx| {
+                                        if checking {
+                                            let _ = retry.update(cx, |review, cx| {
+                                                review.retry_posted_verification(true, cx)
+                                            });
+                                        } else {
+                                            save(event, window, cx);
+                                        }
+                                    }
+                                }),
+                        ),
                 )
             }))
             .child(
@@ -940,7 +1102,7 @@ impl PostedControls {
                                 Button::new("save-posted-edit", t("comments.save"))
                                     .size(Size::Sm)
                                     .variant(Variant::Primary)
-                                    .disabled(waiting || !editor.can_save)
+                                    .disabled(waiting || !editor.can_save || checking)
                                     .on_click(save),
                             ),
                     ),
@@ -979,6 +1141,10 @@ impl PostedControls {
         let id = confirm.id;
         let cancel = review.clone();
         let delete = review.clone();
+        let checking = confirm
+            .error
+            .as_ref()
+            .is_some_and(|error| error.verification.is_some());
         div()
             .id("posted-delete-confirmation")
             .key_context(ACTION_CONTEXT)
@@ -996,9 +1162,13 @@ impl PostedControls {
             .child(t("comments.delete_undo"))
             .children(confirm.error.as_ref().map(|error| {
                 failure(
-                    "posted-delete-failed",
-                    t("comments.delete_failed"),
-                    error,
+                    if checking {
+                        "posted-delete-unconfirmed"
+                    } else {
+                        "posted-delete-failed"
+                    },
+                    t(error.title(false)),
+                    &error.detail,
                     cx,
                 )
             }))
@@ -1023,21 +1193,32 @@ impl PostedControls {
                             .id("posted-delete-confirm")
                             .debug_selector(|| "posted-delete-confirm".into())
                             .child(
-                                Button::new("confirm-posted-delete", t("comments.delete"))
-                                    .size(Size::Sm)
-                                    .variant(Variant::Danger)
-                                    .disabled(waiting || !target_visible)
-                                    .on_click(move |_, window, cx| {
-                                        if let Some(panel) = panel_focus
-                                            .as_ref()
-                                            .filter(|panel| panel.is_rendered(window))
-                                        {
-                                            window.focus(panel, cx);
-                                        }
-                                        let _ = delete.update(cx, |review, cx| {
-                                            review.confirm_posted_delete(id, cx)
-                                        });
+                                Button::new(
+                                    "confirm-posted-delete",
+                                    t(if checking {
+                                        "comments.drafts_retry"
+                                    } else {
+                                        "comments.delete"
                                     }),
+                                )
+                                .size(Size::Sm)
+                                .variant(Variant::Danger)
+                                .disabled(waiting || (!checking && !target_visible))
+                                .on_click(move |_, window, cx| {
+                                    if let Some(panel) = panel_focus
+                                        .as_ref()
+                                        .filter(|panel| panel.is_rendered(window))
+                                    {
+                                        window.focus(panel, cx);
+                                    }
+                                    let _ = delete.update(cx, |review, cx| {
+                                        if checking {
+                                            review.retry_posted_verification(false, cx);
+                                        } else {
+                                            review.confirm_posted_delete(id, cx);
+                                        }
+                                    });
+                                }),
                             ),
                     ),
             )
@@ -1152,6 +1333,9 @@ mod tests {
             self.0.borrow_mut().push((id, None));
             Ok(())
         }
+        fn comment(&self, _: &PrRef, _: u64) -> anyhow::Result<Option<String>> {
+            unreachable!()
+        }
         fn compare(&self, _: &PrRef, _: &str, _: &str) -> anyhow::Result<CompareStatus> {
             unreachable!()
         }
@@ -1176,12 +1360,7 @@ mod tests {
         }
         .send(&sink, &pr)
         .unwrap();
-        Mutation::Delete {
-            id: 18,
-            thread: "thread".into(),
-        }
-        .send(&sink, &pr)
-        .unwrap();
+        Mutation::Delete { id: 18 }.send(&sink, &pr).unwrap();
         assert_eq!(
             *sink.0.borrow(),
             vec![(17, Some(body.to_owned())), (18, None)]

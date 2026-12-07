@@ -400,6 +400,40 @@ fn gh_selects_substitutes_and_combines_page_completeness() {
 }
 
 #[test]
+fn gh_reads_a_comment_by_id_and_uses_the_http_status_line() {
+    let fake = FakeGh::new();
+    fake.raw_response(
+        1,
+        0,
+        "HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"body\":\"exact\\r\\nbody\"}",
+        "",
+    );
+    fake.raw_response(2, 1, "HTTP/1.1 404 Not Found\r\n\r\n", "gh: HTTP 404");
+    fake.raw_response(3, 1, "HTTP/2.0 503 Unavailable\n\n", "gh: HTTP 404");
+    fake.raw_response(4, 1, "", "gh: HTTP 404");
+    fake.raw_response(5, 0, "HTTP/2.0 200 OK\n\n{}", "");
+    let sink = fake.sink();
+    assert_eq!(
+        sink.comment(&pr(), 42).unwrap().as_deref(),
+        Some("exact\r\nbody")
+    );
+    assert_eq!(sink.comment(&pr(), 42).unwrap(), None);
+    for _ in 0..3 {
+        assert!(sink.comment(&pr(), 42).is_err());
+    }
+    assert_eq!(
+        fake.get("1.args").lines().collect::<Vec<_>>(),
+        [
+            "api",
+            "--hostname",
+            "example.test",
+            "-i",
+            "repos/owner/repo/pulls/comments/42"
+        ]
+    );
+}
+
+#[test]
 fn gh_edits_and_deletes_by_comment_id_with_the_send_error_classification() {
     let fake = FakeGh::new();
     let sink = fake.sink();

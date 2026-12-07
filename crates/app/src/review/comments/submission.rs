@@ -405,10 +405,6 @@ impl Review {
     }
 
     pub(super) fn submit_review(&mut self, cx: &mut Context<Self>) {
-        if self.comments.posted.deferred_read {
-            self.transient_notice("comments.send_after_posted_control", cx);
-            return;
-        }
         if !self.send_available() {
             if self.writes_wait() {
                 self.transient_notice("comments.busy", cx);
@@ -624,15 +620,15 @@ impl Review {
         // holding, so work that starts later clears it (see `clear_hint`).
         let hint = self.comments.writing.hint.filter(|hint| match *hint {
             "comments.busy" => self.writes_wait() || self.comments_refresh_in_progress(),
-            "comments.send_after_posted_control" => self.comments.posted.deferred_read,
             "comments.drafts_locked" => {
                 !self.drafts_writable()
                     && !lock_notice.is_some_and(|(_, key)| key == "comments.drafts_locked")
             }
             "comments.draft_missing" => self.composer_draft_missing(),
-            "comments.refresh_deleted" | "comments.thread_removed" | "comments.delete_changed" => {
-                true
-            }
+            "comments.refresh_deleted"
+            | "comments.thread_removed"
+            | "comments.delete_changed"
+            | "comments.edit_changed" => true,
             "comments.checking_sent" => {
                 self.comments
                     .writing
@@ -726,7 +722,6 @@ impl Review {
         let unconfirmed_drafts = drafts.has_unconfirmed_drafts();
         let refreshing_comments = self.comments_refresh_in_progress();
         let disabled = !self.send_available()
-            || self.comments.posted.deferred_read
             || self.waiting_for_send_baseline()
             || refreshing_comments
             || send.scope.is_none()
@@ -755,18 +750,6 @@ impl Review {
                 .gap(px(space::S2))
                 .p(px(space::S3))
                 .bg(hsla(p.surface))
-                .children(
-                    (self.comments.posted.deferred_read
-                        && self.comments.writing.hint
-                            != Some("comments.send_after_posted_control"))
-                    .then(|| {
-                        div()
-                            .id("send-after-posted-control")
-                            .debug_selector(|| "send-after-posted-control".into())
-                            .text_color(hsla(p.muted))
-                            .child(t("comments.send_after_posted_control"))
-                    }),
-                )
                 .children(self.waiting_for_send_baseline().then(|| {
                     div()
                         .id("send-fresh-read")

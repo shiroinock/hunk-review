@@ -594,9 +594,10 @@ impl Review {
         &mut self,
         order: u64,
         started: SystemTime,
-        read: CommentRead,
+        mut read: CommentRead,
         cx: &mut Context<Self>,
     ) {
+        self.exclude_confirmed_missing(&mut read.0);
         let refresh = &mut self.comments.refresh;
         if refresh.read_is_stale(order)
             || refresh
@@ -607,6 +608,8 @@ impl Review {
             return;
         }
         refresh.read_succeeded(order);
+        let no_receipts =
+            refresh.own_write && refresh.own_reviews.is_empty() && refresh.own_replies.is_empty();
         let own_write = refresh.own_write
             || read
                 .0
@@ -627,10 +630,16 @@ impl Review {
                             .map(|comment| comment.id.as_str())
                             .collect();
                         let mut external = read.0.clone();
+                        let viewer = &read.0.viewer;
                         external.threads.retain_mut(|thread| {
                             thread.comments.retain(|comment| {
-                                !refresh.own_comment(comment)
-                                    || existing.contains(comment.id.as_str())
+                                let own = refresh.own_comment(comment)
+                                    || (no_receipts
+                                        && !comment.pending
+                                        && comment.author.as_deref().is_some_and(|author| {
+                                            author.eq_ignore_ascii_case(viewer)
+                                        }));
+                                !own || existing.contains(comment.id.as_str())
                             });
                             !thread.comments.is_empty()
                         });
@@ -669,13 +678,13 @@ impl Review {
         &mut self,
         order: u64,
         started: SystemTime,
-        (threads, mut versions): CommentRead,
+        (mut threads, mut versions): CommentRead,
         cx: &mut Context<Self>,
     ) {
         self.comments.refresh.installed(order);
         self.comments.refresh.own_write = false;
         self.comments.refresh.acknowledge_visible_posts(&threads);
-        self.comments.posted.deferred_read = false;
+        self.exclude_confirmed_missing(&mut threads);
         self.comments.read_failed = false;
         self.record_installed_comment_read(started);
         let replace = std::mem::take(&mut self.comments.refresh.replace_on_next_read);

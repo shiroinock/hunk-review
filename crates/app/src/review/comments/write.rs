@@ -325,7 +325,6 @@ impl Review {
     fn comment_read_started(&self) -> Option<SystemTime> {
         if self.comments.read_task.is_some()
             || self.comments.read_failed
-            || self.comments.posted.deferred_read
             || self.comments.resolve_read_pending
             || !self.comments.resolving.is_empty()
         {
@@ -335,8 +334,8 @@ impl Review {
             .threads
             .as_ref()
             .filter(|threads| threads.complete && !threads.pending_review)?;
-        // A read started elsewhere may confirm a match, but its timing cannot
-        // prove that the grace period elapsed.
+        // Installed reads record their start. Without a timestamp for this
+        // generation, allow matching without aging unconfirmed drafts.
         Some(
             self.comments
                 .writing
@@ -365,9 +364,6 @@ impl Review {
     }
 
     fn refresh_send_baseline(&mut self, cx: &mut Context<Self>) {
-        if self.comments.posted.deferred_read {
-            return;
-        }
         let Some(after) = self.comments.writing.send_read_after else {
             return;
         };
@@ -460,7 +456,6 @@ impl Review {
     fn reconcile_drafts(&mut self, cx: &mut Context<Self>) {
         if self.comments.writing.send_task.is_some()
             || self.comments.posted.busy()
-            || self.comments.posted.deferred_read
             || self.waiting_for_send_baseline()
         {
             return;
@@ -631,15 +626,11 @@ impl Review {
             self.close_posted_delete();
             return true;
         }
-        if !self.comments.posted.busy() {
-            if transition != WriteTransition::CancelInput
-                && !(transition == WriteTransition::Navigate && self.retain_failed_delete())
-            {
-                self.cancel_posted_delete(cx);
-            }
-            if posted {
-                self.restart_deferred_posted_read(cx);
-            }
+        if !self.comments.posted.busy()
+            && transition != WriteTransition::CancelInput
+            && !(transition == WriteTransition::Navigate && self.retain_failed_delete())
+        {
+            self.cancel_posted_delete(cx);
         }
         true
     }
@@ -735,7 +726,6 @@ impl Review {
             self.transient_notice("comments.busy", cx);
             return;
         }
-        let posted = self.posted_editor_id().is_some();
         let discard = self.comments.writing.discard.take().unwrap();
         self.comments.writing.compose = None;
         self.comments.writing.send = None;
@@ -746,9 +736,6 @@ impl Review {
             window.remove_window();
         } else {
             self.write_changed(cx);
-            if posted {
-                self.restart_deferred_posted_read(cx);
-            }
             (discard.action)(self, cx);
         }
     }

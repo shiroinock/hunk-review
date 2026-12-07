@@ -326,6 +326,7 @@ pub trait ReviewSink {
     fn reply(&self, pr: &PrRef, reply_to: u64, body: &str) -> Result<Option<String>, SendError>;
     fn edit(&self, pr: &PrRef, comment: u64, body: &str) -> Result<(), SendError>;
     fn delete(&self, pr: &PrRef, comment: u64) -> Result<(), SendError>;
+    fn comment(&self, pr: &PrRef, comment: u64) -> Result<Option<String>>;
     fn compare(&self, pr: &PrRef, base: &str, head: &str) -> Result<CompareStatus>;
     fn resolve(&self, pr: &PrRef, thread_id: &str, resolved: bool) -> Result<bool>;
 }
@@ -448,7 +449,8 @@ impl ReviewSink for GhSink<'_> {
     fn head(&self, pr: &PrRef, etag: Option<&str>) -> Result<HeadCheck> {
         let pr = pr.canonical()?;
         let endpoint = format!("repos/{}/{}/pulls/{}", pr.owner, pr.repo, pr.number);
-        match self.get(&pr, &endpoint, etag)? {
+        match self.get(&pr, &endpoint, etag, false)? {
+            ConditionalGet::Missing => unreachable!("missing responses are disabled"),
             ConditionalGet::NotModified => Ok(HeadCheck::NotModified),
             ConditionalGet::Updated { body, etag } => {
                 let oid = body["head"]["sha"]
@@ -557,6 +559,19 @@ impl ReviewSink for GhSink<'_> {
     fn delete(&self, pr: &PrRef, comment: u64) -> Result<(), SendError> {
         self.mutate(pr, "DELETE", &format!("comments/{comment}"), None)
             .map(|_| ())
+    }
+
+    fn comment(&self, pr: &PrRef, comment: u64) -> Result<Option<String>> {
+        let pr = pr.canonical()?;
+        let endpoint = format!("repos/{}/{}/pulls/comments/{comment}", pr.owner, pr.repo);
+        match self.get(&pr, &endpoint, None, true)? {
+            ConditionalGet::Missing => Ok(None),
+            ConditionalGet::Updated { body, .. } => body["body"]
+                .as_str()
+                .map(|body| Some(body.to_owned()))
+                .context(t("comments.invalid_rest_reply")),
+            ConditionalGet::NotModified => unreachable!("no conditional validator was sent"),
+        }
     }
 
     fn compare(&self, pr: &PrRef, base: &str, head: &str) -> Result<CompareStatus> {
@@ -704,7 +719,8 @@ impl GhSink<'_> {
             );
             let cached = known.and_then(|_| etags.comment_pages.get(&number));
             let was_known = known.is_some_and(|count| number <= count);
-            let (page, short) = match self.get(pr, &endpoint, cached.map(String::as_str))? {
+            let (page, short) = match self.get(pr, &endpoint, cached.map(String::as_str), false)? {
+                ConditionalGet::Missing => unreachable!("missing responses are disabled"),
                 ConditionalGet::NotModified => (
                     CommentPageCheck {
                         number,
@@ -754,7 +770,13 @@ impl GhSink<'_> {
         })
     }
 
-    fn get(&self, pr: &PrRef, endpoint: &str, etag: Option<&str>) -> Result<ConditionalGet> {
+    fn get(
+        &self,
+        pr: &PrRef,
+        endpoint: &str,
+        etag: Option<&str>,
+        allow_missing: bool,
+    ) -> Result<ConditionalGet> {
         let mut command = self.api(pr, "gh api REST").arg("-i");
         if let Some(etag) = etag {
             command = command.arg("-H").arg(format!("If-None-Match: {etag}"));
@@ -776,6 +798,9 @@ impl GhSink<'_> {
         if status == Some("304") {
             ensure!(etag.is_some(), t("comments.unexpected_304"));
             return Ok(ConditionalGet::NotModified);
+        }
+        if status == Some("404") && allow_missing {
+            return Ok(ConditionalGet::Missing);
         }
         if !output.status.success() {
             return Err(command_failure(
@@ -850,6 +875,7 @@ const COMMENTS_PER_PAGE: usize = 100;
 const MAX_COMMENT_PAGES: usize = 100;
 
 enum ConditionalGet {
+    Missing,
     NotModified,
     Updated {
         body: serde_json::Value,

@@ -287,7 +287,6 @@ impl Review {
             && !view.blocks().borrow().has_posted_controls
         {
             // Keep the installed geometry if there are no writing controls to refresh.
-            view.blocks().borrow_mut().anchor_refresh_scroll = false;
             return;
         }
         let revision = self.comments.block_revision;
@@ -328,7 +327,7 @@ impl Review {
             self.writing_blocks(file, view, &mut blocks, window, cx);
             view.set_blocks(revision, blocks, cx);
         }
-        if !waiting || current {
+        if !waiting && !current {
             view.blocks().borrow_mut().anchor_refresh_scroll = false;
         }
     }

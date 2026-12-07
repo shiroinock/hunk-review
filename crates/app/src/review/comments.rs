@@ -315,9 +315,7 @@ impl Review {
     }
 
     pub(super) fn read_comments(&mut self, cx: &mut Context<Self>) {
-        if self.comments.posted.sending()
-            || (self.comments.posted.verifying() && self.comments.read_task.is_some())
-        {
+        if self.comments.posted.busy() {
             return;
         }
         if self
@@ -358,23 +356,15 @@ impl Review {
                 }
                 this.comments.read_task = None;
                 if this.comments.refresh.read_is_stale(read_order) {
-                    if this.comments.posted.verifying() {
-                        this.read_comments_for_drafts(cx);
-                    }
                     this.schedule_comment_refresh(cx);
                     cx.notify();
                     return;
                 }
-                let install = this.finish_posted_read(&result, cx);
                 match result {
-                    Ok((threads, versions)) if install => {
+                    Ok((threads, versions)) => {
                         this.install_manual_comment_read(
                             read_order, started, threads, versions, cx,
                         );
-                    }
-                    Ok(_) => {
-                        this.comments.posted.deferred_read = true;
-                        this.comments.read_failed = false;
                     }
                     Err(error) => {
                         this.comments.read_failed = true;
