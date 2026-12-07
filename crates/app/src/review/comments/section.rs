@@ -512,6 +512,7 @@ impl Review {
         };
         let revision = self.comments.block_revision;
         if view.blocks_are_current(revision) {
+            view.blocks().borrow_mut().anchor_refresh_scroll = false;
             return;
         }
         let block = section
@@ -1292,7 +1293,7 @@ fn thread_panel_element(
     let reply = (thread.can_reply
         && !thread.root_pending()
         && super::write::reply_drafts_enabled(review.entity_id(), cx)
-        && super::write::thread_root(thread).is_some())
+        && controls.reply_root.is_some())
     .then(|| {
         let id = id.clone();
         let review = review.clone();
@@ -1346,9 +1347,8 @@ fn thread_panel_element(
             .flex_col()
             .gap(px(space::S1));
         let editing = posted.editing(comment);
-        let replying_here = replying
-            && comment.database_id.is_some()
-            && comment.database_id == super::write::thread_root(thread);
+        let replying_here =
+            replying && comment.database_id.is_some() && comment.database_id == controls.reply_root;
         let mut show_body = true;
         if comment.minimized {
             let key = (id.clone(), HiddenCommentId::new(comment, index));

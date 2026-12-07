@@ -16,7 +16,6 @@ use lievre_gpui::ui::button::{Button, Size, Variant};
 use lievre_gpui::ui::textarea::{Textarea, TextareaEvent};
 use lievre_gpui::ui::{ActiveTheme, hsla};
 
-use super::write::thread_root;
 use super::{Review, Session, State, range, short_sha};
 
 pub(super) struct Confirmation {
@@ -203,7 +202,10 @@ impl Review {
     }
 
     fn reply_roots(&self) -> HashSet<u64> {
-        self.threads().iter().filter_map(thread_root).collect()
+        self.threads()
+            .iter()
+            .filter_map(|thread| self.reply_root(thread))
+            .collect()
     }
 
     fn send_versions(&self, head: &str) -> Vec<String> {
@@ -534,6 +536,12 @@ impl Review {
     ) {
         if result.sent > 0 || result.reviews_sent > 0 {
             self.note_send_receipts(&result);
+        } else if matches!(
+            &result.stopped,
+            Some(Stopped::Send(SendError::Unknown { .. }))
+        ) && drafts.has_unconfirmed()
+        {
+            self.note_comment_write();
         }
         if let Some(error) = &result.unconfirmed_save_error
             && !error.is::<DraftsLocked>()
@@ -622,7 +630,9 @@ impl Review {
                     && !lock_notice.is_some_and(|(_, key)| key == "comments.drafts_locked")
             }
             "comments.draft_missing" => self.composer_draft_missing(),
-            "comments.refresh_deleted" | "comments.thread_removed" => true,
+            "comments.refresh_deleted" | "comments.thread_removed" | "comments.delete_changed" => {
+                true
+            }
             "comments.checking_sent" => {
                 self.comments
                     .writing

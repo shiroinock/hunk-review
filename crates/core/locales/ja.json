@@ -152,6 +152,7 @@
   "comments.refresh_new.other": "新着コメント {n} 件",
   "comments.refresh_updated": "コメントが更新されました",
   "comments.refresh_deleted": "コメントが削除されました",
+  "comments.delete_changed": "コメントが変わりました。削除を確認し直してください。",
   "comments.refresh_error": "コメントの更新を確認できませんでした：{error}",
   "comments.refresh_incomplete": "コメントの取得が 3 回続けて不完全でした",
   "comments.needs_summary": "変更を求めるにはまとめが必要です",

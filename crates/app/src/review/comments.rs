@@ -38,6 +38,7 @@ pub(super) struct ReviewComments {
     read_generation: u64,
     read_task: Option<Task<()>>,
     threads: Option<Arc<Threads>>,
+    known_reply_roots: HashMap<String, u64>,
     comment_versions: HashMap<String, bool>,
     read_failed: bool,
     placement_generation: u64,
@@ -399,6 +400,28 @@ impl Review {
         if previous == Some(&threads) {
             return false;
         }
+        self.comments.known_reply_roots = threads
+            .threads
+            .iter()
+            .filter_map(|thread| {
+                let root = if thread.rootless == comments::Rootless::Unknown {
+                    self.comments
+                        .known_reply_roots
+                        .get(&thread.id)
+                        .copied()
+                        .or_else(|| {
+                            previous?
+                                .threads
+                                .iter()
+                                .find(|previous| previous.id == thread.id)
+                                .and_then(write::thread_root)
+                        })
+                } else {
+                    write::thread_root(thread)
+                }?;
+                Some((thread.id.clone(), root))
+            })
+            .collect();
         let same_placement = previous.is_some_and(|previous| {
             previous.viewer == threads.viewer
                 && previous.threads.len() == threads.threads.len()
@@ -1245,7 +1268,7 @@ impl Review {
                 hunk_review_core::drafts::Draft::Comment { commit, .. } => commit == sha,
                 hunk_review_core::drafts::Draft::Reply { reply_to, .. } => {
                     self.threads().iter().any(|thread| {
-                        write::thread_root(thread) == Some(*reply_to)
+                        self.reply_root(thread) == Some(*reply_to)
                             && thread.commit.as_ref() == Some(sha)
                     })
                 }

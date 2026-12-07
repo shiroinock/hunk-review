@@ -147,6 +147,20 @@ pub(super) fn thread_root(thread: &Thread) -> Option<u64> {
 }
 
 impl Review {
+    pub(super) fn reply_root(&self, thread: &Thread) -> Option<u64> {
+        if thread.rootless == Rootless::Unknown {
+            let root = *self.comments.known_reply_roots.get(&thread.id)?;
+            return thread
+                .comments
+                .iter()
+                .any(|comment| {
+                    comment.database_id == Some(root) && !comment.is_reply && !comment.pending
+                })
+                .then_some(root);
+        }
+        thread_root(thread)
+    }
+
     pub(in crate::review) fn writing_is_open(&self) -> bool {
         self.comments.writing.compose.is_some() || self.comments.writing.send.is_some()
     }
@@ -947,7 +961,9 @@ impl Review {
         let (Some(compose), Some(mut drafts)) = (&writing.compose, writing.drafts.clone()) else {
             return;
         };
-        if let Some(reason) = self.unavailable_reply_destination(compose) {
+        if compose.edit.is_none()
+            && let Some(reason) = self.unavailable_reply_destination(compose)
+        {
             self.transient_notice(reason, cx);
             return;
         }
@@ -1314,7 +1330,7 @@ impl Review {
             .threads()
             .iter()
             .find(|thread| thread.id == id && thread.can_reply && !thread.root_pending())
-            .and_then(thread_root)
+            .and_then(|thread| self.reply_root(thread))
         {
             self.open_composer(
                 Destination::Reply {
@@ -1363,7 +1379,7 @@ impl Review {
                 let Some(thread) = self
                     .threads()
                     .iter()
-                    .find(|thread| thread_root(thread) == Some(*reply_to))
+                    .find(|thread| self.reply_root(thread) == Some(*reply_to))
                 else {
                     return;
                 };
@@ -1486,7 +1502,7 @@ impl Review {
             .as_ref()
             .is_some_and(|compose| {
                 matches!(&compose.destination, Destination::Reply { thread: id, root }
-                if *id == thread.id && thread_root(thread) == Some(*root))
+                if *id == thread.id && self.reply_root(thread) == Some(*root))
             })
     }
 
@@ -1515,7 +1531,7 @@ impl Review {
                                 .size(Size::Sm)
                                 .disabled(
                                     self.writes_wait()
-                                        || unavailable.is_some()
+                                        || (unavailable.is_some() && compose.edit.is_none())
                                         || !self.drafts_writable()
                                         || compose.input.read(cx).text().trim().is_empty(),
                                 )
@@ -1601,7 +1617,7 @@ impl Review {
             .threads()
             .iter()
             .filter_map(|thread| {
-                let root = thread_root(thread)?;
+                let root = self.reply_root(thread)?;
                 let id: gpui::ElementId = SharedString::from(thread.id.clone()).into();
                 let block = blocks.iter().find(|block| block.id == id)?;
                 Some((root, block.after, block.side))
@@ -1667,7 +1683,8 @@ impl Review {
             return;
         };
         let shown = ready.opened.shown_head();
-        let reply_point = thread_root(thread)
+        let reply_point = self
+            .reply_root(thread)
             .zip(blocks.first())
             .map(|(root, block)| (root, (block.after, block.side)));
         let reply = |root| {
@@ -1733,7 +1750,7 @@ impl Review {
         thread: &Thread,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(root) = thread_root(thread) else {
+        let Some(root) = self.reply_root(thread) else {
             return Vec::new();
         };
         self.inline_drafts()

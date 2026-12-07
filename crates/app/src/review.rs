@@ -110,6 +110,7 @@ impl DiffBlocks {
     fn clear_width_observation(&mut self) {
         self.observed_width = None;
         self.resize_task = None;
+        self.anchor_refresh_scroll = false;
     }
 
     fn display_row(&self, line: usize) -> usize {

@@ -157,6 +157,7 @@
   "comments.refresh_new.other": "{n} new comments",
   "comments.refresh_updated": "Comments updated",
   "comments.refresh_deleted": "Comment was deleted",
+  "comments.delete_changed": "Comment changed. Confirm deletion again.",
   "comments.refresh_error": "Could not check for comment updates: {error}",
   "comments.refresh_incomplete": "Three comment refreshes returned incomplete results",
   "comments.needs_summary": "Request changes needs a summary",

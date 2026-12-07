@@ -452,13 +452,19 @@ impl Review {
     }
 
     pub(super) fn confirm_posted_delete(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.posted_change_blocked(cx) {
+        if self.delete_target() != Some(id) || self.posted_change_blocked(cx) {
             return;
         }
         self.apply_checked_posted_target(id, cx);
-        if !posted_comment(self.threads(), id)
-            .is_some_and(|(_, comment)| comment.can_delete && !comment.pending)
-        {
+        let Some((_, comment)) = posted_comment(self.threads(), id) else {
+            self.transient_notice("comments.refresh_deleted", cx);
+            return;
+        };
+        if self.delete_target() != Some(id) {
+            self.transient_notice("comments.delete_changed", cx);
+            return;
+        }
+        if !comment.can_delete || comment.pending {
             return;
         }
         if let Some(confirm) = self
@@ -649,13 +655,14 @@ impl Review {
             .compose
             .as_ref()
             .map(|compose| &compose.destination)
-            && self.threads().iter().any(|previous| {
-                previous.id == *thread && super::write::thread_root(previous) == Some(*root)
-            })
+            && self
+                .threads()
+                .iter()
+                .any(|previous| previous.id == *thread && self.reply_root(previous) == Some(*root))
             && !threads
                 .threads
                 .iter()
-                .any(|next| next.id == *thread && super::write::thread_root(next) == Some(*root))
+                .any(|next| next.id == *thread && self.reply_root(next) == Some(*root))
         {
             self.comments.posted.focus_editor = true;
         }

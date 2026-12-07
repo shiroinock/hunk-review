@@ -420,6 +420,14 @@ impl Review {
                     if this.comments.refresh.epoch != epoch {
                         return None;
                     }
+                    if trigger == Trigger::Timer
+                        && (!this.comments.refresh.active
+                            || this.refresh_write_busy()
+                            || this.comments.read_task.is_some())
+                    {
+                        this.finish_refresh_attempt(None, cx);
+                        return None;
+                    }
                     let mut failed = head_failed;
                     let pages = match pages {
                         Ok(pages) => pages,
@@ -441,18 +449,11 @@ impl Review {
                         if let Some(pages) = pages {
                             this.comments.refresh.accept_pages(pages);
                         }
-                        this.finish_refresh_attempt(failed, cx);
+                        this.finish_refresh_attempt(Some(failed), cx);
                         return None;
                     }
                     if let Some((order, started, _)) = &activation_read {
                         return Some((*order, *started, pages, failed));
-                    }
-                    if !this.comments.refresh.active
-                        || this.refresh_write_busy()
-                        || this.comments.read_task.is_some()
-                    {
-                        this.finish_refresh_attempt(failed, cx);
-                        return None;
                     }
                     Some((
                         this.comments.refresh.begin_graphql(now),
@@ -483,14 +484,17 @@ impl Review {
                 if this.comments.refresh.epoch != epoch {
                     return;
                 }
-                if this.refresh_write_busy() || this.comments.read_task.is_some() {
+                if this.refresh_write_busy()
+                    || this.comments.read_task.is_some()
+                    || this.comments.refresh.read_is_stale(read_order)
+                {
                     if trigger == Trigger::Activation {
                         this.comments
                             .refresh
                             .activation_owed
                             .get_or_insert(head_order);
                     }
-                    this.finish_refresh_attempt(failed, cx);
+                    this.finish_refresh_attempt(None, cx);
                     return;
                 }
                 match result {
@@ -513,19 +517,21 @@ impl Review {
                         failed = true;
                     }
                 }
-                this.finish_refresh_attempt(failed, cx);
+                this.finish_refresh_attempt(Some(failed), cx);
             });
         }));
     }
 
-    fn finish_refresh_attempt(&mut self, failed: bool, cx: &mut Context<Self>) {
+    fn finish_refresh_attempt(&mut self, failed: Option<bool>, cx: &mut Context<Self>) {
         let base = self.refresh_base();
         let refresh = &mut self.comments.refresh;
         refresh.task = None;
         refresh.running = None;
-        refresh.record_attempt_result(failed);
-        if !failed {
-            refresh.update_checked_time(SystemTime::now());
+        if let Some(failed) = failed {
+            refresh.record_attempt_result(failed);
+            if !failed {
+                refresh.update_checked_time(SystemTime::now());
+            }
         }
         refresh.next_poll = Some(cx.background_executor().now() + refresh.interval(base));
         self.schedule_comment_refresh(cx);
@@ -852,7 +858,6 @@ fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Thr
                 .iter()
                 .map(|comment| comment.id.clone())
                 .collect();
-            let received_count = thread.comments.len();
             thread.comments.extend(
                 previous
                     .comments
@@ -861,18 +866,8 @@ fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Thr
                     .cloned(),
             );
             hunk_review_core::comments::sort_comments(&mut thread.comments, true);
-            // The visible topology stays uncertain if the previous read did not
-            // supply exactly one comment for each missing node.
-            if thread.unread_comments > 0
-                && thread.comments.len() - received_count == thread.unread_comments
-            {
-                thread.rootless = if thread.comments.iter().any(|comment| !comment.is_reply) {
-                    hunk_review_core::comments::Rootless::Rooted
-                } else {
-                    hunk_review_core::comments::Rootless::Rootless
-                };
-                thread.unread_comments = 0;
-            }
+            // A null node has no identity. An older comment may have been deleted
+            // even when the number restored matches the number of missing nodes.
             thread.commit = thread
                 .comments
                 .first()
@@ -1099,7 +1094,21 @@ mod tests {
         assert_eq!(partial.threads[1].comments.len(), 1);
         assert_eq!(
             partial.threads[0].rootless,
-            hunk_review_core::comments::Rootless::Rooted
+            hunk_review_core::comments::Rootless::Unknown
+        );
+        assert_eq!(partial.threads[0].unread_comments, 2);
+        let before_replacement = read(true, vec![thread("a", &["root", "old-reply"], false)]);
+        let mut replacement = thread("a", &["root"], false);
+        replacement.rootless = hunk_review_core::comments::Rootless::Unknown;
+        replacement.unread_comments = 1;
+        let restored =
+            preserve_unread_comments(Some(&before_replacement), read(false, vec![replacement]));
+        // The sole null node could be a different reply from the restored one.
+        assert_eq!(restored.threads[0].comments.len(), 2);
+        assert_eq!(restored.threads[0].unread_comments, 1);
+        assert_eq!(
+            restored.threads[0].rootless,
+            hunk_review_core::comments::Rootless::Unknown
         );
         response.threads[0].unread_comments = 3;
         let still_partial = preserve_unread_comments(Some(&before), response.clone());

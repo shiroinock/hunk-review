@@ -1229,10 +1229,99 @@ fn open_reply_can_be_saved_when_its_root_is_visible_in_an_unknown_thread(cx: &mu
     cx.update(|_, cx| review.update(cx, |review, cx| {
         assert_eq!(review.threads()[0].rootless, Rootless::Unknown);
         assert_eq!(review.threads()[0].root().unwrap().database_id, Some(17));
+        assert_eq!(review.reply_root(&review.threads()[0]), Some(17));
         review.save_composer(cx);
         assert!(review.comments.writing.compose.is_none());
         assert!(matches!(review.drafts().next(), Some(hunk_review_core::drafts::Draft::Reply { reply_to: 17, body, .. }) if body == "Keep this reply"));
     }));
+}
+
+#[gpui::test]
+fn a_reply_draft_edit_can_be_saved_after_its_root_disappears(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    let page = posted_comment_fixture(&fixture, "ok").replace(
+        r#""id":"file","path":"file.txt""#,
+        r#""id":"file","viewerCanReply":true,"path":"file.txt""#,
+    );
+    let path = fixture.temp.0.join("comments.json");
+    fs::write(&path, &page).unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "comment-reply-control");
+    set_posted_input(cx, &review, "Original draft");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.save_composer(cx);
+            let id = review.drafts().next().unwrap().id().to_owned();
+            review.edit_draft(&id, cx);
+        })
+    });
+    draw(cx);
+    set_posted_input(cx, &review, "Edited draft");
+    fs::write(
+        &path,
+        page.replace(r#""replyTo":null"#, r#""replyTo":{"fullDatabaseId":"42"}"#),
+    )
+    .unwrap();
+    cx.update(|_, cx| review.update(cx, |review, cx| review.read_comments(cx)));
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("fixed-comment-composer").is_some());
+    cx.update(|_, cx| review.update(cx, |review, cx| {
+        assert!(review.reply_root(&review.threads()[0]).is_none());
+        review.save_composer(cx);
+        assert!(review.comments.writing.compose.is_none());
+        assert!(matches!(review.drafts().next(), Some(hunk_review_core::drafts::Draft::Reply { reply_to: 17, body, .. }) if body == "Edited draft"));
+    }));
+}
+
+#[gpui::test]
+fn confirming_delete_reports_a_changed_or_missing_target_from_a_waiting_read(
+    cx: &mut TestAppContext,
+) {
+    for deleted in [false, true] {
+        let fixture = Fixture::with_file_comment(true);
+        posted_comment_fixture(&fixture, "ok");
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        click(cx, &review, "comment-thread-0");
+        click(cx, &review, "posted-delete-17");
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let mut latest = review.comments.threads.as_deref().unwrap().clone();
+                if deleted {
+                    latest.threads.clear();
+                } else {
+                    latest.threads[0].comments[0].body = "Changed elsewhere".into();
+                }
+                let order = review
+                    .comments
+                    .refresh
+                    .begin_graphql(cx.background_executor().now());
+                review.finish_auto_comment_read(
+                    order,
+                    std::time::SystemTime::now(),
+                    (latest, HashMap::new()),
+                    cx,
+                );
+                assert!(review.has_comment_refresh_banner());
+                review.confirm_posted_delete(17, cx);
+                assert!(!review.comments.posted.sending());
+                assert_eq!(
+                    review.comments.writing.hint,
+                    Some(if deleted {
+                        "comments.refresh_deleted"
+                    } else {
+                        "comments.delete_changed"
+                    })
+                );
+            })
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("posted-delete-confirmation").is_none());
+        assert!(cx.debug_bounds("review-send-notice").is_some());
+        assert!(!fixture.temp.0.join("mutation-started").exists());
+    }
 }
 
 #[gpui::test]

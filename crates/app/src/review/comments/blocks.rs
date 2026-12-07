@@ -119,6 +119,7 @@ pub(super) struct ThreadControls {
     pub collapsed: bool,
     pub inline: bool,
     pub replying: bool,
+    pub reply_root: Option<u64>,
     pub posted: super::edit::PostedControls,
 }
 
@@ -146,6 +147,7 @@ impl Review {
                 && !self.comments.expanded_resolved.contains(&thread.id),
             inline,
             replying,
+            reply_root: self.reply_root(thread),
             posted,
         }
     }
@@ -285,10 +287,12 @@ impl Review {
             && !view.blocks().borrow().has_posted_controls
         {
             // Keep the installed geometry if there are no writing controls to refresh.
+            view.blocks().borrow_mut().anchor_refresh_scroll = false;
             return;
         }
         let revision = self.comments.block_revision;
-        if !view.blocks_are_current(revision) {
+        let current = view.blocks_are_current(revision);
+        if !current {
             let mut blocks = if waiting {
                 // Keep the installed anchors while refreshing their content and measuring controls.
                 let threads: HashMap<_, _> = self
@@ -324,7 +328,7 @@ impl Review {
             self.writing_blocks(file, view, &mut blocks, window, cx);
             view.set_blocks(revision, blocks, cx);
         }
-        if !waiting {
+        if !waiting || current {
             view.blocks().borrow_mut().anchor_refresh_scroll = false;
         }
     }
