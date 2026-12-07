@@ -157,6 +157,7 @@
   "comments.refresh_new.other": "{n} new comments",
   "comments.refresh_updated": "Comments updated",
   "comments.refresh_deleted": "Comment was deleted",
+  "comments.reply_target_unconfirmed": "Couldn't confirm the reply target.",
   "comments.delete_changed": "Comment changed. Confirm deletion again.",
   "comments.refresh_error": "Could not check for comment updates: {error}",
   "comments.refresh_incomplete": "Three comment refreshes returned incomplete results",

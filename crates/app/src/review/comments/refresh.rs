@@ -608,38 +608,49 @@ impl Review {
             return;
         }
         refresh.read_succeeded(order);
-        let no_receipts =
-            refresh.own_write && refresh.own_reviews.is_empty() && refresh.own_replies.is_empty();
-        let own_write = refresh.own_write
-            || read
-                .0
-                .threads
-                .iter()
-                .flat_map(|thread| &thread.comments)
-                .any(|comment| refresh.own_comment(comment));
+        let awaiting_confirmation = self
+            .comments
+            .writing
+            .drafts
+            .as_ref()
+            .map(|drafts| drafts.unconfirmed_comment_ids(&read.0))
+            .unwrap_or_default();
+        let have_own_posts = !awaiting_confirmation.is_empty()
+            || !refresh.own_reviews.is_empty()
+            || !refresh.own_replies.is_empty();
+        let mut own_write = refresh.own_write;
         let mut changes =
             self.comments
                 .threads
                 .as_ref()
                 .map_or_else(ThreadChanges::default, |before| {
-                    if own_write {
-                        let existing: HashSet<_> = before
+                    if have_own_posts {
+                        let existing: HashMap<_, _> = before
                             .threads
                             .iter()
                             .flat_map(|thread| &thread.comments)
-                            .map(|comment| comment.id.as_str())
+                            .map(|comment| (comment.id.as_str(), comment.pending))
                             .collect();
                         let mut external = read.0.clone();
-                        let viewer = &read.0.viewer;
                         external.threads.retain_mut(|thread| {
-                            thread.comments.retain(|comment| {
+                            thread.comments.retain_mut(|comment| {
                                 let own = refresh.own_comment(comment)
-                                    || (no_receipts
-                                        && !comment.pending
-                                        && comment.author.as_deref().is_some_and(|author| {
-                                            author.eq_ignore_ascii_case(viewer)
-                                        }));
-                                !own || existing.contains(comment.id.as_str())
+                                    || awaiting_confirmation.contains(comment.id.as_str());
+                                if !own {
+                                    return true;
+                                }
+                                match existing.get(comment.id.as_str()) {
+                                    None => {
+                                        own_write = true;
+                                        false
+                                    }
+                                    Some(pending) => {
+                                        own_write |= *pending;
+                                        // Do not count our pending comment becoming submitted.
+                                        comment.pending = *pending;
+                                        true
+                                    }
+                                }
                             });
                             !thread.comments.is_empty()
                         });
@@ -755,7 +766,7 @@ impl Review {
         };
         let loaded = ready.opened.info.head_ref_oid.as_str();
         let current = self.comments.refresh.head.as_deref()?;
-        (loaded != current).then_some((loaded, current))
+        (!loaded.eq_ignore_ascii_case(current)).then_some((loaded, current))
     }
 
     pub(in crate::review) fn refresh_has_new_head(&self) -> bool {
@@ -1079,7 +1090,6 @@ mod tests {
         );
         let mut unread = thread("a", &["middle", "late"], false);
         unread.rootless = hunk_review_core::comments::Rootless::Unknown;
-        unread.unread_comments = 2;
         let mut response = read(false, vec![unread, thread("b", &["root"], false)]);
         response.unread_thread_comments.insert("c".into());
         let partial = preserve_unread_comments(Some(&before), response.clone());
@@ -1105,24 +1115,15 @@ mod tests {
             partial.threads[0].rootless,
             hunk_review_core::comments::Rootless::Unknown
         );
-        assert_eq!(partial.threads[0].unread_comments, 2);
         let before_replacement = read(true, vec![thread("a", &["root", "old-reply"], false)]);
         let mut replacement = thread("a", &["root"], false);
         replacement.rootless = hunk_review_core::comments::Rootless::Unknown;
-        replacement.unread_comments = 1;
         let restored =
             preserve_unread_comments(Some(&before_replacement), read(false, vec![replacement]));
         // The sole null node could be a different reply from the restored one.
         assert_eq!(restored.threads[0].comments.len(), 2);
-        assert_eq!(restored.threads[0].unread_comments, 1);
         assert_eq!(
             restored.threads[0].rootless,
-            hunk_review_core::comments::Rootless::Unknown
-        );
-        response.threads[0].unread_comments = 3;
-        let still_partial = preserve_unread_comments(Some(&before), response.clone());
-        assert_eq!(
-            still_partial.threads[0].rootless,
             hunk_review_core::comments::Rootless::Unknown
         );
         response.missing_threads = true;

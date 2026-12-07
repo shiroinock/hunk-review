@@ -96,6 +96,27 @@ pub(super) struct Composer {
     _events: Subscription,
 }
 
+#[derive(Clone, Copy)]
+enum ReplyDestinationIssue {
+    ThreadRemoved,
+    CommentDeleted,
+    Unconfirmed,
+}
+
+impl ReplyDestinationIssue {
+    fn message(self) -> &'static str {
+        match self {
+            Self::ThreadRemoved => "comments.thread_removed",
+            Self::CommentDeleted => "comments.refresh_deleted",
+            Self::Unconfirmed => "comments.reply_target_unconfirmed",
+        }
+    }
+
+    fn is_missing(self) -> bool {
+        !matches!(self, Self::Unconfirmed)
+    }
+}
+
 impl Composer {
     fn dirty(&self, cx: &App) -> bool {
         let body = self.input.read(cx).text();
@@ -523,6 +544,22 @@ impl Review {
         self.comments.writing.hint = None;
     }
 
+    pub(super) fn clear_comment_action_hint(&mut self) -> bool {
+        if matches!(
+            self.comments.writing.hint,
+            Some(
+                "comments.refresh_deleted"
+                    | "comments.thread_removed"
+                    | "comments.delete_changed"
+                    | "comments.edit_changed"
+            )
+        ) {
+            self.clear_hint();
+            return true;
+        }
+        false
+    }
+
     /// A send, a reload or a version switch is running, so writing waits.
     pub(in crate::review) fn writes_wait(&self) -> bool {
         self.comments.writing.send_task.is_some()
@@ -618,6 +655,7 @@ impl Review {
             writing.pending_focus = None;
             writing.discard = None;
             self.comments.posted.edit_error = None;
+            self.clear_comment_action_hint();
             if transition != WriteTransition::CloseWindow {
                 self.write_changed(cx);
             }
@@ -731,6 +769,7 @@ impl Review {
         self.comments.writing.send = None;
         self.comments.writing.pending_focus = None;
         self.comments.posted.edit_error = None;
+        self.clear_comment_action_hint();
         if discard.transition == WriteTransition::CloseWindow {
             self.close_posted_delete();
             window.remove_window();
@@ -847,6 +886,8 @@ impl Review {
             self.cancel_compose(cx);
         } else if self.comments.writing.send.is_some() {
             self.cancel_send(cx);
+        } else if self.clear_comment_action_hint() {
+            cx.notify();
         } else {
             return false;
         }
@@ -907,6 +948,7 @@ impl Review {
         original: String,
         cx: &mut Context<Self>,
     ) {
+        self.clear_comment_action_hint();
         let input = cx.new(|cx| {
             Textarea::new(t("comments.comment"), cx)
                 .min_lines(2)
@@ -950,8 +992,9 @@ impl Review {
         };
         if compose.edit.is_none()
             && let Some(reason) = self.unavailable_reply_destination(compose)
+            && reason.is_missing()
         {
-            self.transient_notice(reason, cx);
+            self.transient_notice(reason.message(), cx);
             return;
         }
         let body = compose.input.read(cx).text();
@@ -981,6 +1024,7 @@ impl Review {
         if self.persist_drafts(drafts, result, cx) {
             self.comments.writing.compose = None;
             self.comments.writing.pending_focus = None;
+            self.clear_comment_action_hint();
         }
     }
 
@@ -1456,16 +1500,16 @@ impl Review {
             .into_any_element()
     }
 
-    fn unavailable_reply_destination(&self, compose: &Composer) -> Option<&'static str> {
+    fn unavailable_reply_destination(&self, compose: &Composer) -> Option<ReplyDestinationIssue> {
         let Destination::Reply { thread, root } = &compose.destination else {
             return None;
         };
         match self.threads().iter().find(|entry| entry.id == *thread) {
-            None => Some("comments.thread_removed"),
+            None => Some(ReplyDestinationIssue::ThreadRemoved),
             Some(entry)
                 if entry.rootless == Rootless::Rooted && thread_root(entry) != Some(*root) =>
             {
-                Some("comments.refresh_deleted")
+                Some(ReplyDestinationIssue::CommentDeleted)
             }
             Some(entry)
                 if entry.rootless == Rootless::Rootless
@@ -1476,7 +1520,12 @@ impl Review {
                         .as_ref()
                         .is_some_and(|threads| threads.complete) =>
             {
-                Some("comments.refresh_deleted")
+                Some(ReplyDestinationIssue::CommentDeleted)
+            }
+            Some(entry)
+                if entry.rootless == Rootless::Unknown && self.reply_root(entry) != Some(*root) =>
+            {
+                Some(ReplyDestinationIssue::Unconfirmed)
             }
             _ => None,
         }
@@ -1505,8 +1554,9 @@ impl Review {
                 .debug_selector(|| "comment-composer".into())
                 .children(unavailable.map(|reason| {
                     div()
+                        .debug_selector(|| "reply-destination-issue".into())
                         .text_color(hsla(cx.palette().warning))
-                        .child(t(reason))
+                        .child(t(reason.message()))
                 }))
                 .child(compose.input.clone())
                 .child(
@@ -1518,7 +1568,9 @@ impl Review {
                                 .size(Size::Sm)
                                 .disabled(
                                     self.writes_wait()
-                                        || (unavailable.is_some() && compose.edit.is_none())
+                                        || (unavailable
+                                            .is_some_and(ReplyDestinationIssue::is_missing)
+                                            && compose.edit.is_none())
                                         || !self.drafts_writable()
                                         || compose.input.read(cx).text().trim().is_empty(),
                                 )

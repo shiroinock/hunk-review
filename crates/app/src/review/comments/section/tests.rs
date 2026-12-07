@@ -1067,44 +1067,98 @@ fn a_waiting_read_with_changed_body_blocks_saving_the_posted_edit(cx: &mut TestA
         })
     });
     assert!(!fixture.temp.0.join("patch-body").exists());
+    cx.update(|window, cx| {
+        review.update(cx, |review, cx| {
+            review.cancel_compose(cx);
+            review.discard_changes(window, cx);
+            assert!(review.comments.writing.hint.is_none());
+        })
+    });
 }
 
 #[gpui::test]
-fn refresh_after_an_uncertain_send_only_counts_new_comments_by_others(cx: &mut TestAppContext) {
-    let fixture = Fixture::with_file_comment(true);
-    posted_comment_fixture(&fixture, "ok");
-    let (review, cx) = writing_window(cx, &fixture);
-    wait_for_review(cx, &review);
-    cx.update(|_, cx| {
-        review.update(cx, |review, cx| {
-            let mut latest = review.comments.threads.as_deref().unwrap().clone();
-            latest.threads[0].comments.extend([
-                Comment {
-                    id: "mine".into(),
-                    author: Some("VIEWER".into()),
-                    ..Comment::default()
-                },
-                Comment {
-                    id: "theirs".into(),
-                    author: Some("other".into()),
-                    ..Comment::default()
-                },
-            ]);
-            review.note_comment_write();
-            let order = review
-                .comments
-                .refresh
-                .begin_graphql(cx.background_executor().now());
-            review.finish_auto_comment_read(
-                order,
-                std::time::SystemTime::now(),
-                (latest, HashMap::new()),
-                cx,
-            );
-            assert_eq!(review.threads()[0].comments.len(), 3);
-            assert_eq!(review.comment_refresh_changes().unwrap().new_comments, 1);
-        })
-    });
+fn a_delayed_unconfirmed_reply_is_not_new_with_or_without_review_receipts(cx: &mut TestAppContext) {
+    use hunk_review_core::drafts::Draft;
+    use hunk_review_core::send::SendResult;
+
+    for has_review_receipt in [false, true] {
+        let fixture = Fixture::with_file_comment(true);
+        posted_comment_fixture(&fixture, "ok");
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let mut latest = review.comments.threads.as_deref().unwrap().clone();
+                let draft = Draft::reply(17, "Unconfirmed reply".into()).unwrap();
+                let ids = [draft.id().to_owned()];
+                let drafts = review.comments.writing.drafts.as_mut().unwrap();
+                drafts.add(draft).unwrap();
+                let started = std::time::SystemTime::now();
+                drafts.mark_unconfirmed(&ids, started).unwrap();
+                if has_review_receipt {
+                    review.note_send_receipts(&SendResult {
+                        review_ids: vec![900],
+                        ..SendResult::default()
+                    });
+                } else {
+                    review.note_comment_write();
+                }
+                // The immediate post-send read has no reply yet and clears own_write.
+                let now = cx.background_executor().now();
+                let order = review.comments.refresh.begin_graphql(now);
+                review.install_manual_comment_read(
+                    order,
+                    started,
+                    latest.clone(),
+                    HashMap::new(),
+                    cx,
+                );
+                latest.threads[0].comments.extend([
+                    Comment {
+                        id: "mine".into(),
+                        author: Some("VIEWER".into()),
+                        body: "Unconfirmed reply".into(),
+                        created_at: "2026-12-04T00:01:00Z".into(),
+                        reply_to: Some(17),
+                        is_reply: true,
+                        ..Comment::default()
+                    },
+                    Comment {
+                        id: "viewer-browser".into(),
+                        author: Some("viewer".into()),
+                        body: "Different reply from the browser".into(),
+                        created_at: "2026-12-04T00:02:00Z".into(),
+                        reply_to: Some(17),
+                        is_reply: true,
+                        ..Comment::default()
+                    },
+                ]);
+                if has_review_receipt {
+                    latest.threads[0].comments.push(Comment {
+                        id: "review-comment".into(),
+                        review_database_id: Some(900),
+                        author: Some("viewer".into()),
+                        ..Comment::default()
+                    });
+                }
+                let order = review
+                    .comments
+                    .refresh
+                    .begin_graphql(cx.background_executor().now());
+                review.finish_auto_comment_read(
+                    order,
+                    std::time::SystemTime::now(),
+                    (latest, HashMap::new()),
+                    cx,
+                );
+                assert_eq!(
+                    review.threads()[0].comments.len(),
+                    3 + usize::from(has_review_receipt)
+                );
+                assert_eq!(review.comment_refresh_changes().unwrap().new_comments, 1);
+            })
+        });
+    }
 }
 
 #[gpui::test]
@@ -1368,6 +1422,60 @@ fn open_reply_can_be_saved_when_its_root_is_visible_in_an_unknown_thread(cx: &mu
         assert!(review.comments.writing.compose.is_none());
         assert!(matches!(review.drafts().next(), Some(hunk_review_core::drafts::Draft::Reply { reply_to: 17, body, .. }) if body == "Keep this reply"));
     }));
+}
+
+#[gpui::test]
+fn an_unread_reply_target_shows_a_warning_and_keeps_the_draft_save_available(
+    cx: &mut TestAppContext,
+) {
+    let fixture = Fixture::with_file_comment(true);
+    let page = posted_comment_fixture(&fixture, "ok").replace(
+        r#""id":"file","path":"file.txt""#,
+        r#""id":"file","viewerCanReply":true,"path":"file.txt""#,
+    );
+    fs::write(fixture.temp.0.join("comments.json"), page).unwrap();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "comment-reply-control");
+    set_posted_input(cx, &review, "Keep this reply");
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let mut latest = review.comments.threads.as_deref().unwrap().clone();
+            latest.complete = false;
+            let thread = &mut latest.threads[0];
+            thread.rootless = Rootless::Unknown;
+            thread.truncated = true;
+            thread.comments[0].database_id = Some(18);
+            thread.comments[0].is_reply = true;
+            thread.comments[0].reply_to = Some(17);
+            let order = review
+                .comments
+                .refresh
+                .begin_graphql(cx.background_executor().now());
+            review.install_manual_comment_read(
+                order,
+                std::time::SystemTime::now(),
+                latest,
+                HashMap::new(),
+                cx,
+            );
+            assert!(review.reply_root(&review.threads()[0]).is_none());
+        })
+    });
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("fixed-comment-composer").is_some());
+    assert!(cx.debug_bounds("reply-destination-issue").is_some());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.save_composer(cx);
+            assert!(review.comments.writing.compose.is_none());
+            assert!(matches!(
+                review.drafts().next(),
+                Some(hunk_review_core::drafts::Draft::Reply { reply_to: 17, .. })
+            ));
+        })
+    });
 }
 
 #[gpui::test]

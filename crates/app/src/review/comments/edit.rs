@@ -230,15 +230,17 @@ impl Review {
             .threads
             .as_ref()
             .map_or("", |threads| threads.viewer.as_str());
+        let question = delete_question(comment.author.as_deref(), viewer);
         let thread = thread.id.clone();
         let tab = match &self.state {
             State::Ready(ready) => ready.active_tab(),
             _ => None,
         };
+        self.clear_comment_action_hint();
         self.comments.posted.delete = Some(DeleteConfirmation {
             id,
             thread: thread.clone(),
-            question: delete_question(comment.author.as_deref(), viewer),
+            question,
             cancel: cx.focus_handle().tab_stop(true),
             window: window.window_handle(),
             tab,
@@ -351,10 +353,10 @@ impl Review {
     }
 
     pub(super) fn close_posted_delete(&mut self) {
-        let posted = &mut self.comments.posted;
-        if posted.delete.take().is_some() {
-            posted.restore_delete_focus = true;
-            posted.delete_failure_notice = None;
+        if self.comments.posted.delete.take().is_some() {
+            self.comments.posted.restore_delete_focus = true;
+            self.comments.posted.delete_failure_notice = None;
+            self.clear_comment_action_hint();
         }
         self.comments.posted.focus_delete = false;
     }
@@ -750,6 +752,7 @@ impl Review {
         self.comments.writing.compose = None;
         self.comments.writing.pending_focus = None;
         self.comments.writing.discard = None;
+        self.clear_comment_action_hint();
     }
 
     pub(super) fn reconcile_posted_controls(&mut self, threads: &Threads) {

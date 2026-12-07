@@ -106,8 +106,6 @@ pub struct Thread {
     pub can_reply: bool,
     pub outdated: bool,
     pub truncated: bool,
-    /// Null comment nodes in the returned page.
-    pub unread_comments: usize,
     pub rootless: Rootless,
     /// Root or oldest submitted substitute first, then remaining comments in timestamp order.
     pub comments: Vec<Comment>,
@@ -1105,12 +1103,8 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                     side,
                     end,
                 });
-            let unread_comments = connection
-                .nodes
-                .iter()
-                .filter(|node| node.is_none())
-                .count();
-            if unread_comments > 0 {
+            let has_null_comment = connection.nodes.iter().any(Option::is_none);
+            if has_null_comment {
                 warnings.push(t_args("comments.null_comment", &[("id", &thread.id)]));
             }
             let mut comments: Vec<_> = connection
@@ -1120,7 +1114,7 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 .map(Comment::from)
                 .collect();
             if comments.is_empty() {
-                if unread_comments > 0 {
+                if has_null_comment {
                     unread_thread_comments.insert(thread.id);
                 }
                 return None;
@@ -1130,7 +1124,7 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
             }
             pending_review |= comments.iter().any(|comment| comment.pending);
             let root = comments.iter().position(|comment| !comment.is_reply);
-            let rootless = if unread_comments > 0 {
+            let rootless = if has_null_comment {
                 Rootless::Unknown
             } else if root.is_some() {
                 Rootless::Rooted
@@ -1154,7 +1148,6 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 can_reply: thread.viewer_can_reply.unwrap_or_default(),
                 outdated: thread.is_outdated.unwrap_or_default(),
                 truncated: is_truncated,
-                unread_comments,
                 rootless,
                 comments,
             })
