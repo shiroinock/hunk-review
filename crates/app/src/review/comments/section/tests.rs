@@ -59,6 +59,15 @@ impl Fixture {
     }
 
     fn build(file_only: bool, second_file: bool, second_hunk: bool) -> Self {
+        Self::build_with_pending(file_only, second_file, second_hunk, false)
+    }
+
+    fn build_with_pending(
+        file_only: bool,
+        second_file: bool,
+        second_hunk: bool,
+        include_pending: bool,
+    ) -> Self {
         let temp = TempDir::new();
         let root = &temp.0;
         git(root, &["init", "-b", "main"]);
@@ -90,14 +99,33 @@ impl Fixture {
 
         let node = |id, oid: Option<&str>, resolved, replies: bool| {
             let commit = oid.map_or("null".to_owned(), |oid| format!(r#"{{"oid":"{oid}"}}"#));
-            let reply = if replies {
+            let reply = if include_pending && id == "visible" {
+                r#",{"id":"pending-reply","state":"PENDING","author":{"login":"viewer"},"body":"Pending reply","createdAt":"2026-12-04T00:05:00Z","originalCommit":null,"diffHunk":"","replyTo":{"fullDatabaseId":"1"}}"#
+            } else if replies {
                 r#",{"databaseId":2,"author":{"login":"bob"},"body":"I checked","createdAt":"2026-12-04T00:05:00Z","originalCommit":null,"diffHunk":"","replyTo":{"databaseId":1}}"#
             } else {
                 ""
             };
-            format!(
+            let node = format!(
                 r#"{{"id":"{id}","path":"file.txt","diffSide":"RIGHT","startDiffSide":"RIGHT","originalLine":2,"originalStartLine":1,"isResolved":{resolved},"viewerCanResolve":true,"viewerCanUnresolve":true,"subjectType":"LINE","comments":{{"pageInfo":{{"hasNextPage":false}},"nodes":[{{"databaseId":1,"author":null,"body":"First line\nSecond line","createdAt":"2026-12-04T00:00:00Z","originalCommit":{commit},"diffHunk":"@@ -2 +2 @@\n-old\n+anchor","replyTo":null}}{reply}]}}}}"#
-            )
+            );
+            if include_pending && id == "buried" {
+                node.replace(
+                    r#""viewerCanResolve":true"#,
+                    r#""viewerCanResolve":true,"viewerCanReply":true,"isOutdated":true"#,
+                )
+                .replace(
+                    r#""databaseId":1,"author":null"#,
+                    r#""fullDatabaseId":"1","state":"PENDING","author":{"login":"viewer"}"#,
+                )
+                .replace(r#""replyTo":null}"#, r#""replyTo":null},null"#)
+                .replace(
+                    r#""originalCommit":null"#,
+                    &format!(r#""originalCommit":{commit}"#),
+                )
+            } else {
+                node
+            }
         };
         let nodes = if file_only {
             node("file", Some(&head), false, false)
@@ -1997,6 +2025,129 @@ fn comments_timeline_threads_and_sections(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn resolved_threads_can_be_shown_opened_and_hidden_from_the_list(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("comment-thread-1").is_none());
+    click(cx, &review, "comments-resolved-hidden");
+    let unresolved = cx.debug_bounds("comment-thread-3").unwrap();
+    let resolved = cx.debug_bounds("comment-thread-1").unwrap();
+    assert!(resolved.center().y > unresolved.center().y);
+    click(cx, &review, "comments-resolved-hidden");
+    assert!(cx.debug_bounds("comment-thread-1").is_none());
+    click(cx, &review, "comments-resolved-hidden");
+    click(cx, &review, "comment-thread-1");
+    assert!(cx.debug_bounds("comment-expand-kept").is_some());
+}
+
+#[gpui::test]
+fn resolved_list_closes_when_the_last_resolved_thread_is_reopened(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comments-resolved-hidden");
+    assert!(cx.debug_bounds("comment-thread-1").is_some());
+
+    for resolved in [false, true] {
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                let mut threads = (**review.comments.threads.as_ref().unwrap()).clone();
+                threads.threads[1].resolved = resolved;
+                review.update_comment_threads(threads, cx);
+                cx.notify();
+            });
+        });
+        wait_for_review(cx, &review);
+        assert_eq!(
+            cx.debug_bounds("comments-resolved-hidden").is_some(),
+            resolved
+        );
+        assert_eq!(cx.debug_bounds("comment-thread-1").is_some(), !resolved);
+    }
+}
+
+#[gpui::test]
+fn pending_roots_and_replies_are_drawn_without_counting_them(cx: &mut TestAppContext) {
+    let fixture = Fixture::build_with_pending(false, false, false, true);
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    assert!(cx.debug_bounds("timeline-comment-0").is_some());
+    assert!(cx.debug_bounds("comment-thread-0").is_some());
+    for selector in [
+        "timeline-comment-pending-0",
+        "timeline-comment-outdated-0",
+        "comment-pending-0",
+        "comment-outdated-0",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    assert!(cx.debug_bounds("comment-buried-0").is_none());
+    assert!(cx.debug_bounds("comment-replies-0").is_none());
+    assert!(cx.debug_bounds("comment-replies-3").is_none());
+    assert!(cx.debug_bounds("review-send-notice").is_some());
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            let threads = review.comments.threads.as_ref().unwrap();
+            assert!(threads.pending_review);
+            let thread = &threads.threads[0];
+            assert_eq!(thread.rootless, Rootless::Unknown);
+            assert!(!thread.comments[0].pending);
+            assert!(thread.comments[1].pending);
+            assert!(thread.root_pending());
+            assert_eq!(super::super::timeline_comment_preview(thread), "First line");
+            assert!(threads.threads[3].comments[1].pending);
+            assert!(!review.send_available());
+            assert!(!review.buried_in_file(cx).unwrap_or_default().contains(&0));
+            assert!(!review.comment_targets(cx).threads[0].buried);
+            let placement = &review.comments.placed.as_ref().unwrap().placement;
+            assert_eq!(placement.threads.len(), threads.threads.len());
+            assert_eq!((placement.unresolved, placement.resolved), (2, 1));
+            assert!(review.comment_progress_label().unwrap().starts_with("1/3"));
+            assert!(
+                review
+                    .timeline_comment_count(&placement.threads[0].row, cx)
+                    .is_none()
+            );
+        });
+    });
+    click(cx, &review, "comment-thread-0");
+    assert!(cx.debug_bounds("thread-panel-comment-pending-1").is_some());
+    assert!(cx.debug_bounds("comment-resolve-buried").is_none());
+    assert!(cx.debug_bounds("comment-reply-control").is_none());
+    assert!(cx.debug_bounds("comment-message-0").is_some());
+}
+
+#[test]
+fn timeline_preview_uses_the_root_and_replaces_a_hidden_body() {
+    let root = Comment {
+        body: "Private first line\nPrivate second line".into(),
+        author: Some("GHOST".into()),
+        minimized_reason: Some("LOW_QUALITY".into()),
+        ..Comment::default()
+    };
+    let mut thread = Thread {
+        comments: vec![root],
+        ..Thread::default()
+    };
+    assert_eq!(
+        super::super::timeline_comment_preview(&thread),
+        "Private first line"
+    );
+    thread.comments[0].minimized = true;
+    assert_eq!(
+        super::super::timeline_comment_preview(&thread),
+        t_args(
+            "comments.hidden_with_reason",
+            &[
+                ("reason", &t("comments.hidden_reason.low_quality")),
+                ("login", &t("comments.ghost"))
+            ],
+        )
+    );
+}
+
+#[gpui::test]
 fn failed_comment_read_leaves_diff_and_version_navigation_available(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     fs::remove_file(fixture.temp.0.join("comments.json")).unwrap();
@@ -3044,7 +3195,7 @@ fn comment_badges_and_hidden_toggle_follow_the_thread_on_both_surfaces(cx: &mut 
         });
         wait_for_review(cx, &review);
         let collapsed_height = cx.debug_bounds(panel).unwrap().size.height;
-        assert!(cx.debug_bounds("comment-outdated").is_some());
+        assert!(cx.debug_bounds("thread-panel-comment-outdated-0").is_some());
         assert!(cx.debug_bounds("comment-detail-0").is_none());
         assert!(cx.debug_bounds("comment-edited-0").is_none());
         assert!(cx.debug_bounds("comment-reply-control").is_some());
@@ -3073,7 +3224,7 @@ fn comment_badges_and_hidden_toggle_follow_the_thread_on_both_surfaces(cx: &mut 
                 });
             });
             wait_for_review(cx, &review);
-            assert!(cx.debug_bounds("comment-outdated").is_none());
+            assert!(cx.debug_bounds("thread-panel-comment-outdated-0").is_none());
             assert!(cx.debug_bounds("comment-detail-0").is_some());
             assert!(cx.debug_bounds("comment-edited-0").is_none());
             assert!(cx.debug_bounds("comment-hidden-toggle-0").is_none());
@@ -3163,6 +3314,7 @@ fn hidden_comment_labels_localize_known_reasons_and_preserve_unknown_ones() {
         ("Off-Topic", "comments.hidden_reason.off_topic"),
         ("OUTDATED", "comments.hidden_reason.outdated"),
         ("Duplicate", "comments.hidden_reason.duplicate"),
+        ("LOW_QUALITY", "comments.hidden_reason.low_quality"),
         ("RESOLVED", "comments.hidden_reason.resolved"),
     ] {
         assert_eq!(minimized_reason(wire), t(key));

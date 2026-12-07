@@ -55,6 +55,7 @@ pub(super) struct ReviewComments {
     panel_heights: RefCell<blocks::PanelHeightCache>,
     panel_typography: Option<blocks::PanelTypography>,
     expanded_resolved: HashSet<String>,
+    show_resolved_list: bool,
     resolving: HashMap<String, (u64, Task<()>)>,
     resolve_failed: Option<&'static str>,
     resolve_read_pending: bool,
@@ -111,12 +112,12 @@ struct Reveal {
     placement_generation: Option<u64>,
 }
 
-fn author(thread: &Thread) -> &str {
-    thread
-        .comments
-        .first()
-        .and_then(|comment| comment.author.as_deref())
-        .unwrap_or_else(|| t("comments.ghost"))
+fn timeline_comment_preview(thread: &Thread) -> String {
+    match thread.root() {
+        Some(comment) if comment.minimized => section::hidden_label(comment),
+        Some(comment) => comment.body.lines().next().unwrap_or_default().to_owned(),
+        None => String::new(),
+    }
 }
 
 fn comment_location_label(anchor: Option<&CommentAnchor>) -> String {
@@ -171,7 +172,7 @@ fn fetch_review_comments(
     opened: &Opened,
     session: &Session,
 ) -> anyhow::Result<(Threads, HashMap<String, bool>)> {
-    let threads = sink.threads(&opened.pr)?;
+    let threads = sink.threads_with_pending(&opened.pr)?;
     let url = opened.pr.https_url();
     let review = opened.interdiff(session, &url);
     opened.with_attempted(|attempted| comments::retain_commits(&threads, &review, attempted));
@@ -376,6 +377,9 @@ impl Review {
                 .iter()
                 .any(|thread| thread.resolved && &thread.id == id)
         });
+        if threads.resolution_counts().0 == 0 {
+            self.comments.show_resolved_list = false;
+        }
         self.refresh_comment_view(&threads, cx);
         self.comments
             .panel_heights
@@ -392,16 +396,18 @@ impl Review {
     }
 
     fn update_placement_resolution_counts(&mut self) {
-        let total = self.threads().len();
-        let resolved = self
-            .threads()
-            .iter()
-            .filter(|thread| thread.resolved)
-            .count();
+        let (resolved, unresolved) = self.comment_resolution_counts();
         if let Some(placed) = &mut self.comments.placed {
             placed.placement.resolved = resolved;
-            placed.placement.unresolved = total - resolved;
+            placed.placement.unresolved = unresolved;
         }
+    }
+
+    fn comment_resolution_counts(&self) -> (usize, usize) {
+        self.comments
+            .threads
+            .as_deref()
+            .map_or((0, 0), Threads::resolution_counts)
     }
 
     pub(super) fn comment_version_available(&self, sha: &str) -> Option<bool> {
@@ -602,13 +608,6 @@ impl Review {
             .map_or(&[], |threads| &threads.threads)
     }
 
-    fn unresolved_threads(&self) -> impl Iterator<Item = (usize, &Thread)> {
-        self.threads()
-            .iter()
-            .enumerate()
-            .filter(|(_, thread)| !thread.resolved)
-    }
-
     #[cfg(any(feature = "capture", test))]
     pub(crate) fn capture_comments_settled(&self) -> bool {
         self.comments.read_task.is_none()
@@ -642,7 +641,10 @@ impl Review {
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
         let (thread, _) = self
-            .unresolved_threads()
+            .threads()
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| !thread.resolved && !thread.root_pending())
             .nth(index)
             .ok_or_else(|| t_args("capture.missing_thread", &[("thread", &index)]))?;
         if self.comments.placed.is_none() && self.timeline.is_some() {
@@ -785,7 +787,7 @@ impl Review {
         let historical = historical.and_then(resolve);
         CommentTarget {
             destination: normal.or(historical),
-            buried: normal.is_none(),
+            buried: normal.is_none() && !thread.root_pending(),
         }
     }
 
@@ -1144,12 +1146,8 @@ impl Review {
     }
 
     fn comment_progress_label(&self) -> Option<String> {
-        let total = self.threads().len();
-        let resolved = self
-            .threads()
-            .iter()
-            .filter(|thread| thread.resolved)
-            .count();
+        let (resolved, unresolved) = self.comment_resolution_counts();
+        let total = resolved + unresolved;
         (total > 0).then(|| {
             t_plural(
                 "comments.progress",
@@ -1173,7 +1171,10 @@ impl Review {
         row: &TimelineRow,
         cx: &Context<Self>,
     ) -> Option<gpui::Div> {
-        let count = self.timeline_indices(row).count();
+        let count = self
+            .timeline_indices(row)
+            .filter(|&index| !self.threads()[index].root_pending())
+            .count();
         (count > 0).then(|| {
             div()
                 .flex_none()
@@ -1210,12 +1211,14 @@ impl Review {
             .map(|index| {
                 let thread = &self.threads()[index];
                 let buried = self.comment_targets(cx).threads[index].buried;
-                let first_line = thread
+                let root = thread.root();
+                let pending = thread.root_pending();
+                let replies = thread
                     .comments
-                    .first()
-                    .and_then(|comment| comment.body.lines().next())
-                    .unwrap_or_default();
-                let replies = thread.comments.len().saturating_sub(1);
+                    .iter()
+                    .skip(1)
+                    .filter(|reply| !reply.pending)
+                    .count();
                 let bubble = self
                     .thread_button("timeline-comment", index, self.timeline.is_some(), cx)
                     .px(px(space::S2))
@@ -1224,15 +1227,25 @@ impl Review {
                     .border_color(hsla(if buried { p.muted } else { p.border }))
                     .bg(hsla(if buried { p.surface_sunken } else { p.bg }))
                     .when(buried, |bubble| bubble.border_dashed())
-                    .when(thread.resolved, |bubble| bubble.opacity(0.65))
+                    .when(thread.resolved || pending, |bubble| bubble.opacity(0.65))
                     .child(
                         div()
                             .flex_none()
                             .max_w(px(80.0))
                             .truncate()
                             .font_weight(gpui::FontWeight::BOLD)
-                            .child(author(thread).to_owned()),
+                            .child(section::comment_author(root).to_owned()),
                     )
+                    .when(thread.outdated, |bubble| {
+                        bubble.child(section::outdated_badge(format!(
+                            "timeline-comment-outdated-{index}"
+                        )))
+                    })
+                    .when(pending, |bubble| {
+                        bubble.child(section::pending_badge(format!(
+                            "timeline-comment-pending-{index}"
+                        )))
+                    })
                     .children(buried.then(|| {
                         div()
                             .flex_none()
@@ -1244,9 +1257,9 @@ impl Review {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(first_line.to_owned()),
+                            .child(timeline_comment_preview(thread)),
                     )
-                    .children((replies > 0).then(|| {
+                    .children((!pending && replies > 0).then(|| {
                         div()
                             .id(("comment-replies", index))
                             .debug_selector(move || format!("comment-replies-{index}"))
@@ -1323,9 +1336,16 @@ impl Review {
         if threads.is_empty() && drafts.is_empty() {
             return None;
         }
-        let resolved = threads.iter().filter(|thread| thread.resolved).count();
-        let unresolved = threads.len() - resolved;
-        let p = cx.palette();
+        let (resolved, unresolved) = self.comment_resolution_counts();
+        let pending = threads.len() - resolved - unresolved;
+        let mut title = t_plural("comments.threads", unresolved as u64, &[]);
+        if pending > 0 {
+            title.push_str(&t_args("comments.pending_count", &[("count", &pending)]));
+        }
+        let p = *cx.palette();
+        let show_resolved = self.comments.show_resolved_list;
+        let entries = threads.iter().enumerate();
+        let resolved_entry = |entry: &(usize, &Thread)| entry.1.resolved && !entry.1.root_pending();
         Some(
             div()
                 .id("comment-threads")
@@ -1335,50 +1355,97 @@ impl Review {
                         .px(px(space::S4))
                         .py(px(space::S1))
                         .text_color(hsla(p.muted))
-                        .child(t_plural("comments.threads", unresolved as u64, &[])),
+                        .child(title),
                 )
-                .children(self.unresolved_threads().map(|(index, thread)| {
-                    let location = comment_location_label(thread.anchor.as_ref());
-                    let buried = self
-                        .comment_targets(cx)
-                        .threads
-                        .get(index)
-                        .is_some_and(|location| location.buried);
-                    self.thread_button(
-                        "comment-thread",
-                        index,
-                        self.target(index, cx).is_some() || self.timeline.is_some(),
-                        cx,
-                    )
-                    .px(px(space::S4))
-                    .py(px(space::S1))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .child(thread.path.clone()),
-                    )
-                    .child(div().flex_none().child(location))
-                    .child(div().flex_none().child(author(thread).to_owned()))
-                    .children(buried.then(|| {
-                        div()
-                            .id(("comment-buried", index))
-                            .debug_selector(move || format!("comment-buried-{index}"))
-                            .child(Badge::new(t("comments.buried")))
-                    }))
-                }))
+                .children(
+                    entries
+                        .clone()
+                        .filter(|entry| !resolved_entry(entry))
+                        .map(|(index, thread)| self.thread_list_entry(index, thread, cx)),
+                )
                 .children((resolved > 0).then(|| {
                     div()
                         .id("comments-resolved-hidden")
                         .debug_selector(|| "comments-resolved-hidden".into())
+                        .role(gpui::Role::Button)
+                        .cursor_pointer()
                         .px(px(space::S4))
                         .py(px(space::S1))
                         .text_color(hsla(p.muted))
-                        .child(t_args("comments.resolved_hidden", &[("count", &resolved)]))
+                        .hover(move |row| row.bg(hsla(p.frame_hover)))
+                        .child(t_args(
+                            if show_resolved {
+                                "comments.resolved_shown"
+                            } else {
+                                "comments.resolved_hidden"
+                            },
+                            &[("count", &resolved)],
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.comments.show_resolved_list = !this.comments.show_resolved_list;
+                            cx.notify();
+                        }))
                 }))
+                .children(
+                    entries
+                        .filter(resolved_entry)
+                        .filter(|_| show_resolved)
+                        .map(|(index, thread)| self.thread_list_entry(index, thread, cx)),
+                )
                 .children(drafts)
                 .into_any_element(),
         )
+    }
+
+    fn thread_list_entry(
+        &self,
+        index: usize,
+        thread: &Thread,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let root = thread.root();
+        let location = comment_location_label(thread.anchor.as_ref());
+        let buried = self
+            .comment_targets(cx)
+            .threads
+            .get(index)
+            .is_some_and(|location| location.buried);
+        self.thread_button(
+            "comment-thread",
+            index,
+            self.target(index, cx).is_some() || self.timeline.is_some(),
+            cx,
+        )
+        .px(px(space::S4))
+        .py(px(space::S1))
+        .when(thread.resolved || thread.root_pending(), |row| {
+            row.opacity(0.65)
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(thread.path.clone()),
+        )
+        .child(div().flex_none().child(location))
+        .child(div().min_w_0().truncate().child(
+            root.filter(|comment| comment.minimized).map_or_else(
+                || section::comment_author(root).to_owned(),
+                section::hidden_label,
+            ),
+        ))
+        .when(thread.outdated, |row| {
+            row.child(section::outdated_badge(format!("comment-outdated-{index}")))
+        })
+        .when(thread.root_pending(), |row| {
+            row.child(section::pending_badge(format!("comment-pending-{index}")))
+        })
+        .children(buried.then(|| {
+            div()
+                .id(("comment-buried", index))
+                .debug_selector(move || format!("comment-buried-{index}"))
+                .child(Badge::new(t("comments.buried")))
+        }))
     }
 }

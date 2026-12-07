@@ -33,7 +33,7 @@ use crate::jump::BannerSpec;
 use super::super::versions::short_sha;
 use super::super::{DiffBlocks, DiffMode, DiffView, Review, Session, State, file_diff};
 use super::blocks::{PANEL_MAX_HEIGHT, ThreadControls, thread_reveal_top};
-use super::{author, warn_comments};
+use super::warn_comments;
 
 #[cfg(test)]
 mod tests;
@@ -1144,10 +1144,9 @@ fn other_thread_panel_keys(threads: &[Thread], toggled: &str) -> Vec<Thread> {
         .collect()
 }
 
-fn comment_author(comment: &Comment) -> &str {
+pub(super) fn comment_author(comment: Option<&Comment>) -> &str {
     comment
-        .author
-        .as_deref()
+        .and_then(|comment| comment.author.as_deref())
         .filter(|login| !login.eq_ignore_ascii_case("ghost"))
         .unwrap_or_else(|| t("comments.ghost"))
 }
@@ -1159,13 +1158,14 @@ fn minimized_reason(reason: &str) -> &str {
         "off-topic" => t("comments.hidden_reason.off_topic"),
         "outdated" => t("comments.hidden_reason.outdated"),
         "duplicate" => t("comments.hidden_reason.duplicate"),
+        "low-quality" => t("comments.hidden_reason.low_quality"),
         "resolved" => t("comments.hidden_reason.resolved"),
         _ => reason,
     }
 }
 
-fn hidden_label(comment: &Comment) -> String {
-    let login = comment_author(comment);
+pub(super) fn hidden_label(comment: &Comment) -> String {
+    let login = comment_author(Some(comment));
     if let Some(reason) = comment.minimized_reason.as_deref() {
         t_args(
             "comments.hidden_with_reason",
@@ -1176,12 +1176,22 @@ fn hidden_label(comment: &Comment) -> String {
     }
 }
 
-fn outdated_badge() -> impl IntoElement {
+pub(super) fn outdated_badge(selector: impl Into<gpui::SharedString>) -> impl IntoElement {
+    let selector = selector.into();
     div()
-        .id("comment-outdated")
-        .debug_selector(|| "comment-outdated".into())
+        .id(selector.clone())
+        .debug_selector(move || selector.to_string())
         .flex_none()
         .child(Badge::new(t("comments.outdated")))
+}
+
+pub(super) fn pending_badge(selector: impl Into<gpui::SharedString>) -> impl IntoElement {
+    let selector = selector.into();
+    div()
+        .id(selector.clone())
+        .debug_selector(move || selector.to_string())
+        .flex_none()
+        .child(Badge::new(t("comments.pending_badge")))
 }
 
 fn thread_panel_element(
@@ -1228,13 +1238,21 @@ fn thread_panel_element(
             )
     };
     if controls.collapsed {
-        let label = format!("{} · {}", t("comments.resolved"), author(thread));
+        let root = thread.root();
+        let label = format!("{} · {}", t("comments.resolved"), comment_author(root));
         return panel
             .flex()
             .items_center()
             .gap(px(space::S2))
             .child(toggle("expand", label.into()))
-            .when(thread.outdated, |panel| panel.child(outdated_badge()))
+            .when(thread.outdated, |panel| {
+                panel.child(outdated_badge("thread-panel-comment-outdated-0"))
+            })
+            .when(thread.root_pending(), |panel| {
+                panel
+                    .opacity(0.65)
+                    .child(pending_badge("thread-panel-comment-pending-0"))
+            })
             .into_any_element();
     }
     let action = thread.can_toggle_resolution().then(|| {
@@ -1257,6 +1275,7 @@ fn thread_panel_element(
             })
     });
     let reply = (thread.can_reply
+        && !thread.root_pending()
         && super::write::reply_drafts_enabled(review.entity_id(), cx)
         && super::write::thread_root(thread).is_some())
     .then(|| {
@@ -1306,6 +1325,7 @@ fn thread_panel_element(
         let mut entry = div()
             .id(("comment-message", index))
             .debug_selector(move || format!("comment-message-{index}"))
+            .when(comment.pending, |entry| entry.opacity(0.65))
             .flex_none()
             .flex()
             .flex_col()
@@ -1358,7 +1378,14 @@ fn thread_panel_element(
                             .child(hidden_label(comment)),
                     )
                     .when(index == 0 && thread.outdated, |row| {
-                        row.child(outdated_badge())
+                        row.child(outdated_badge(format!(
+                            "thread-panel-comment-outdated-{index}"
+                        )))
+                    })
+                    .when(comment.pending, |row| {
+                        row.child(pending_badge(format!(
+                            "thread-panel-comment-pending-{index}"
+                        )))
                     })
                     .child(
                         div()
@@ -1382,7 +1409,7 @@ fn thread_panel_element(
                             .flex()
                             .items_center()
                             .gap(px(space::S2))
-                            .child(comment_author(comment).to_owned())
+                            .child(comment_author(Some(comment)).to_owned())
                             .child(
                                 div()
                                     .text_color(hsla(p.muted))
@@ -1398,7 +1425,14 @@ fn thread_panel_element(
                                 )
                             })
                             .when(index == 0 && thread.outdated && !comment.minimized, |row| {
-                                row.child(outdated_badge())
+                                row.child(outdated_badge(format!(
+                                    "thread-panel-comment-outdated-{index}"
+                                )))
+                            })
+                            .when(comment.pending && !comment.minimized, |row| {
+                                row.child(pending_badge(format!(
+                                    "thread-panel-comment-pending-{index}"
+                                )))
                             }),
                     )
                     .child(MarkdownText::new(&comment.body)),

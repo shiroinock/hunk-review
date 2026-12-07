@@ -97,7 +97,24 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// The root if visible, or the first display comment as a substitute.
+    pub fn root(&self) -> Option<&Comment> {
+        if self.rootless == Rootless::Unknown
+            && let Some(root) = self.comments.iter().find(|comment| !comment.is_reply)
+        {
+            return Some(root);
+        }
+        self.comments.first()
+    }
+
+    pub fn root_pending(&self) -> bool {
+        self.root().is_some_and(|comment| comment.pending)
+    }
+
     pub fn can_toggle_resolution(&self) -> bool {
+        if self.root_pending() {
+            return false;
+        }
         if self.resolved {
             self.can_unresolve
         } else {
@@ -120,6 +137,21 @@ pub struct Threads {
     pub pending_review: bool,
     pub complete: bool,
     pub threads: Vec<Thread>,
+}
+
+impl Threads {
+    /// Counts of resolved and unresolved submitted threads, in that order.
+    pub fn resolution_counts(&self) -> (usize, usize) {
+        self.threads
+            .iter()
+            .filter(|thread| !thread.root_pending())
+            .fold((0, 0), |(resolved, unresolved), thread| {
+                (
+                    resolved + usize::from(thread.resolved),
+                    unresolved + usize::from(!thread.resolved),
+                )
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,12 +260,7 @@ pub trait ReviewSink {
     fn threads(&self, pr: &PrRef) -> Result<Threads> {
         let mut threads = self.threads_with_pending(pr)?;
         threads.threads.retain_mut(|thread| {
-            let root = if thread.rootless == Rootless::Unknown {
-                thread.comments.iter().find(|comment| !comment.is_reply)
-            } else {
-                thread.comments.first()
-            };
-            if root.is_some_and(|comment| comment.pending) {
+            if thread.root_pending() {
                 return false;
             }
             thread.comments.retain(|comment| !comment.pending);
@@ -965,9 +992,6 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 return None;
             };
             let is_truncated = connection.page_info.has_next_page;
-            if is_truncated {
-                truncated.push(thread.id.clone());
-            }
             let anchor = thread
                 .original_line
                 .filter(|end| *end > 0 && thread.subject_type == SubjectType::Line)
@@ -991,6 +1015,12 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 .flatten()
                 .map(Comment::from)
                 .collect();
+            if comments.is_empty() {
+                return None;
+            }
+            if is_truncated {
+                truncated.push(thread.id.clone());
+            }
             pending_review |= comments.iter().any(|comment| comment.pending);
             let root = comments.iter().position(|comment| !comment.is_reply);
             let rootless = if has_null_comment {
@@ -1414,15 +1444,11 @@ pub fn place_with_anchors(
             anchor
         })
         .collect();
-    let resolved = threads
-        .threads
-        .iter()
-        .filter(|thread| thread.resolved)
-        .count();
+    let (resolved, unresolved) = threads.resolution_counts();
     Ok((
         Placement {
             threads: placed,
-            unresolved: threads.threads.len() - resolved,
+            unresolved,
             resolved,
         },
         AnchorBlobs(anchors),

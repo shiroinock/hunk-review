@@ -272,11 +272,60 @@ fn gh_legacy_read_drops_empty_threads_even_when_the_root_is_unknown() {
     let unfiltered = fake.sink().threads_with_pending(&pr()).unwrap();
     assert_eq!(unfiltered.threads[0].rootless, Rootless::Unknown);
     assert!(unfiltered.threads[0].comments[0].pending);
-    assert_eq!(unfiltered.threads.len(), 2);
+    assert_eq!(unfiltered.threads.len(), 1);
+    assert!(unfiltered.threads[0].root_pending());
+    assert_eq!(unfiltered.resolution_counts(), (0, 0));
     let filtered = fake.sink().threads(&pr()).unwrap();
     assert!(filtered.pending_review);
     assert!(!filtered.complete);
     assert!(filtered.threads.is_empty());
+}
+
+#[test]
+fn gh_unknown_root_uses_the_pending_non_reply_even_behind_a_submitted_reply() {
+    let fake = FakeGh::new();
+    let mut root = wire_comment(HEAD, 1, Value::Null, Value::Null);
+    root["state"] = json!("PENDING");
+    let reply = wire_comment(HEAD, 2, Value::Null, json!({"fullDatabaseId":"1"}));
+    let thread = wire_thread("UNKNOWN", "LINE", json!(1), &[root, Value::Null, reply]);
+    let data = response(&[thread], None);
+    fake.response(1, 0, data.clone(), "");
+    fake.response(2, 0, data, "");
+
+    let unfiltered = fake.sink().threads_with_pending(&pr()).unwrap();
+    let thread = &unfiltered.threads[0];
+    assert_eq!(thread.rootless, Rootless::Unknown);
+    assert!(thread.comments[0].is_reply && !thread.comments[0].pending);
+    assert_eq!(thread.root().unwrap().id, "node-1");
+    assert!(thread.root_pending());
+    assert!(fake.sink().threads(&pr()).unwrap().threads.is_empty());
+}
+
+#[test]
+fn gh_read_with_pending_omits_empty_and_unreadable_threads_on_all_pages() {
+    let fake = FakeGh::new();
+    let mut empty = wire_thread("EMPTY", "LINE", json!(1), &[]);
+    let mut unreadable = wire_thread("UNREADABLE", "LINE", json!(1), &[Value::Null]);
+    let root = wire_comment(HEAD, 1, Value::Null, Value::Null);
+    let mut valid = wire_thread("VALID", "LINE", json!(1), &[root]);
+    for thread in [&mut empty, &mut unreadable, &mut valid] {
+        thread["comments"]["pageInfo"]["hasNextPage"] = json!(true);
+    }
+    let first_page = response(&[empty], Some("next"));
+    let second_page = response(&[unreadable, valid], None);
+    let first = parse_page(first_page.to_string().as_bytes()).unwrap();
+    assert!(first.truncated.is_empty());
+    assert!(first.threads.complete);
+    let second = parse_page(second_page.to_string().as_bytes()).unwrap();
+    assert_eq!(second.truncated, ["VALID"]);
+    assert!(!second.threads.complete);
+    fake.response(1, 0, first_page, "");
+    fake.response(2, 0, second_page, "");
+
+    let result = fake.sink().threads_with_pending(&pr()).unwrap();
+    assert!(!result.complete);
+    assert_eq!(result.threads.len(), 1);
+    assert_eq!(result.threads[0].id, "VALID");
 }
 
 #[test]
@@ -2314,6 +2363,30 @@ fn threads(threads: Vec<Thread>) -> Threads {
         complete: true,
         threads,
     }
+}
+
+#[test]
+fn placement_keeps_pending_root_indices_but_excludes_them_from_counts() {
+    let fixture = Fixture::new();
+    let submitted = thread(&fixture.head, Side::Right);
+    let mut pending = submitted.clone();
+    pending.comments[0].pending = true;
+    pending.can_resolve = true;
+    assert!(!pending.can_toggle_resolution());
+    let mut resolved = submitted.clone();
+    resolved.resolved = true;
+    let threads = threads(vec![pending, submitted, resolved]);
+    let placed = place(
+        &threads,
+        &fixture.timeline(&fixture.head),
+        &fixture.review(&fixture.head),
+        &fixture.base,
+        &[(&fixture.head, b"file.txt")],
+    )
+    .unwrap();
+    assert_eq!(placed.threads.len(), 3);
+    assert_eq!(placed.threads[0].columns, [true]);
+    assert_eq!((placed.unresolved, placed.resolved), (1, 1));
 }
 
 #[test]
