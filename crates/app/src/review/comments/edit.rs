@@ -63,7 +63,7 @@ struct DeleteConfirmation {
     error: Option<String>,
 }
 
-enum Mutation {
+pub(super) enum Mutation {
     Edit { id: u64, body: String },
     Delete { id: u64, thread: String },
 }
@@ -290,7 +290,7 @@ impl Review {
         self.write_changed(cx);
     }
 
-    fn finish_posted_mutation(
+    pub(super) fn finish_posted_mutation(
         &mut self,
         mutation: Mutation,
         result: Result<(), SendError>,

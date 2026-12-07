@@ -980,6 +980,16 @@ fn posted_read_held_by_editor_does_not_age_drafts_and_retries_on_close(cx: &mut 
                 .is_some()
         );
     });
+    cx.update(|_, cx| {
+        review.update(cx, |review, cx| {
+            review.submit_review(cx);
+            assert_eq!(
+                review.comments.writing.hint,
+                Some("comments.send_after_posted_control")
+            );
+            assert!(review.comments.writing.send_task.is_none());
+        })
+    });
 
     cx.simulate_keystrokes("escape");
     wait_for_review(cx, &review);
@@ -991,24 +1001,28 @@ fn posted_read_held_by_editor_does_not_age_drafts_and_retries_on_close(cx: &mut 
     });
 }
 
+fn posted_fixture_with_deletable_reply(fixture: &Fixture) {
+    let page = posted_comment_fixture(fixture, "ok").replace(
+        r#""replyTo":null}]"#,
+        r#""replyTo":null},{"id":"second","fullDatabaseId":"18","viewerCanDelete":true,"author":{"login":"viewer"},"body":"Another comment","createdAt":"2026-12-04T00:01:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"17"}}]"#,
+    );
+    let root = &fixture.temp.0;
+    fs::write(root.join("comments.json"), page).unwrap();
+    let gh = root.join("bin/gh");
+    let script = fs::read_to_string(&gh)
+        .unwrap()
+        .replace("pulls/comments/17", "pulls/comments/18");
+    fs::write(&gh, script).unwrap();
+}
+
 #[gpui::test]
 fn discard_keeps_text_and_the_pending_transition_while_a_delete_is_sending(
     cx: &mut TestAppContext,
 ) {
     for transition in ["reload", "version", "send"] {
         let fixture = Fixture::with_file_comment(true);
-        let page = posted_comment_fixture(&fixture, "ok").replace(
-            r#""replyTo":null}]"#,
-            r#""replyTo":null},{"id":"second","fullDatabaseId":"18","viewerCanDelete":true,"author":{"login":"viewer"},"body":"Another comment","createdAt":"2026-12-04T00:01:00Z","diffHunk":"","replyTo":{"fullDatabaseId":"17"}}]"#,
-        );
-        let root = &fixture.temp.0;
-        fs::write(root.join("comments.json"), page).unwrap();
-        let gh = root.join("bin/gh");
-        let script = fs::read_to_string(&gh)
-            .unwrap()
-            .replace("pulls/comments/17", "pulls/comments/18");
-        fs::write(&gh, script).unwrap();
-        fs::write(root.join("fail-read"), "").unwrap();
+        posted_fixture_with_deletable_reply(&fixture);
+        fs::write(fixture.temp.0.join("fail-read"), "").unwrap();
         let (review, cx) = writing_window(cx, &fixture);
         wait_for_review(cx, &review);
         click(cx, &review, "comment-thread-0");
@@ -1049,6 +1063,82 @@ fn discard_keeps_text_and_the_pending_transition_while_a_delete_is_sending(
             wait_for_review(cx, &review);
         }
     }
+}
+
+#[gpui::test]
+fn posted_verification_allows_window_close_and_protects_unsaved_edit_text(cx: &mut TestAppContext) {
+    use super::super::edit::Mutation;
+    use hunk_review_core::comments::SendError;
+
+    for edit in [false, true] {
+        let fixture = Fixture::with_file_comment(true);
+        posted_comment_fixture(&fixture, "unknown");
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        click(cx, &review, "comment-thread-0");
+        let mutation = if edit {
+            click(cx, &review, "posted-edit-17");
+            set_posted_input(cx, &review, "unsaved text");
+            Mutation::Edit {
+                id: 17,
+                body: "unsaved text".into(),
+            }
+        } else {
+            click(cx, &review, "posted-delete-17");
+            Mutation::Delete {
+                id: 17,
+                thread: "file".into(),
+            }
+        };
+        cx.update(|window, cx| {
+            review.update(cx, |review, cx| {
+                review.finish_posted_mutation(
+                    mutation,
+                    Err(SendError::Unknown {
+                        message: "lost response".into(),
+                    }),
+                    cx,
+                );
+                assert!(review.comments.posted.verifying());
+                assert!(review.comments.read_task.is_some());
+                assert!(!review.comments.posted.sending());
+                assert_eq!(review.write_close(cx), !edit);
+                if edit {
+                    assert!(review.comments.writing.discard.is_some());
+                    let compose = review.comments.writing.compose.as_ref().unwrap();
+                    assert_eq!(compose.input.read(cx).text(), "unsaved text");
+                    review.discard_changes(window, cx);
+                    assert!(review.comments.writing.compose.is_none());
+                    assert!(review.comments.writing.discard.is_none());
+                }
+            })
+        });
+    }
+}
+
+#[gpui::test]
+fn escape_from_posted_editor_leaves_another_delete_confirmation_open(cx: &mut TestAppContext) {
+    let fixture = Fixture::with_file_comment(true);
+    posted_fixture_with_deletable_reply(&fixture);
+    let (review, cx) = writing_window(cx, &fixture);
+    wait_for_review(cx, &review);
+    click(cx, &review, "comment-thread-0");
+    click(cx, &review, "posted-edit-17");
+    click(cx, &review, "posted-delete-18");
+    set_posted_input(cx, &review, "unsaved edit");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("discard-panel").is_some());
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("discard-panel").is_none());
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
+    set_posted_input(cx, &review, "First line\nSecond line");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(cx.debug_bounds("posted-editor").is_none());
+    assert!(cx.debug_bounds("posted-delete-confirmation").is_some());
 }
 
 #[gpui::test]
