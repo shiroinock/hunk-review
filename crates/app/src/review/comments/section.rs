@@ -1238,7 +1238,7 @@ fn thread_panel_element(
             )
     };
     if controls.collapsed {
-        let root = thread.comments.first();
+        let root = thread.root();
         let label = format!("{} · {}", t("comments.resolved"), comment_author(root));
         return panel
             .flex()

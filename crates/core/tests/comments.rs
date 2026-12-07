@@ -273,6 +273,8 @@ fn gh_legacy_read_drops_empty_threads_even_when_the_root_is_unknown() {
     assert_eq!(unfiltered.threads[0].rootless, Rootless::Unknown);
     assert!(unfiltered.threads[0].comments[0].pending);
     assert_eq!(unfiltered.threads.len(), 1);
+    assert!(unfiltered.threads[0].root_pending());
+    assert_eq!(unfiltered.resolution_counts(), (0, 0));
     let filtered = fake.sink().threads(&pr()).unwrap();
     assert!(filtered.pending_review);
     assert!(!filtered.complete);
@@ -294,6 +296,7 @@ fn gh_unknown_root_uses_the_pending_non_reply_even_behind_a_submitted_reply() {
     let thread = &unfiltered.threads[0];
     assert_eq!(thread.rootless, Rootless::Unknown);
     assert!(thread.comments[0].is_reply && !thread.comments[0].pending);
+    assert_eq!(thread.root().unwrap().id, "node-1");
     assert!(thread.root_pending());
     assert!(fake.sink().threads(&pr()).unwrap().threads.is_empty());
 }

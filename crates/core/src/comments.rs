@@ -97,13 +97,18 @@ pub struct Thread {
 }
 
 impl Thread {
+    /// The root if visible, or the first display comment as a substitute.
+    pub fn root(&self) -> Option<&Comment> {
+        if self.rootless == Rootless::Unknown
+            && let Some(root) = self.comments.iter().find(|comment| !comment.is_reply)
+        {
+            return Some(root);
+        }
+        self.comments.first()
+    }
+
     pub fn root_pending(&self) -> bool {
-        let root = if self.rootless == Rootless::Unknown {
-            self.comments.iter().find(|comment| !comment.is_reply)
-        } else {
-            self.comments.first()
-        };
-        root.is_some_and(|comment| comment.pending)
+        self.root().is_some_and(|comment| comment.pending)
     }
 
     pub fn can_toggle_resolution(&self) -> bool {

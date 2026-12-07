@@ -8,8 +8,8 @@ use gpui::{
     StatefulInteractiveElement, Styled, Task, div, px,
 };
 use hunk_review_core::comments::{
-    self, AnchorBlobs, Comment, CommentAnchor, GhSink, Placement, ReviewSink, Side, Thread,
-    Threads, TimelineRow,
+    self, AnchorBlobs, CommentAnchor, GhSink, Placement, ReviewSink, Side, Thread, Threads,
+    TimelineRow,
 };
 use hunk_review_core::i18n::{t, t_args, t_plural};
 use hunk_review_core::proc::redact;
@@ -112,8 +112,8 @@ struct Reveal {
     placement_generation: Option<u64>,
 }
 
-fn timeline_comment_preview(root: Option<&Comment>) -> String {
-    match root {
+fn timeline_comment_preview(thread: &Thread) -> String {
+    match thread.root() {
         Some(comment) if comment.minimized => section::hidden_label(comment),
         Some(comment) => comment.body.lines().next().unwrap_or_default().to_owned(),
         None => String::new(),
@@ -1211,7 +1211,7 @@ impl Review {
             .map(|index| {
                 let thread = &self.threads()[index];
                 let buried = self.comment_targets(cx).threads[index].buried;
-                let root = thread.comments.first();
+                let root = thread.root();
                 let pending = thread.root_pending();
                 let replies = thread
                     .comments
@@ -1237,10 +1237,14 @@ impl Review {
                             .child(section::comment_author(root).to_owned()),
                     )
                     .when(thread.outdated, |bubble| {
-                        bubble.child(section::outdated_badge("comment-outdated"))
+                        bubble.child(section::outdated_badge(format!(
+                            "timeline-comment-outdated-{index}"
+                        )))
                     })
                     .when(pending, |bubble| {
-                        bubble.child(section::pending_badge("comment-pending"))
+                        bubble.child(section::pending_badge(format!(
+                            "timeline-comment-pending-{index}"
+                        )))
                     })
                     .children(buried.then(|| {
                         div()
@@ -1253,7 +1257,7 @@ impl Review {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .child(timeline_comment_preview(root)),
+                            .child(timeline_comment_preview(thread)),
                     )
                     .children((!pending && replies > 0).then(|| {
                         div()
@@ -1399,7 +1403,7 @@ impl Review {
         thread: &Thread,
         cx: &Context<Self>,
     ) -> impl IntoElement {
-        let root = thread.comments.first();
+        let root = thread.root();
         let location = comment_location_label(thread.anchor.as_ref());
         let buried = self
             .comment_targets(cx)
@@ -1432,10 +1436,10 @@ impl Review {
             ),
         ))
         .when(thread.outdated, |row| {
-            row.child(section::outdated_badge("comment-outdated"))
+            row.child(section::outdated_badge(format!("comment-outdated-{index}")))
         })
         .when(thread.root_pending(), |row| {
-            row.child(section::pending_badge("comment-pending"))
+            row.child(section::pending_badge(format!("comment-pending-{index}")))
         })
         .children(buried.then(|| {
             div()

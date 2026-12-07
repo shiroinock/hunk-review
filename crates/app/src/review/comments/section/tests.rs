@@ -118,6 +118,11 @@ impl Fixture {
                     r#""databaseId":1,"author":null"#,
                     r#""fullDatabaseId":"1","state":"PENDING","author":{"login":"viewer"}"#,
                 )
+                .replace(r#""replyTo":null}"#, r#""replyTo":null},null"#)
+                .replace(
+                    r#""originalCommit":null"#,
+                    &format!(r#""originalCommit":{commit}"#),
+                )
             } else {
                 node
             }
@@ -2069,6 +2074,14 @@ fn pending_roots_and_replies_are_drawn_without_counting_them(cx: &mut TestAppCon
     wait_for_review(cx, &review);
     assert!(cx.debug_bounds("timeline-comment-0").is_some());
     assert!(cx.debug_bounds("comment-thread-0").is_some());
+    for selector in [
+        "timeline-comment-pending-0",
+        "timeline-comment-outdated-0",
+        "comment-pending-0",
+        "comment-outdated-0",
+    ] {
+        assert!(cx.debug_bounds(selector).is_some(), "{selector}");
+    }
     assert!(cx.debug_bounds("comment-buried-0").is_none());
     assert!(cx.debug_bounds("comment-replies-0").is_none());
     assert!(cx.debug_bounds("comment-replies-3").is_none());
@@ -2077,7 +2090,12 @@ fn pending_roots_and_replies_are_drawn_without_counting_them(cx: &mut TestAppCon
         review.update(cx, |review, cx| {
             let threads = review.comments.threads.as_ref().unwrap();
             assert!(threads.pending_review);
-            assert!(threads.threads[0].root_pending());
+            let thread = &threads.threads[0];
+            assert_eq!(thread.rootless, Rootless::Unknown);
+            assert!(!thread.comments[0].pending);
+            assert!(thread.comments[1].pending);
+            assert!(thread.root_pending());
+            assert_eq!(super::super::timeline_comment_preview(thread), "First line");
             assert!(threads.threads[3].comments[1].pending);
             assert!(!review.send_available());
             assert!(!review.buried_in_file(cx).unwrap_or_default().contains(&0));
@@ -2094,7 +2112,7 @@ fn pending_roots_and_replies_are_drawn_without_counting_them(cx: &mut TestAppCon
         });
     });
     click(cx, &review, "comment-thread-0");
-    assert!(cx.debug_bounds("thread-panel-comment-pending-0").is_some());
+    assert!(cx.debug_bounds("thread-panel-comment-pending-1").is_some());
     assert!(cx.debug_bounds("comment-resolve-buried").is_none());
     assert!(cx.debug_bounds("comment-reply-control").is_none());
     assert!(cx.debug_bounds("comment-message-0").is_some());
@@ -2102,19 +2120,23 @@ fn pending_roots_and_replies_are_drawn_without_counting_them(cx: &mut TestAppCon
 
 #[test]
 fn timeline_preview_uses_the_root_and_replaces_a_hidden_body() {
-    let mut root = Comment {
+    let root = Comment {
         body: "Private first line\nPrivate second line".into(),
         author: Some("GHOST".into()),
         minimized_reason: Some("LOW_QUALITY".into()),
         ..Comment::default()
     };
+    let mut thread = Thread {
+        comments: vec![root],
+        ..Thread::default()
+    };
     assert_eq!(
-        super::super::timeline_comment_preview(Some(&root)),
+        super::super::timeline_comment_preview(&thread),
         "Private first line"
     );
-    root.minimized = true;
+    thread.comments[0].minimized = true;
     assert_eq!(
-        super::super::timeline_comment_preview(Some(&root)),
+        super::super::timeline_comment_preview(&thread),
         t_args(
             "comments.hidden_with_reason",
             &[
