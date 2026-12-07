@@ -569,8 +569,11 @@ esac
 
 fn posted_comment_fixture(fixture: &Fixture, result: &str) -> String {
     let root = &fixture.temp.0;
-    let page = fs::read_to_string(root.join("comments.json")).unwrap().replace(
-        r#""databaseId":1,"author":null"#,
+    let mut page = fs::read_to_string(root.join("comments.json")).unwrap();
+    let fields = r#""databaseId":1,"author":null"#;
+    let start = page.rfind(fields).unwrap();
+    page.replace_range(
+        start..start + fields.len(),
         r#""id":"posted","fullDatabaseId":"17","viewerCanUpdate":true,"viewerCanDelete":true,"author":{"login":"Viewer"}"#,
     );
     fs::write(root.join("comments.json"), &page).unwrap();
@@ -732,6 +735,113 @@ fn activate_focused(cx: &mut VisualTestContext, key: &'static str) {
 }
 
 #[gpui::test]
+fn posted_editor_and_delete_confirmation_buttons_own_space_and_enter(cx: &mut TestAppContext) {
+    for key in ["space", "enter"] {
+        let fixture = Fixture::new();
+        let page = posted_comment_fixture(&fixture, "rejected");
+        let root = &fixture.temp.0;
+        let (review, cx) = writing_window(cx, &fixture);
+        wait_for_review(cx, &review);
+        click(cx, &review, "timeline-comment-3");
+        assert!(cx.debug_bounds("comment-inline-visible").is_some());
+        cx.update(|_, cx| {
+            review.update(cx, |review, cx| {
+                review.set_cursor(
+                    TabId::Pr(0),
+                    Some(lievre_gpui::core::code::Position::new(1, 0)),
+                    cx,
+                );
+            })
+        });
+        click(cx, &review, "posted-edit-17");
+        set_posted_input(cx, &review, "edited by keyboard");
+        cx.simulate_keystrokes("tab tab");
+        draw(cx);
+        activate_focused(cx, key);
+        wait_for_review(cx, &review);
+        assert!(
+            cx.debug_bounds("posted-edit-failed").is_some(),
+            "Save with {key}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("mutation-started")).unwrap(),
+            "PATCH\n"
+        );
+
+        fs::write(root.join("mutation-result"), "ok\n").unwrap();
+        fs::write(
+            root.join("mutation-comments.json"),
+            page.replace(r"First line\nSecond line", "edited by keyboard"),
+        )
+        .unwrap();
+        set_posted_input(cx, &review, "edited by keyboard");
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        activate_focused(cx, key);
+        wait_for_review(cx, &review);
+        assert!(
+            cx.debug_bounds("posted-editor").is_none(),
+            "Retry with {key}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("mutation-started")).unwrap(),
+            "PATCH\nPATCH\n"
+        );
+
+        click(cx, &review, "posted-edit-17");
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        activate_focused(cx, key);
+        wait_for_review(cx, &review);
+        assert!(
+            cx.debug_bounds("posted-editor").is_none(),
+            "Cancel edit with {key}"
+        );
+
+        click(cx, &review, "posted-delete-17");
+        draw(cx);
+        activate_focused(cx, key);
+        wait_for_review(cx, &review);
+        assert!(
+            cx.debug_bounds("posted-delete-confirmation").is_none(),
+            "Cancel deletion with {key}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("mutation-started")).unwrap(),
+            "PATCH\nPATCH\n"
+        );
+
+        fs::write(
+            root.join("mutation-comments.json"),
+            r#"{"data":{"viewer":{"login":"viewer"},"repository":{"pullRequest":{"reviewThreads":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[]}}}}}"#,
+        )
+        .unwrap();
+        click(cx, &review, "posted-delete-17");
+        draw(cx);
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        activate_focused(cx, key);
+        wait_for_review(cx, &review);
+        assert!(cx.debug_bounds("posted-delete-confirmation").is_none());
+        assert_eq!(
+            fs::read_to_string(root.join("mutation-started")).unwrap(),
+            "PATCH\nPATCH\nDELETE\n"
+        );
+        cx.update(|_, cx| {
+            let review = review.read(cx);
+            assert!(review.threads().is_empty(), "Confirm deletion with {key}");
+            let State::Ready(ready) = &review.state else {
+                unreachable!()
+            };
+            assert!(
+                !ready.viewed(0)[0],
+                "{key} on comment buttons must not mark a hunk viewed"
+            );
+        });
+    }
+}
+
+#[gpui::test]
 fn posted_edit_discards_safely_and_keeps_a_successful_body_after_read_failure(
     cx: &mut TestAppContext,
 ) {
@@ -783,6 +893,7 @@ fn posted_edit_discards_safely_and_keeps_a_successful_body_after_read_failure(
             review.save_composer(cx);
             assert!(review.comments.posted.sending());
             assert!(review.escape_writing(cx));
+            assert_eq!(review.comments.writing.hint, Some("comments.busy"));
             assert!(!review.write_close(cx));
             review.reload(cx);
             review.view_version(&fixture.commented, cx);
@@ -892,6 +1003,7 @@ fn posted_delete_cancels_and_checks_the_reread_for_missing_comments(cx: &mut Tes
                     review.confirm_posted_delete(17, cx);
                     assert!(review.comments.posted.sending());
                     assert!(review.escape_writing(cx));
+                    assert_eq!(review.comments.writing.hint, Some("comments.busy"));
                     assert!(!review.write_close(cx));
                 })
             });

@@ -780,6 +780,7 @@ impl Review {
 
     pub(super) fn cancel_compose(&mut self, cx: &mut Context<Self>) {
         if self.comments.posted.sending_edit() {
+            self.transient_notice("comments.busy", cx);
             return;
         }
         if self.posted_editor_id().is_some() && self.comments.writing.discard.take().is_some() {

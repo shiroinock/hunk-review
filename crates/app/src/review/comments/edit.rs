@@ -215,7 +215,9 @@ impl Review {
         if self.comments.posted.delete.is_none() {
             return false;
         }
-        if !self.comments.posted.busy() {
+        if self.comments.posted.busy() {
+            self.transient_notice("comments.busy", cx);
+        } else {
             self.close_posted_delete();
             self.restart_deferred_posted_read(cx);
             self.write_changed(cx);
@@ -568,6 +570,7 @@ impl PostedControls {
         Some(
             div()
                 .id("posted-editor")
+                .key_context(ACTION_CONTEXT)
                 .debug_selector(|| "posted-editor".into())
                 .flex()
                 .flex_col()
@@ -632,6 +635,7 @@ impl PostedControls {
         Some(
             div()
                 .id("posted-delete-confirmation")
+                .key_context(ACTION_CONTEXT)
                 .debug_selector(|| "posted-delete-confirmation".into())
                 .flex()
                 .flex_col()
