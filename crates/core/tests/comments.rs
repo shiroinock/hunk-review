@@ -354,7 +354,7 @@ fn gh_selects_substitutes_and_combines_page_completeness() {
     for page in [
         response(std::slice::from_ref(&unknown), None),
         response(&[Value::Null], None),
-        response(&[missing], None),
+        response(std::slice::from_ref(&missing), None),
         errors,
     ] {
         assert!(
@@ -370,11 +370,18 @@ fn gh_selects_substitutes_and_combines_page_completeness() {
         response(std::slice::from_ref(&complete), Some("next")),
         "",
     );
-    fake.response(2, 0, response(&[unknown], Some("last")), "");
+    fake.response(
+        2,
+        0,
+        response(&[unknown, missing, Value::Null], Some("last")),
+        "",
+    );
     fake.response(3, 0, response(&[complete], None), "");
 
     let result = fake.sink().threads_with_pending(&pr()).unwrap();
     assert!(!result.complete);
+    assert!(result.missing_threads);
+    assert_eq!(result.unread_thread_comments, ["MISSING".to_owned()].into());
     assert!(result.pending_review);
     assert_eq!(result.threads[0].rootless, Rootless::Rootless);
     assert_eq!(result.threads[1].rootless, Rootless::Unknown);
@@ -2361,6 +2368,8 @@ fn threads(threads: Vec<Thread>) -> Threads {
         author: None,
         pending_review: false,
         complete: true,
+        missing_threads: false,
+        unread_thread_comments: Default::default(),
         threads,
     }
 }

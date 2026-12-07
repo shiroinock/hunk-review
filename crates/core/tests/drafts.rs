@@ -394,6 +394,8 @@ fn a_waiting_summary_stays_unconfirmed_after_its_draft_was_deleted() {
             author: None,
             pending_review: false,
             complete: true,
+            missing_threads: false,
+            unread_thread_comments: Default::default(),
             threads: Vec::new(),
         },
         started + Duration::from_secs(120),
@@ -478,6 +480,8 @@ fn reconciles_unconfirmed_drafts_against_fresh_comments_once_each() {
         viewer: "viewer".into(),
         author: None,
         complete: false,
+        missing_threads: false,
+        unread_thread_comments: Default::default(),
         pending_review: false,
         threads: vec![Thread {
             anchor: Some(anchor),
@@ -562,6 +566,8 @@ fn reconciliation_ignores_known_replies_but_can_match_a_new_reply_in_the_same_se
         author: None,
         pending_review: false,
         complete: true,
+        missing_threads: false,
+        unread_thread_comments: Default::default(),
         threads: vec![Thread {
             comments: vec![reply("old-reply")],
             ..Thread::default()
@@ -610,6 +616,8 @@ fn reconciliation_waits_for_full_threads_and_the_two_minute_grace_period() {
         author: None,
         pending_review: false,
         complete: true,
+        missing_threads: false,
+        unread_thread_comments: Default::default(),
         threads: vec![Thread {
             path: anchor.path.clone(),
             anchor: Some(anchor),

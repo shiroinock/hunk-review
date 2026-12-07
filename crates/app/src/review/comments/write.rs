@@ -1459,7 +1459,22 @@ impl Review {
         };
         match self.threads().iter().find(|entry| entry.id == *thread) {
             None => Some("comments.thread_removed"),
-            Some(entry) if thread_root(entry) != Some(*root) => Some("comments.refresh_deleted"),
+            Some(entry)
+                if entry.rootless == Rootless::Rooted && thread_root(entry) != Some(*root) =>
+            {
+                Some("comments.refresh_deleted")
+            }
+            Some(entry)
+                if entry.rootless == Rootless::Rootless
+                    && !entry.truncated
+                    && self
+                        .comments
+                        .threads
+                        .as_ref()
+                        .is_some_and(|threads| threads.complete) =>
+            {
+                Some("comments.refresh_deleted")
+            }
             _ => None,
         }
     }

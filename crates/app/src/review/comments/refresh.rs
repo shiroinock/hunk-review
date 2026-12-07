@@ -698,14 +698,7 @@ impl Review {
                     || old.minimized != new.minimized
                     || old.minimized_reason != new.minimized_reason
             }
-            (Some((thread, _)), None) => {
-                read.0.complete
-                    && !read
-                        .0
-                        .threads
-                        .iter()
-                        .any(|next| next.id == thread.id && next.truncated)
-            }
+            (Some((thread, _)), None) => !read.0.comments_may_be_missing(&thread.id),
             _ => false,
         };
         if changed && let Some(checked) = self.comments.refresh.checked.take() {
@@ -828,6 +821,7 @@ fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Thr
         .collect();
     for thread in &mut after.threads {
         if !thread.truncated
+            && thread.rootless == hunk_review_core::comments::Rootless::Unknown
             && let Some(previous) = old.get(thread.id.as_str())
         {
             let ids: HashSet<_> = thread
@@ -842,18 +836,13 @@ fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Thr
                     .filter(|comment| !ids.contains(&comment.id))
                     .cloned(),
             );
-            if let Some(root) = previous.root().filter(|root| !root.is_reply)
-                && let Some(index) = thread
-                    .comments
-                    .iter()
-                    .position(|comment| comment.id == root.id && !comment.is_reply)
-                && (thread.rootless == hunk_review_core::comments::Rootless::Unknown
-                    || !ids.contains(&root.id))
-            {
-                thread.comments[..=index].rotate_right(1);
-                thread.rootless = previous.rootless;
-                thread.commit.clone_from(&previous.commit);
-            }
+            hunk_review_core::comments::sort_comments(&mut thread.comments, true);
+            thread.commit = thread
+                .comments
+                .first()
+                .and_then(|comment| comment.original_commit.as_deref())
+                .filter(|oid| hunk_review_core::pr::is_oid(oid))
+                .map(str::to_ascii_lowercase);
         }
     }
     let ids: HashSet<_> = after
@@ -865,7 +854,10 @@ fn preserve_unread_comments(before: Option<&Threads>, mut after: Threads) -> Thr
         before
             .threads
             .iter()
-            .filter(|thread| !ids.contains(&thread.id))
+            .filter(|thread| {
+                !ids.contains(&thread.id)
+                    && (after.missing_threads || after.unread_thread_comments.contains(&thread.id))
+            })
             .cloned(),
     );
     after
@@ -981,7 +973,7 @@ mod tests {
     }
 
     #[test]
-    fn only_incomplete_reads_restore_unseen_comments_outside_truncated_threads() {
+    fn partial_reads_restore_only_unread_nodes_and_sort_the_replies() {
         let thread = |id: &str, comments: &[&str], truncated| Thread {
             id: id.into(),
             truncated,
@@ -989,6 +981,14 @@ mod tests {
                 .iter()
                 .map(|id| Comment {
                     id: (*id).into(),
+                    is_reply: *id != "root",
+                    created_at: match *id {
+                        "early" => "2026-01-01T00:00:01Z",
+                        "middle" => "2026-01-01T00:00:02Z",
+                        "late" => "2026-01-01T00:00:03Z",
+                        _ => "2026-01-01T00:00:04Z",
+                    }
+                    .into(),
                     ..Comment::default()
                 })
                 .collect(),
@@ -996,6 +996,8 @@ mod tests {
         };
         let read = |complete, threads| Threads {
             complete,
+            missing_threads: false,
+            unread_thread_comments: Default::default(),
             threads,
             viewer: "viewer".into(),
             author: None,
@@ -1004,17 +1006,42 @@ mod tests {
         let before = read(
             true,
             vec![
-                thread("a", &["root", "reply"], false),
-                thread("b", &["elsewhere"], false),
+                thread("a", &["root", "early", "late"], false),
+                thread("b", &["root", "removed"], false),
+                thread("c", &["root"], false),
+                thread("d", &["root"], false),
             ],
         );
-        let partial = preserve_unread_comments(
-            Some(&before),
-            read(false, vec![thread("a", &["reply"], false)]),
-        );
+        let mut unread = thread("a", &["middle", "late"], false);
+        unread.rootless = hunk_review_core::comments::Rootless::Unknown;
+        let mut response = read(false, vec![unread, thread("b", &["root"], false)]);
+        response.unread_thread_comments.insert("c".into());
+        let partial = preserve_unread_comments(Some(&before), response.clone());
         assert!(!partial.complete);
-        assert_eq!(partial.threads.len(), 2);
-        assert_eq!(partial.threads[0].root().unwrap().id, "root");
+        assert_eq!(
+            partial
+                .threads
+                .iter()
+                .map(|thread| thread.id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c"]
+        );
+        assert_eq!(
+            partial.threads[0]
+                .comments
+                .iter()
+                .map(|comment| comment.id.as_str())
+                .collect::<Vec<_>>(),
+            ["root", "early", "middle", "late"]
+        );
+        assert_eq!(partial.threads[1].comments.len(), 1);
+        response.missing_threads = true;
+        assert_eq!(
+            preserve_unread_comments(Some(&before), response)
+                .threads
+                .len(),
+            4
+        );
         let truncated = preserve_unread_comments(
             Some(&before),
             read(true, vec![thread("a", &["root"], true)]),
@@ -1025,7 +1052,7 @@ mod tests {
             Some(&before),
             read(false, vec![thread("a", &["root"], true)]),
         );
-        assert_eq!(truncated_partial.threads.len(), 2);
+        assert_eq!(truncated_partial.threads.len(), 1);
         assert_eq!(truncated_partial.threads[0].comments.len(), 1);
         let complete = preserve_unread_comments(
             Some(&before),

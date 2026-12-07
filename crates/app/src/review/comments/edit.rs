@@ -383,6 +383,9 @@ impl Review {
     }
 
     pub(super) fn delete_failure_notice(&self, cx: &App) -> Option<AnyElement> {
+        if self.failed_delete_without_row().is_some() {
+            return None;
+        }
         self.comments
             .posted
             .delete_failure_notice
@@ -398,12 +401,42 @@ impl Review {
             })
     }
 
+    fn failed_delete_without_row(&self) -> Option<&DeleteConfirmation> {
+        let State::Ready(ready) = &self.state else {
+            return None;
+        };
+        self.comments.posted.delete.as_ref().filter(|confirm| {
+            confirm.error.is_some()
+                && confirm.tab == ready.active_tab()
+                && posted_comment(self.threads(), confirm.id).is_none()
+        })
+    }
+
+    pub(in crate::review) fn fallback_delete_confirmation(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<AnyElement> {
+        let confirm = self.failed_delete_without_row()?;
+        Some(PostedControls::delete_confirmation(
+            confirm,
+            self.posted_changes_wait(),
+            false,
+            None,
+            &cx.weak_entity(),
+            cx,
+        ))
+    }
+
     pub(super) fn save_posted_comment(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.posted_change_blocked(cx) || self.comments.writing.discard.is_some() {
             return;
         }
-        if posted_comment(self.threads(), id).is_none() {
+        self.apply_checked_posted_target(id, cx);
+        let Some((_, comment)) = posted_comment(self.threads(), id) else {
             self.transient_notice("comments.refresh_deleted", cx);
+            return;
+        };
+        if !comment.can_edit || comment.pending {
             return;
         }
         let Some(compose) = &self.comments.writing.compose else {
@@ -420,6 +453,12 @@ impl Review {
 
     pub(super) fn confirm_posted_delete(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.posted_change_blocked(cx) {
+            return;
+        }
+        self.apply_checked_posted_target(id, cx);
+        if !posted_comment(self.threads(), id)
+            .is_some_and(|(_, comment)| comment.can_delete && !comment.pending)
+        {
             return;
         }
         if let Some(confirm) = self
@@ -529,6 +568,28 @@ impl Review {
         cx: &mut Context<Self>,
     ) -> bool {
         let threads = result.as_ref().ok().map(|(threads, _)| threads);
+        self.finish_posted_verification(threads, cx);
+        let Some(threads) = threads else {
+            return true;
+        };
+        if let Some(confirm) = &self.comments.posted.delete
+            && posted_comment(&threads.threads, confirm.id).is_none()
+        {
+            if confirm.error.is_some() && !deletion_confirmed(threads, confirm.id, &confirm.thread)
+            {
+                return false;
+            }
+            self.close_posted_delete();
+            self.write_changed(cx);
+        }
+        true
+    }
+
+    pub(super) fn finish_posted_verification(
+        &mut self,
+        threads: Option<&Threads>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some((mutation, error)) = self.comments.posted.verification.take() {
             match mutation {
                 Mutation::Edit { id, body } => {
@@ -555,20 +616,6 @@ impl Review {
             }
             self.write_changed(cx);
         }
-        let Some(threads) = threads else {
-            return true;
-        };
-        if let Some(confirm) = &self.comments.posted.delete
-            && posted_comment(&threads.threads, confirm.id).is_none()
-        {
-            if confirm.error.is_some() && !deletion_confirmed(threads, confirm.id, &confirm.thread)
-            {
-                return false;
-            }
-            self.close_posted_delete();
-            self.write_changed(cx);
-        }
-        true
     }
 
     pub(super) fn reconcile_posted_controls(&mut self, threads: &Threads) {
@@ -576,7 +623,10 @@ impl Review {
             let before = posted_comment(self.threads(), confirm.id);
             let after = posted_comment(&threads.threads, confirm.id);
             if match (before, after) {
-                (_, None) => true,
+                (_, None) => {
+                    confirm.error.is_none()
+                        || deletion_confirmed(threads, confirm.id, &confirm.thread)
+                }
                 (Some((_, before)), Some((_, after))) => {
                     !same_body(&before.body, &after.body)
                         || before.minimized != after.minimized
@@ -901,76 +951,90 @@ impl PostedControls {
             .delete
             .as_ref()
             .filter(|confirm| Some(confirm.id) == comment.database_id)?;
+        Some(Self::delete_confirmation(
+            confirm,
+            self.waiting,
+            true,
+            self.panel_focus.clone(),
+            review,
+            cx,
+        ))
+    }
+
+    fn delete_confirmation(
+        confirm: &DeleteConfirmation,
+        waiting: bool,
+        target_visible: bool,
+        panel_focus: Option<FocusHandle>,
+        review: &WeakEntity<Review>,
+        cx: &App,
+    ) -> AnyElement {
         let id = confirm.id;
         let cancel = review.clone();
         let delete = review.clone();
-        let panel_focus = self.panel_focus.clone();
-        Some(
-            div()
-                .id("posted-delete-confirmation")
-                .key_context(ACTION_CONTEXT)
-                .debug_selector(|| "posted-delete-confirmation".into())
-                .flex()
-                .flex_col()
-                .gap(px(space::S2))
-                .p(px(space::S2))
-                .bg(hsla(cx.palette().surface_sunken))
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::BOLD)
-                        .child(confirm.question.clone()),
+        div()
+            .id("posted-delete-confirmation")
+            .key_context(ACTION_CONTEXT)
+            .debug_selector(|| "posted-delete-confirmation".into())
+            .flex()
+            .flex_col()
+            .gap(px(space::S2))
+            .p(px(space::S2))
+            .bg(hsla(cx.palette().surface_sunken))
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .child(confirm.question.clone()),
+            )
+            .child(t("comments.delete_undo"))
+            .children(confirm.error.as_ref().map(|error| {
+                failure(
+                    "posted-delete-failed",
+                    t("comments.delete_failed"),
+                    error,
+                    cx,
                 )
-                .child(t("comments.delete_undo"))
-                .children(confirm.error.as_ref().map(|error| {
-                    failure(
-                        "posted-delete-failed",
-                        t("comments.delete_failed"),
-                        error,
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(space::S3))
+                    .child(action_link(
+                        "posted-delete-cancel".to_owned(),
+                        t("comments.cancel"),
+                        false,
+                        waiting,
+                        Some(&confirm.cancel),
                         cx,
-                    )
-                }))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S3))
-                        .child(action_link(
-                            "posted-delete-cancel".to_owned(),
-                            t("comments.cancel"),
-                            false,
-                            self.waiting,
-                            Some(&confirm.cancel),
-                            cx,
-                            move |_, _, cx| {
-                                let _ =
-                                    cancel.update(cx, |review, cx| review.cancel_posted_delete(cx));
-                            },
-                        ))
-                        .child(
-                            div()
-                                .id("posted-delete-confirm")
-                                .debug_selector(|| "posted-delete-confirm".into())
-                                .child(
-                                    Button::new("confirm-posted-delete", t("comments.delete"))
-                                        .size(Size::Sm)
-                                        .variant(Variant::Danger)
-                                        .disabled(self.waiting)
-                                        .on_click(move |_, window, cx| {
-                                            if let Some(panel) = panel_focus
-                                                .as_ref()
-                                                .filter(|panel| panel.is_rendered(window))
-                                            {
-                                                window.focus(panel, cx);
-                                            }
-                                            let _ = delete.update(cx, |review, cx| {
-                                                review.confirm_posted_delete(id, cx)
-                                            });
-                                        }),
-                                ),
-                        ),
-                )
-                .into_any_element(),
-        )
+                        move |_, _, cx| {
+                            let _ = cancel.update(cx, |review, cx| review.cancel_posted_delete(cx));
+                        },
+                    ))
+                    .child(
+                        div()
+                            .id("posted-delete-confirm")
+                            .debug_selector(|| "posted-delete-confirm".into())
+                            .child(
+                                Button::new("confirm-posted-delete", t("comments.delete"))
+                                    .size(Size::Sm)
+                                    .variant(Variant::Danger)
+                                    .disabled(waiting || !target_visible)
+                                    .on_click(move |_, window, cx| {
+                                        if let Some(panel) = panel_focus
+                                            .as_ref()
+                                            .filter(|panel| panel.is_rendered(window))
+                                        {
+                                            window.focus(panel, cx);
+                                        }
+                                        let _ = delete.update(cx, |review, cx| {
+                                            review.confirm_posted_delete(id, cx)
+                                        });
+                                    }),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 

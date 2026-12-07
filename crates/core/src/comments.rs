@@ -71,6 +71,21 @@ impl Comment {
     }
 }
 
+pub fn sort_comments(comments: &mut [Comment], prefer_root: bool) {
+    let root = prefer_root
+        .then(|| comments.iter().position(|comment| !comment.is_reply))
+        .flatten();
+    if let Some(root) = root {
+        comments[..=root].rotate_right(1);
+    }
+    comments[usize::from(root.is_some())..].sort_by_cached_key(Comment::timestamp);
+    if root.is_none()
+        && let Some(substitute) = comments.iter().position(|comment| !comment.pending)
+    {
+        comments[..=substitute].rotate_right(1);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Rootless {
     #[default]
@@ -136,10 +151,21 @@ pub struct Threads {
     pub author: Option<String>,
     pub pending_review: bool,
     pub complete: bool,
+    /// Some thread nodes were null, so their IDs could not be read.
+    pub missing_threads: bool,
+    /// Known thread IDs omitted because their comment connection or all its nodes were unreadable.
+    pub unread_thread_comments: HashSet<String>,
     pub threads: Vec<Thread>,
 }
 
 impl Threads {
+    pub fn comments_may_be_missing(&self, thread: &str) -> bool {
+        match self.threads.iter().find(|candidate| candidate.id == thread) {
+            Some(candidate) => candidate.truncated || candidate.rootless == Rootless::Unknown,
+            None => self.missing_threads || self.unread_thread_comments.contains(thread),
+        }
+    }
+
     /// Counts of resolved and unresolved submitted threads, in that order.
     pub fn resolution_counts(&self) -> (usize, usize) {
         self.threads
@@ -378,6 +404,10 @@ impl GhSink<'_> {
             )?;
             threads.pending_review |= page.threads.pending_review;
             threads.complete &= page.threads.complete;
+            threads.missing_threads |= page.threads.missing_threads;
+            threads
+                .unread_thread_comments
+                .extend(page.threads.unread_thread_comments);
             threads.threads.extend(page.threads.threads);
             next = page.next;
         }
@@ -1018,15 +1048,19 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
     };
     let mut truncated = Vec::new();
     let mut warnings = Vec::new();
+    let mut missing_threads = false;
+    let mut unread_thread_comments = HashSet::new();
     let threads = nodes
         .into_iter()
         .filter_map(|thread| {
             let Some(thread) = thread else {
+                missing_threads = true;
                 warnings.push(t("comments.null_thread").to_owned());
                 return None;
             };
             let Some(connection) = thread.comments else {
                 warnings.push(t_args("comments.null_connection", &[("id", &thread.id)]));
+                unread_thread_comments.insert(thread.id);
                 return None;
             };
             let is_truncated = connection.page_info.has_next_page;
@@ -1054,6 +1088,9 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 .map(Comment::from)
                 .collect();
             if comments.is_empty() {
+                if has_null_comment && !is_truncated {
+                    unread_thread_comments.insert(thread.id);
+                }
                 return None;
             }
             if is_truncated {
@@ -1068,16 +1105,7 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
             } else {
                 Rootless::Rootless
             };
-            let root = root.filter(|_| rootless == Rootless::Rooted);
-            if let Some(root) = root {
-                comments[..=root].rotate_right(1);
-            }
-            comments[usize::from(root.is_some())..].sort_by_cached_key(Comment::timestamp);
-            if root.is_none()
-                && let Some(substitute) = comments.iter().position(|comment| !comment.pending)
-            {
-                comments[..=substitute].rotate_right(1);
-            }
+            sort_comments(&mut comments, rootless == Rootless::Rooted);
             let commit = comments
                 .first()
                 .and_then(|comment| comment.original_commit.as_deref())
@@ -1107,6 +1135,8 @@ pub fn parse_page(json: &[u8]) -> Result<Page> {
                 .filter(|login| !login.eq_ignore_ascii_case("ghost")),
             pending_review,
             complete: response.errors.is_empty() && warnings.is_empty(),
+            missing_threads,
+            unread_thread_comments,
             threads,
         },
         next,

@@ -1423,6 +1423,8 @@ mod tests {
             viewer: "viewer".into(),
             author: None,
             complete: true,
+            missing_threads: false,
+            unread_thread_comments: Default::default(),
             pending_review: false,
             threads: vec![Thread {
                 comments: vec![
@@ -1488,6 +1490,8 @@ mod tests {
             viewer: "viewer".into(),
             author: None,
             complete: true,
+            missing_threads: false,
+            unread_thread_comments: Default::default(),
             pending_review: false,
             threads: vec![Thread {
                 truncated: true,

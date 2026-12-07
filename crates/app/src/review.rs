@@ -2095,7 +2095,9 @@ impl Render for Review {
                 }
                 let command =
                     keys::resolve(Key::from(stroke.key.as_str()), stroke.modifiers, state);
-                if stroke.key == "r" && command.is_none() {
+                if command == Some(keys::Command::ReloadComments) {
+                    this.run_command(keys::Command::ReloadComments, cx);
+                    cx.stop_propagation();
                     return;
                 }
                 this.clear_comparison_notice(cx);
@@ -2175,7 +2177,14 @@ impl Render for Review {
                                             .child(body)
                                             .child(self.hover_input(cx)),
                                     )
-                                    .children(self.fallback_composer(cx)),
+                                    .children(
+                                        ready
+                                            .selected_outside()
+                                            .is_none()
+                                            .then(|| self.fallback_composer(cx))
+                                            .flatten(),
+                                    )
+                                    .children(self.fallback_delete_confirmation(cx)),
                             )
                             .child(status),
                     )
